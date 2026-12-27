@@ -1,15 +1,22 @@
 # syntax=docker/dockerfile:1
 # ---------------------------------------------------------------------------
-# Stardust Net — Docker image (demo instance)
+# Stardust Net — Docker image (demo instance AND LAN multi-user shared instance)
 #
 #   builder : Debian bookworm + Rust (installed through rsproxy mirror) compiles
 #             the core binary and the four submodule cdylibs for linux/<arch>.
 #   runtime : Debian bookworm slim with the core binary + submodule libraries.
 #             The entrypoint initialises a fresh node, installs the bundled
 #             submodules into the data directory and starts the local web
-#             console (`stardust web`, loopback only).
+#             console (`stardust web`).
+#             Default: loopback only, fronted by nginx in the demo compose.
+#             LAN mode: STARDUST_WEB_ALLOW_LAN=1 + STARDUST_WEB_LISTEN=0.0.0.0:9787
+#             (+ STARDUST_WEB_USERS / web_users.json) lets one container serve
+#             many LAN users, each with their own token/role.
 #
-# Build:  docker compose -f deploy/demo/docker-compose.yml build
+# Build (demo):  docker compose -f deploy/demo/docker-compose.yml build
+# Build (LAN):   docker build -t stardust-net:local .
+# CI publishes multi-arch (linux/amd64 + linux/arm64) images on version tags:
+#   ghcr.io/hktalent/stardust-net:<version>|latest
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS builder
 
@@ -41,7 +48,7 @@ FROM debian:bookworm-slim AS runtime
 
 RUN sed -i -e 's|deb.debian.org|mirrors.aliyun.com|g' -e 's|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list 2>/dev/null || true \
  && apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin stardust \
  && mkdir -p /data /opt/stardust/plugins \
@@ -58,7 +65,9 @@ RUN chmod 0755 /usr/local/bin/stardust-entrypoint
 USER stardust
 ENV STARDUST_DATA_DIR=/data
 VOLUME ["/data"]
-# The console listens on loopback inside the container (127.0.0.1:9787) and is
-# fronted by the nginx container that shares this network namespace.
+# Default: console listens on loopback inside the container (127.0.0.1:9787)
+# and is fronted by the nginx container sharing this network namespace.
+# LAN mode (STARDUST_WEB_ALLOW_LAN=1, STARDUST_WEB_LISTEN=0.0.0.0:9787):
+# publish 9787 directly, see deploy/docker/docker-compose.yml.
 EXPOSE 9787
 ENTRYPOINT ["/usr/local/bin/stardust-entrypoint"]

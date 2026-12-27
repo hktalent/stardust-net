@@ -43,6 +43,10 @@ impl Paths {
     pub fn quality_file(&self) -> PathBuf {
         self.root.join("quality.json")
     }
+    /// 控制台多用户令牌（局域网多用户共用 1 个实例时使用，见 `stardust web-user`）。
+    pub fn web_users(&self) -> PathBuf {
+        self.root.join("web_users.json")
+    }
     pub fn plugins_dir(&self) -> PathBuf {
         self.root.join("plugins")
     }

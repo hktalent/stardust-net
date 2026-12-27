@@ -7,9 +7,9 @@
 //! - 所有操作都通过本地 IPC 转给守护进程（`POST /api/rpc` 透传 IPC 请求），实时事件经 SSE（`GET /api/events?topics=...`）推送；
 //! - 本模块不引入额外 crate：只用 tokio 的 TCP + 手写极简 HTTP/1.1。
 
-use crate::config::Paths;
+use crate::config::{load_json, save_json, Paths};
 use crate::ipc;
-use crate::util::random_hex;
+use crate::util::{now_ms, random_hex};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -26,8 +26,157 @@ const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// 上传暂存文件保留时长，超过后在下次上传时清理。
 const UPLOAD_TTL_SECS: u64 = 24 * 3600;
 
+/// 控制台用户（局域网多用户共用 1 个实例）。`role` 为 `admin` 或 `user`。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WebUser {
+    pub name: String,
+    pub token: String,
+    #[serde(default = "default_user_role")]
+    pub role: String,
+    #[serde(default)]
+    pub created_ms: u64,
+}
+fn default_user_role() -> String {
+    "user".into()
+}
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct WebUsersFile {
+    #[serde(default)]
+    users: Vec<WebUser>,
+}
+
+/// 读取 `web_users.json` 中的用户列表（不存在或损坏时返回空）。
+pub fn load_users_file(paths: &Paths) -> Vec<WebUser> {
+    load_json::<WebUsersFile>(&paths.web_users()).users
+}
+
+/// 保存用户列表到 `web_users.json`（仅本人可读）。
+pub fn save_users_file(paths: &Paths, users: &[WebUser]) -> std::io::Result<()> {
+    let f = WebUsersFile { users: users.to_vec() };
+    save_json(&paths.web_users(), &f)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(paths.web_users(), std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn valid_user_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 32 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+/// 新增（或覆盖同名）控制台用户；不指定 token 时随机生成。返回创建的用户（含令牌，仅此一次可见）。
+pub fn add_web_user(paths: &Paths, name: &str, role: &str, token: Option<String>) -> Result<WebUser, String> {
+    if !valid_user_name(name) {
+        return Err("用户名需为 1~32 位字母/数字/_-. ".into());
+    }
+    let role = match role {
+        "admin" | "user" => role.to_string(),
+        _ => return Err("role 只能是 admin 或 user".into()),
+    };
+    let token = match token {
+        Some(t) => {
+            if t.len() < 8 {
+                return Err("令牌至少 8 个字符".into());
+            }
+            t
+        }
+        None => format!("sd-{}", random_hex(16)),
+    };
+    let mut users = load_users_file(paths);
+    if users.iter().any(|u| u.token == token && u.name != name) {
+        return Err("该令牌已被其他用户使用".into());
+    }
+    let u = WebUser { name: name.to_string(), token, role, created_ms: now_ms() };
+    match users.iter_mut().find(|x| x.name == name) {
+        Some(x) => *x = u.clone(),
+        None => users.push(u.clone()),
+    }
+    save_users_file(paths, &users).map_err(|e| format!("保存用户失败: {e}"))?;
+    Ok(u)
+}
+
+/// 删除控制台用户；返回是否确实删除。
+pub fn remove_web_user(paths: &Paths, name: &str) -> Result<bool, String> {
+    let mut users = load_users_file(paths);
+    let before = users.len();
+    users.retain(|u| u.name != name);
+    if users.len() == before {
+        return Ok(false);
+    }
+    save_users_file(paths, &users).map_err(|e| format!("保存用户失败: {e}"))?;
+    Ok(true)
+}
+
+/// 常量时间字符串比较（避免令牌比较的时序侧信道）。
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Debug, Clone)]
+struct Principal {
+    name: String,
+    admin: bool,
+}
+
+/// 解析访问令牌：启动时的管理员令牌（admin）→ `web_users.json` 用户 → 环境变量 `STARDUST_WEB_USERS`（`name:token[:admin]`，逗号分隔）。
+fn resolve_principal(paths: &Paths, admin_token: &str, provided: Option<&str>) -> Option<Principal> {
+    let t = provided?;
+    if ct_eq(t, admin_token) {
+        return Some(Principal { name: "admin".into(), admin: true });
+    }
+    for u in load_users_file(paths) {
+        if ct_eq(t, &u.token) {
+            return Some(Principal { name: u.name, admin: u.role == "admin" });
+        }
+    }
+    if let Ok(env) = std::env::var("STARDUST_WEB_USERS") {
+        for entry in env.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let mut parts = entry.splitn(3, ':');
+            let (Some(name), Some(tok)) = (parts.next(), parts.next()) else { continue };
+            let role = parts.next().unwrap_or("user");
+            if ct_eq(t, tok) {
+                return Some(Principal { name: name.to_string(), admin: role == "admin" });
+            }
+        }
+    }
+    None
+}
+
+/// 仅管理员可执行的 RPC 命令（普通局域网用户可聊天/传文件/用转发/同步，但不能改策略、装卸模块、升级或停守护进程）。
+const ADMIN_RPC_CMDS: &[&str] = &[
+    "stop",
+    "config_set",
+    "policy_set",
+    "policy_trust",
+    "policy_block",
+    "policy_unblock",
+    "policy_dist",
+    "plugin_load",
+    "plugin_unload",
+    "plugin_check_update",
+    "add_peer",
+    "quality_set",
+    "upgrade_check",
+    "upgrade_apply",
+];
+
 /// 启动本地 Web 控制台（阻塞直到进程被终止）。
-pub async fn run_web(paths: Paths, listen: String, open_browser: bool, fixed_token: Option<String>) -> anyhow::Result<()> {
+/// `allow_lan = true` 时允许局域网内其它主机访问（多用户共享同一实例，每个用户使用各自令牌）。
+pub async fn run_web(paths: Paths, listen: String, open_browser: bool, fixed_token: Option<String>, allow_lan: bool) -> anyhow::Result<()> {
     paths.ensure()?;
     // 确保守护进程已运行（未初始化时会给出明确错误）
     ipc::ensure_daemon(&paths).await?;
@@ -43,9 +192,18 @@ pub async fn run_web(paths: Paths, listen: String, open_browser: bool, fixed_tok
     println!("  访问地址: {url}");
     println!("  数据目录: {}", paths.root.display());
     println!("  访问令牌: {token}（仅本次启动有效；页面会自动保存）");
+    if allow_lan {
+        println!("  局域网共享: 已允许（非回环来源需携带有效令牌；可用 `stardust web-user add <名字>` 给每位局域网用户分配独立令牌）");
+        let users = load_users_file(&paths);
+        let env_users = std::env::var("STARDUST_WEB_USERS").ok().filter(|s| !s.trim().is_empty()).is_some();
+        println!("  已配置用户: {} 个（web_users.json）+ 环境变量 STARDUST_WEB_USERS: {}", users.len(), if env_users { "是" } else { "否" });
+        if addr.ip().is_unspecified() {
+            println!("  局域网用户访问格式: http://<本机局域网IP>:{}/?token=<各自令牌>", addr.port());
+        }
+    }
     println!("  按 Ctrl-C 关闭控制台（守护进程仍在后台运行，可用 stardust stop 停止）");
-    if !addr.ip().is_loopback() {
-        crate::log_line("warn", "控制台绑定在非回环地址，请确认网络环境可信");
+    if !addr.ip().is_loopback() && !allow_lan {
+        crate::log_line("warn", "控制台绑定在非回环地址但未开启 --lan，非本机连接会被拒绝");
     }
     if open_browser {
         open_in_browser(&url);
@@ -59,7 +217,7 @@ pub async fn run_web(paths: Paths, listen: String, open_browser: bool, fixed_tok
                 continue;
             }
         };
-        if !peer.ip().is_loopback() {
+        if !peer.ip().is_loopback() && !allow_lan {
             drop(stream);
             continue;
         }
@@ -127,7 +285,12 @@ async fn handle_conn(stream: TcpStream, paths: Paths, token: String) -> std::io:
         .find(|(k, _)| *k == "token")
         .map(|(_, v)| v.to_string());
     let provided = headers.get("x-stardust-token").cloned().or(query_token);
-    let authorized = provided.as_deref().map(|t| t == token).unwrap_or(false);
+    let principal = resolve_principal(&paths, &token, provided.as_deref());
+    let authorized = principal.is_some();
+    if !authorized && provided.is_some() {
+        // 轻微延迟，抬高在线暴力猜测令牌的成本
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
 
     // 文件上传走流式落盘，不把整个请求体读进内存
     if method == "POST" && path == "/api/social/send-file" {
@@ -165,6 +328,12 @@ async fn handle_conn(stream: TcpStream, paths: Paths, token: String) -> std::io:
                     return respond(&mut wr, 400, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": format!("非法 JSON: {e}")})).unwrap()).await;
                 }
             };
+            let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+            let is_admin = principal.as_ref().map(|p| p.admin).unwrap_or(false);
+            if !is_admin && ADMIN_RPC_CMDS.contains(&cmd) {
+                let who = principal.as_ref().map(|p| p.name.as_str()).unwrap_or("?");
+                return respond(&mut wr, 403, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": format!("权限不足：用户 {who} 无权执行 {cmd}，该操作需要管理员令牌")})).unwrap()).await;
+            }
             let resp = match ipc::request(&paths, req).await {
                 Ok(v) => v,
                 Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
@@ -199,6 +368,7 @@ async fn respond<W: AsyncWriteExt + Unpin>(wr: &mut W, status: u16, content_type
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",

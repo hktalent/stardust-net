@@ -1,0 +1,51 @@
+# Stardust Net — LAN multi-user shared instance (single container, many LAN users)
+#
+#   docker compose -f deploy/docker/docker-compose.yml up -d
+#
+# One node runs inside the container; every user in the LAN opens
+#   http://<server-lan-ip>:9787/?token=<their-token>
+# in a browser and shares the same node (same social graph, same tunnel/sync
+# state).  The admin token keeps full control; per-user tokens can chat, send
+# files, use the proxy and sync modules but cannot change policy, load/unload
+# modules, upgrade or stop the daemon.
+#
+# Provision per-user tokens either with the env var below (format
+# "name:token[:admin],name2:token2", roles default to "user") or persistently:
+#   docker exec -it stardust-net stardust web-user add alice
+#   (adds to /data/web_users.json, read on every request — no restart needed)
+name: stardust
+
+services:
+  stardust:
+    image: ghcr.io/hktalent/stardust-net:${STARDUST_VERSION:-latest}
+    # To build from source instead: comment the image line and uncomment:
+    # build:
+    #   context: ../..
+    #   dockerfile: Dockerfile
+    container_name: stardust-net
+    restart: unless-stopped
+    environment:
+      STARDUST_DATA_DIR: /data
+      # Admin token — CHANGE IT before exposing the instance to the LAN.
+      STARDUST_WEB_TOKEN: "${STARDUST_WEB_TOKEN:-change-me-admin-token}"
+      # Listen on all interfaces inside the container and allow non-loopback clients.
+      STARDUST_WEB_LISTEN: "0.0.0.0:9787"
+      STARDUST_WEB_ALLOW_LAN: "1"
+      # Per-user LAN tokens (optional; or use `docker exec ... stardust web-user add <name>`).
+      STARDUST_WEB_USERS: "${STARDUST_WEB_USERS:-}"
+      # 0 = disable remote update checks (air-gapped LAN); leave 1/empty for GitHub Releases.
+      STARDUST_UPDATE_CHECK: "${STARDUST_UPDATE_CHECK:-1}"
+    volumes:
+      - stardust-data:/data
+    ports:
+      # Publish the console to the LAN. Restrict with a firewall / bind a specific host IP:
+      #   "192.168.1.10:9787:9787"
+      - "9787:9787"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9787/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  stardust-data:

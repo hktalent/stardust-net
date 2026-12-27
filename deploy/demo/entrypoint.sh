@@ -1,5 +1,5 @@
 #!/bin/sh
-# Stardust Net demo container entrypoint.
+# Stardust Net container entrypoint (demo + LAN shared-instance image).
 #
 # 1. initialise the data directory on first start (accept the covenant, generate
 #    a random node identity — no accounts, no registration);
@@ -7,19 +7,24 @@
 #    console lists them as available modules (they are only *loaded* when the
 #    user clicks "Load", which triggers the update check against sdn / GitHub /
 #    P2P peers);
-# 3. start the local web console on loopback (the nginx container shares this
-#    network namespace and publishes it).
+# 3. start the web console. By default it listens on loopback (the demo nginx
+#    container shares this network namespace and publishes it). Set
+#    STARDUST_WEB_ALLOW_LAN=1 and STARDUST_WEB_LISTEN=0.0.0.0:9787 to expose the
+#    console directly to the LAN: every LAN user then connects with their own
+#    token (STARDUST_WEB_USERS="alice:tok:user,bob:tok2:admin" or a mounted
+#    web_users.json) and shares this single node instance.
 set -eu
 
 DATA="${STARDUST_DATA_DIR:-/data}"
-TOKEN="${STARDUST_DEMO_TOKEN:-sd-demo-7f3a9c1e5b2d4a60}"
+TOKEN="${STARDUST_WEB_TOKEN:-${STARDUST_DEMO_TOKEN:-sd-demo-7f3a9c1e5b2d4a60}}"
 PORT="${STARDUST_WEB_PORT:-9787}"
+LISTEN="${STARDUST_WEB_LISTEN:-127.0.0.1:${PORT}}"
 BIN=/opt/stardust/stardust
 PLUGDIR=/opt/stardust/plugins
 
 mkdir -p "$DATA"
 if [ ! -f "$DATA/init.json" ]; then
-  echo "[stardust-demo] initialising a fresh node in $DATA"
+  echo "[stardust] initialising a fresh node in $DATA"
   "$BIN" --data-dir "$DATA" init --agree-covenant
 fi
 
@@ -28,5 +33,11 @@ for so in "$PLUGDIR"/libstardust_plugin_*.so; do
   "$BIN" --data-dir "$DATA" plugin install "$so" >/dev/null 2>&1 || true
 done
 
-echo "[stardust-demo] starting web console on 127.0.0.1:${PORT}"
-exec "$BIN" --data-dir "$DATA" web --listen "127.0.0.1:${PORT}" --no-open --token "$TOKEN" --plugin-dir "$PLUGDIR"
+EXTRA=""
+case "${STARDUST_WEB_ALLOW_LAN:-0}" in
+  1|true|yes|TRUE|YES) EXTRA="--lan" ;;
+esac
+
+echo "[stardust] starting web console on ${LISTEN} (lan=${STARDUST_WEB_ALLOW_LAN:-0})"
+# shellcheck disable=SC2086
+exec "$BIN" --data-dir "$DATA" web --listen "$LISTEN" --no-open --token "$TOKEN" --plugin-dir "$PLUGDIR" $EXTRA

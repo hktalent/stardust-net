@@ -1,0 +1,321 @@
+# ---------------------------------------------------------------------------
+# Stardust Net release workflow
+#
+# Trigger: pushing a version tag (v*), or manual dispatch with a version.
+#
+# Jobs
+#   build   : Windows / macOS (x86_64 + arm64) / Linux (x86_64 + arm64)
+#             compiles core + all submodules and packages BOTH:
+#               * CLI edition        (stardust + plugin libraries + README)
+#               * Desktop edition    (.app on macOS, launcher/.desktop/install.sh
+#                                     on Linux, .bat launcher on Windows)
+#             plus canonical update assets (stardust-<platform>,
+#             libstardust_plugin_<name>-<platform>.<ext>) for self-upgrade.
+#   docker  : multi-arch (linux/amd64 + linux/arm64) image pushed to GHCR
+#             (ghcr.io/<owner>/<repo>); the image is also the LAN shared-instance
+#             image: deploy/docker/docker-compose.yml exposes 9787 to the LAN
+#             with --lan multi-user tokens (admin + per-user tokens).
+#   release : collects all artifacts, writes checksums.json (schema 1, sha256 +
+#             blake3) — optionally signs it with Ed25519 when the
+#             STARDUST_RELEASE_KEY secret is present — and publishes the GitHub
+#             Release. Nodes only install updates whose hashes match this
+#             checksums.json.
+# ---------------------------------------------------------------------------
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (e.g. 0.1.0); used only for manual runs"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      major_minor: ${{ steps.v.outputs.major_minor }}
+    steps:
+      - id: v
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            V="${{ inputs.version }}"
+            V="${V#v}"
+            TAG="v$V"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            V="${TAG#v}"
+          fi
+          MM="$(echo "$V" | awk -F. '{print $1"."$2}')"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "major_minor=$MM" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=$TAG version=$V major_minor=$MM"
+
+  build:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: x86_64-unknown-linux-gnu
+            kind: linux
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: aarch64-unknown-linux-gnu
+            kind: linux
+            archive: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: x86_64-apple-darwin
+            kind: macos
+            archive: tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            platform: aarch64-apple-darwin
+            kind: macos
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: x86_64-pc-windows-msvc
+            kind: windows
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+
+      - name: Build core + submodules (release)
+        shell: bash
+        run: |
+          cargo build --release --workspace --target ${{ matrix.target }}
+
+      - name: Package CLI + desktop + canonical assets
+        shell: bash
+        env:
+          STARDUST_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          bash scripts/ci-package.sh \
+            "${{ matrix.platform }}" "${{ matrix.target }}" "${{ matrix.kind }}" \
+            "${{ needs.resolve.outputs.version }}" "dist-stage"
+
+      - name: Smoke-test the built core binary
+        shell: bash
+        run: |
+          BIN="dist-stage/stardust-${{ matrix.platform }}"
+          if [ "${{ matrix.kind }}" = "windows" ]; then BIN="$BIN.exe"; fi
+          "$BIN" --version
+          "$BIN" --help >/dev/null
+          mkdir -p smoke
+          "$BIN" --data-dir "$PWD/smoke" init --agree-covenant >/dev/null
+          STARDUST_UPDATE_CHECK=0 "$BIN" --data-dir "$PWD/smoke" quality --json | head -c 400 || true
+          if [ "${{ matrix.kind }}" != "windows" ]; then
+            # the smoke dir was created by root? ensure cleanup-friendly
+            rm -rf smoke || true
+          fi
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist-stage/*
+          if-no-files-found: error
+          retention-days: 7
+
+  docker:
+    needs: resolve
+    runs-on: ubuntu-22.04
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU (arm64 emulation)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ needs.resolve.outputs.version }}
+            ghcr.io/${{ github.repository }}:${{ needs.resolve.outputs.major_minor }}
+            ghcr.io/${{ github.repository }}:latest
+          labels: |
+            org.opencontainers.image.title=Stardust Net
+            org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Log in to Docker Hub (optional)
+        if: env.DOCKERHUB_TOKEN != '' && env.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+
+      - name: Build and push to Docker Hub (optional)
+        if: env.DOCKERHUB_TOKEN != '' && env.DOCKERHUB_USERNAME != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.DOCKERHUB_USERNAME }}/stardust-net:${{ needs.resolve.outputs.version }}
+            ${{ env.DOCKERHUB_USERNAME }}/stardust-net:${{ needs.resolve.outputs.major_minor }}
+            ${{ env.DOCKERHUB_USERNAME }}/stardust-net:latest
+
+  release:
+    needs: [resolve, build, docker]
+    runs-on: ubuntu-22.04
+    env:
+      STARDUST_RELEASE_KEY: ${{ secrets.STARDUST_RELEASE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+
+      - name: Generate checksums.json (trust manifest for self-upgrade)
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          python3 -m pip install --quiet --break-system-packages blake3 2>/dev/null || python3 -m pip install --quiet blake3
+          python3 - <<'PY'
+          import hashlib, json, os, re, sys
+          import blake3
+          out = "release"
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          def blake3_hex(path):
+              h = blake3.blake3()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+          def sha256_hex(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+          files = []
+          for fn in sorted(os.listdir(out)):
+              if fn in ("checksums.json", "checksums.json.sig") or fn.startswith("."):
+                  continue
+              path = os.path.join(out, fn)
+              if not os.path.isfile(path):
+                  continue
+              m_core = re.match(r"^stardust-([a-z0-9_]+-[a-z0-9-]+?)(\.exe)?$", fn)
+              m_plug = re.match(r"^libstardust_plugin_([a-z0-9_]+)-([a-z0-9_]+-[a-z0-9-]+?)\.(so|dylib|dll)$", fn)
+              if m_core and not fn.endswith(".d"):
+                  kind, name, plat = "core", "stardust", m_core.group(1)
+              elif m_plug:
+                  kind, name, plat = "plugin", m_plug.group(1), m_plug.group(2)
+              else:
+                  continue
+              files.append({
+                  "kind": kind, "name": name, "platform": plat, "file": fn,
+                  "version": version, "size": os.path.getsize(path),
+                  "sha256": sha256_hex(path), "blake3": blake3_hex(path),
+              })
+          files.sort(key=lambda f: (f["kind"], f["name"], f["platform"]))
+          plats = sorted({f["platform"] for f in files})
+          cores = sorted({f["platform"] for f in files if f["kind"] == "core"})
+          if len(cores) < 5:
+              raise SystemExit(f"expected 5 core platforms, got {cores}")
+          for p in plats:
+              got = sorted(f["name"] for f in files if f["kind"] == "plugin" and f["platform"] == p)
+              if got != ["dedup", "social", "sync", "tunnel"]:
+                  raise SystemExit(f"platform {p} plugins incomplete: {got}")
+          manifest = {"schema": 1, "version": version, "tag": tag, "files": files}
+          with open(os.path.join(out, "checksums.json"), "w") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=1)
+              f.write("\n")
+          print(f"checksums.json: {len(files)} entries across {len(plats)} platforms: {plats}")
+          for f in files:
+              print(f"  {f['kind']:6s} {f['name']:8s} {f['platform']:26s} {f['size']:>10d}  {f['sha256'][:12]}…  {f['file']}")
+          PY
+
+      - name: Sign checksums.json (optional, Ed25519)
+        if: env.STARDUST_RELEASE_KEY != ''
+        run: |
+          chmod +x release/stardust-x86_64-unknown-linux-gnu
+          printf '%s\n' "$STARDUST_RELEASE_KEY" > "$RUNNER_TEMP/release.key"
+          chmod 600 "$RUNNER_TEMP/release.key"
+          ./release/stardust-x86_64-unknown-linux-gnu upgrade sign release/checksums.json \
+            --key "$RUNNER_TEMP/release.key" --out release/checksums.json.sig
+          rm -f "$RUNNER_TEMP/release.key"
+          echo "Signed checksums.json (checksums.json.sig)"
+
+      - name: Verify release assets
+        run: |
+          ls -la release
+          test -f release/checksums.json
+          python3 - <<'PY'
+          import json
+          m = json.load(open("release/checksums.json"))
+          print("manifest version", m["version"], "tag", m["tag"], "files", len(m["files"]))
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve.outputs.tag }}
+          name: Stardust Net ${{ needs.resolve.outputs.tag }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

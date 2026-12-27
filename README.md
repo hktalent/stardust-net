@@ -25,6 +25,21 @@ docker compose -f deploy/demo/docker-compose.yml up -d --build
 
 The stack is two containers sharing a network namespace: `stardust-demo-web` (Rust core + embedded console, loopback-only `127.0.0.1:9787`) and `stardust-demo-site` (nginx: landing page, `/stardust/plugins/*` distribution files, proxy for `/console` and `/api/*`). The host port is bound to `127.0.0.1:9788` and published by the Cloudflare tunnel.
 
+### Docker: one instance shared by many LAN users
+
+`deploy/docker/docker-compose.yml` runs a single container as a **LAN multi-user node** (published as `ghcr.io/hktalent/stardust-net:<version>` / `:latest`, linux/amd64 + linux/arm64):
+
+```bash
+STARDUST_WEB_TOKEN='<admin-token>' \
+STARDUST_WEB_USERS='alice:<alice-token>:user,bob:<bob-token>:admin' \
+  docker compose -f deploy/docker/docker-compose.yml up -d
+# every user opens:  http://<server-lan-ip>:9787/?token=<their-own-token>
+# add a user later (persisted in /data/web_users.json, effective immediately, no restart):
+docker exec -it stardust-net stardust web-user add carol
+```
+
+The container runs `stardust web --lan --listen 0.0.0.0:9787`. The startup token (`STARDUST_WEB_TOKEN`) is always an **admin**; per-user tokens are either mounted/added through `stardust web-user add|list|remove` or passed in `STARDUST_WEB_USERS="name:token[:admin],..."`. Admins have full control; ordinary users share the same node (same social graph, tunnel routes and sync state) and can chat, send files, use the service tunnel and sync, but **cannot** change policy/limits, load/unload/upgrade modules, stop the daemon or edit node settings — those RPCs return `403` with the offending user name. Requests without a valid token get `401` (after a short delay to slow online guessing). Tokens are compared in constant time. Without `--lan`, non-loopback clients are dropped even if the listener is bound to `0.0.0.0`.
+
 ---
 
 ## 1. Design Highlights
@@ -105,14 +120,25 @@ The host ships a local console: `stardust web`. It **is** the desktop UI — it 
 ```bash
 stardust init --agree-covenant     # first run
 stardust web                       # start the console (default 127.0.0.1:9787) and open the default browser
-# Options: --listen 127.0.0.1:9787 (loopback only)  --no-open (don't open a browser)  --token <custom token, ≥8 chars>
+# Options: --listen 127.0.0.1:9787  --no-open  --token <custom admin token, ≥8 chars>
+#          --lan  allow non-loopback clients (LAN multi-user mode, see below)
 ```
 
-On macOS, generate a double-click app wrapper:
+On macOS, generate a self-contained double-click app bundle (core binary + all submodule libraries embedded in `Contents/MacOS`):
 
 ```bash
 bash scripts/make-macos-app.sh     # creates ~/Applications/星尘之网.app (double-click → start console → open browser)
+# To build an arbitrary release:  APP_DIR=dist STARDUST_VERSION=0.1.0 bash scripts/make-macos-app.sh target/x86_64-apple-darwin/release/stardust
 open ~/Applications/星尘之网.app
+```
+
+**LAN multi-user mode.** `stardust web --lan --listen 0.0.0.0:9787 --token <admin-token>` serves colleagues on the LAN from one node. Manage extra tokens with the host CLI (stored in `<data>/web_users.json`, mode 0600, re-read on every request):
+
+```bash
+stardust web-user add alice               # prints a random token; role=user (default) or --role admin
+stardust web-user list                    # names + roles, token never printed in full
+stardust web-user remove alice
+# or ephemeral: STARDUST_WEB_USERS="alice:tok1:user,bob:tok2:admin" stardust web --lan ...
 ```
 
 `stardust web` starts the daemon on demand; each run generates a random access token and prints a URL like `http://127.0.0.1:9787/?token=sd<32 hex chars>`. **Only requests carrying the token may call `/api/rpc`**, so other local programs or web pages cannot borrow the console.
@@ -133,7 +159,7 @@ Layout: the sidebar contains Dashboard + Policy + Node Settings plus **one entry
 | Policy | Submodule whitelist, submodule distribution switch, inbound stream switch, trust thresholds (distribution / ban / initial), six resource limits; trust reward/penalty ledger; block/unblock |
 | Node Settings | `use_relay`, `alpn_prefix`, bootstrap peers, auto-loaded submodules; runtime info; stop the daemon |
 
-Security model: `/api/rpc` forwards requests verbatim to the daemon IPC (`ipc.sock`); the token goes in the `X-Stardust-Token` header or the `token` query parameter. `/api/events` streams submodule pushes (`social/`, `tunnel/`, `sync/`, `dedup/`) to the page as SSE. Non-loopback connections are rejected and every response sets `Cache-Control: no-store`.
+Security model: `/api/rpc` forwards requests verbatim to the daemon IPC (`ipc.sock`) after the role check; the token goes in the `X-Stardust-Token` header or the `token` query parameter. `/api/events` streams submodule pushes (`social/`, `tunnel/`, `sync/`, `dedup/`) to the page as SSE. Non-loopback connections are rejected unless `--lan` (or `STARDUST_WEB_ALLOW_LAN=1`) is set; ordinary LAN users are denied admin-only RPCs (`stop`, `config_set`, `policy_*`, `plugin_*`, `add_peer`, `quality_set`, `upgrade_*`); every response sets `Cache-Control: no-store`.
 
 ---
 
@@ -323,7 +349,8 @@ Settings live in `config.json → quality`: `enabled`, `min_score`, `force_quali
 - **Failure policy.** Missing manifest, wrong version, unknown artifact, hash mismatch or bad signature ⇒ update refused; the local binary is never replaced.
 - **Submodule rollback.** Before a submodule update, the current library and `manifest.json` are copied aside; if the newly installed version fails to load, the old library + manifest are restored and reloaded (`rolled_back: true`), so a bad release cannot brick a submodule.
 - **Environment overrides** (for mirrors / tests; loopback `http://` is only allowed on `127.0.0.1`): `STARDUST_UPDATE_CHECK=0` disables checks, `STARDUST_UPDATE_GITHUB_API`, `STARDUST_UPDATE_TRUST_URL`, `STARDUST_UPDATE_PUBKEY`.
-- **Publishing a release:** `scripts/release.sh [--version X.Y.Z] [--docker-linux] [--sign --key key.hex] [--add kind:name:platform=/path]` builds the host and submodule binaries, stages them in `dist/vX.Y.Z/`, writes `checksums.json` (+ `.sig`) and prints the `gh release create` command. Upload every file in the staging directory to the GitHub Release.
+- **Publishing a release (local helper):** `scripts/release.sh [--version X.Y.Z] [--docker-linux] [--sign --key key.hex] [--add kind:name:platform=/path]` builds the host and submodule binaries for the current platform, stages them in `dist/vX.Y.Z/`, writes `checksums.json` (+ `.sig`) and prints the `gh release create` command.
+- **Publishing a release (automated, all platforms):** push a version tag (`git tag v0.1.0 && git push origin v0.1.0`) — the GitHub Actions workflow builds Windows / macOS / Linux (CLI + desktop), the multi-arch Docker image and the aggregated multi-platform `checksums.json`, then creates the GitHub Release (see §10).
 
 ---
 
@@ -367,3 +394,50 @@ bash scripts/build_plugins.sh   # release build and register the four submodules
 ```
 
 Architecture, submodule ABI, protocols and the web console API are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The feature-by-feature verification matrix (101 items across core, social, tunnel, sync, dedup and the web console, plus the defects fixed during verification) is in [docs/VERIFICATION.md](docs/VERIFICATION.md) ([中文版](docs/VERIFICATION.zh-CN.md)).
+
+---
+
+## 10. Release automation (GitHub Actions)
+
+`.github/workflows/release.yml` publishes a complete release whenever a `v*` tag is pushed (`workflow_dispatch` with a version input also works).
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0     # triggers the workflow
+```
+
+**Jobs**
+
+| Job | Runner | What it does |
+| --- | --- | --- |
+| `resolve` | ubuntu-22.04 | Derives `version` (`v0.1.0` → `0.1.0`), `tag`, `major.minor` from the tag |
+| `build` (matrix) | ubuntu-22.04, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-latest | `cargo build --release --workspace --target <triple>`, packages CLI + desktop editions and canonical update assets, smoke-tests the binary, uploads artifacts |
+| `docker` | ubuntu-22.04 + QEMU/Buildx | Builds `linux/amd64` + `linux/arm64` image from `Dockerfile` and pushes to `ghcr.io/<owner>/<repo>` with tags `<version>`, `<major.minor>`, `latest` (also Docker Hub when `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN` secrets exist) |
+| `release` | ubuntu-22.04 | Downloads every platform artifact, writes the aggregated `checksums.json` (schema 1, sha256 + blake3, 5 platforms × core + 4 submodules = 25 entries), optionally signs it, and publishes the GitHub Release with all assets |
+
+**Platforms and assets**
+
+| Platform (`<platform>` in asset names) | Builds | CLI archive | Desktop archive |
+| --- | --- | --- | --- |
+| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | CLI + desktop | `stardust-net-cli-<platform>.tar.gz` (`stardust`, `libstardust_plugin_*.so`, READMEs) | `stardust-net-desktop-<platform>.tar.gz` (`stardust-net-desktop` launcher, `stardust-net.desktop`, `install.sh` → adds menu entry + `~/.local/bin/stardust-net-desktop`) |
+| `x86_64-apple-darwin`, `aarch64-apple-darwin` | CLI + desktop | `stardust-net-cli-<platform>.tar.gz` | `stardust-net-desktop-<platform>.app.zip` (self-contained `星尘之网.app` built by `scripts/make-macos-app.sh`) |
+| `x86_64-pc-windows-msvc` | CLI + desktop | `stardust-net-cli-<platform>.zip` (`stardust.exe`, `stardust_plugin_*.dll`, READMEs) | `stardust-net-desktop-<platform>.zip` (`StardustNet/` with `stardust.exe`, DLLs and `Stardust Net.bat` launcher) |
+
+Every platform job also emits the canonical update assets consumed by self-upgrade and by `checksums.json`: `stardust-<platform>` (Windows: `.exe`) and `libstardust_plugin_<name>-<platform>.<so|dylib|dll>` for `social`, `tunnel`, `sync`, `dedup`. The release job refuses to continue unless all five core platforms and all four submodules per platform are present.
+
+**Signing (optional, recommended).** Add a repository secret `STARDUST_RELEASE_KEY` containing a 32-byte Ed25519 seed in hex. The `release` job then runs `stardust upgrade sign release/checksums.json --key <file> --out release/checksums.json.sig` and uploads `checksums.json.sig` alongside the manifest. Pin the matching public key in `RELEASE_PUBKEY_HEX` (or `STARDUST_UPDATE_PUBKEY`) and nodes will refuse any manifest without a valid signature. Without the secret the release is still produced (hash-verified, unsigned).
+
+**Desktop notes**
+
+- macOS bundles in this workflow are ad-hoc (unsigned / not notarized). If Gatekeeper quarantines the downloaded app: `xattr -dr com.apple.quarantine "/Applications/星尘之网.app"` (or right-click → Open).
+- Linux desktop: unpack, run `./install.sh`, then launch "Stardust Net" from the application menu (starts the local console at `127.0.0.1:9787` and opens the browser).
+- Windows desktop: unpack `StardustNet/` and double-click `Stardust Net.bat` (initialises the data directory on first run, then starts the console).
+- Docker LAN shared instance: `deploy/docker/docker-compose.yml` pulls `ghcr.io/hktalent/stardust-net:${STARDUST_VERSION:-latest}`.
+
+**Secrets used:** `GITHUB_TOKEN` (built-in, for GHCR + Release), optional `STARDUST_RELEASE_KEY`, optional `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`.
+
+**Local dry-run of the packaging step** (no CI needed):
+
+```bash
+cargo build --release --workspace
+bash scripts/ci-package.sh x86_64-apple-darwin x86_64-apple-darwin macos 0.1.0 dist-stage
+```

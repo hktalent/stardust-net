@@ -117,7 +117,7 @@ enum Cmd {
     },
     /// 启动本地 Web 控制台（桌面界面：策略/参数/子模块加载与运行；默认自动打开系统浏览器）
     Web {
-        /// 监听地址（仅允许回环地址，如 127.0.0.1:9787）
+        /// 监听地址（默认回环 127.0.0.1:9787；加 --lan 后可用 0.0.0.0:9787 供局域网访问）
         #[arg(long, default_value = "127.0.0.1:9787")]
         listen: String,
         /// 不自动打开浏览器
@@ -126,6 +126,14 @@ enum Cmd {
         /// 固定访问令牌（至少 8 个字符；不指定则每次随机生成）
         #[arg(long)]
         token: Option<String>,
+        /// 允许局域网内其它主机访问（多用户共用 1 个实例：每位用户用自己的令牌；也可用 STARDUST_WEB_ALLOW_LAN=1）
+        #[arg(long)]
+        lan: bool,
+    },
+    /// 控制台多用户管理（局域网多用户共用 1 个实例时，为每位用户分配独立令牌；普通用户不能改策略/装卸模块/升级）
+    WebUser {
+        #[command(subcommand)]
+        sub: WebUserCmd,
     },
     /// 启动本地 Web 控制台（桌面界面：策略/参数/子模块加载与运行；默认自动打开系统浏览器）
     #[command(external_subcommand)]
@@ -155,6 +163,25 @@ enum UpgradeCmd {
         #[arg(long)]
         pubkey: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum WebUserCmd {
+    /// 新增（或覆盖同名）控制台用户并输出其访问令牌
+    Add {
+        /// 用户名（1~32 位字母/数字/_-.）
+        name: String,
+        /// 角色：user（默认，聊天/传文件/用转发/同步）或 admin（全部管理操作）
+        #[arg(long, default_value = "user")]
+        role: String,
+        /// 指定令牌（至少 8 个字符；不指定则随机生成）
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// 列出控制台用户（不显示令牌明文）
+    List,
+    /// 删除控制台用户
+    Remove { name: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -529,9 +556,50 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
                 }
             }
         },
-        Cmd::Web { listen, no_open, token } => {
-            stardust_core::web::run_web(paths, listen, !no_open, token).await?;
+        Cmd::Web { listen, no_open, token, lan } => {
+            let env_lan = matches!(std::env::var("STARDUST_WEB_ALLOW_LAN").as_deref(), Ok("1") | Ok("true") | Ok("yes"));
+            stardust_core::web::run_web(paths, listen, !no_open, token, lan || env_lan).await?;
             Ok(0)
+        }
+        Cmd::WebUser { sub } => {
+            match sub {
+                WebUserCmd::Add { name, role, token } => match stardust_core::web::add_web_user(&paths, &name, &role, token) {
+                    Ok(u) => {
+                        println!("已添加控制台用户 {} （角色: {}）", u.name, u.role);
+                        println!("访问令牌: {}", u.token);
+                        println!("访问地址格式: http://<主机>:<端口>/?token={}", u.token);
+                        Ok(0)
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        Ok(1)
+                    }
+                },
+                WebUserCmd::List => {
+                    let users = stardust_core::web::load_users_file(&paths);
+                    if users.is_empty() {
+                        println!("尚无控制台用户（管理员令牌由 `stardust web --token` 或每次启动随机生成）");
+                    }
+                    for u in users {
+                        println!("{}  role={}  令牌={}...  创建时间={}", u.name, u.role, &u.token.chars().take(6).collect::<String>(), u.created_ms);
+                    }
+                    Ok(0)
+                }
+                WebUserCmd::Remove { name } => match stardust_core::web::remove_web_user(&paths, &name) {
+                    Ok(true) => {
+                        println!("已删除控制台用户 {name}");
+                        Ok(0)
+                    }
+                    Ok(false) => {
+                        eprintln!("未找到用户 {name}");
+                        Ok(1)
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        Ok(1)
+                    }
+                },
+            }
         }
         Cmd::Subscribe { topics, raw } => {
             ipc::ensure_daemon(&paths).await?;

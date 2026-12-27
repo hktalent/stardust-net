@@ -208,3 +208,12 @@ stardust --data-dir /tmp/sd-demo web --listen 127.0.0.1:9471 --no-open --token <
 | d04 | 任意节点可发 `dir` 投毒目录 | `dir` 仅接受已知优质节点或匹配本机 `dir_req` nonce（60 s）；条目做 score/version/platform 规范化 | e2e 第 7 步目录仍通过 ✅ |
 | d05 | 子程序更新后加载失败无回滚 | `plugin_load` 更新前备份动态库与 manifest，加载失败自动恢复并重载（`rolled_back: true`） | `cargo check` + 代码路径审查 ✅ |
 | d06 | 控制台缺少优质节点/目录/升级操作界面 | 新增「优质节点与升级」视图（阈值编辑、目录表、对等节点质量表、发布信息、检查/执行升级），中英双语 | 临时节点实测 `/` HTML 含 `view-net`，`quality_status`/`directory`/`release_info`/`quality_set(min_trust)` RPC 全部返回 ✅ |
+
+## 发布自动化与局域网多用户实例（第三轮）
+
+| 编号 | 需求 / 缺口 | 实现 | 验证 |
+| --- | --- | --- | --- |
+| i01 | 推送 `v*` tag 自动构建并发布 Windows / macOS / Linux 桌面版 + 命令行版，以及 Docker | `.github/workflows/release.yml`：`resolve` → `build` 矩阵（ubuntu-22.04、ubuntu-24.04-arm、macos-15-intel、macos-15、windows-latest）→ `docker`（QEMU + Buildx，linux/amd64 + linux/arm64 推送 GHCR，可选 Docker Hub）→ `release`（聚合产物、生成 25 条 `checksums.json`、可选 Ed25519 `.sig`、创建 GitHub Release）；单平台打包在 `scripts/ci-package.sh` | YAML 可解析（`ruby -ryaml`）；用真实 x86_64 macOS release 二进制演练 `ci-package.sh`：产出 `stardust-x86_64-apple-darwin` + 4 个规范子程序 dylib + CLI `.tar.gz` + `星尘之网.app.zip`；模拟 Linux/Windows 暂存产出全部归档且目录结构正确；从工作流中抽出的清单生成脚本输出 schema 1 的 `checksums.json`（5 个平台 ×（主程序 + 4 子程序）），字段与 `upgrade.rs::TrustManifest` 完全一致 ✅ |
+| i02 | Docker 版需支持局域网多用户共用 1 个实例 | `stardust web --lan`（及 `STARDUST_WEB_ALLOW_LAN`）、`stardust web-user add|list|remove` 管理 `web_users.json`、临时 `STARDUST_WEB_USERS`、`/api/rpc` 角色校验（`ADMIN_RPC_CMDS` → 403）、令牌常量时间比较、错误令牌延迟 150ms；`deploy/demo/entrypoint.sh` 支持 `STARDUST_WEB_TOKEN`/`STARDUST_WEB_LISTEN`/`STARDUST_WEB_ALLOW_LAN`；`deploy/docker/docker-compose.yml` 发布 9787 并带健康检查 | 真实二进制，127.0.0.1:18961/18963 与局域网 IP :18964/:18965：`/api/health` 无令牌 200；alice `status` 200；alice `config_set`、`plugin_load` 403（`权限不足：用户 alice 无权执行 …`）；admin 角色 bob 与启动管理员令牌 `config_set` 200；SSE `/api/events?token=` 200；错误令牌 401；删除 alice 后其令牌立即 401；环境变量用户 carol 403 / dave 200；监听 0.0.0.0 **不加** `--lan`：回环 200、局域网 IP 连接被重置；**加** `--lan`：局域网 IP + 有效令牌 200、错误令牌 401 ✅ |
+| i03 | macOS 桌面发布需为自包含应用 | `scripts/make-macos-app.sh` 将 `stardust` 与全部 `libstardust_plugin_*.dylib` 内嵌到 `Contents/MacOS`；启动器按自身相对路径定位；支持 `APP_DIR` / `APP_NAME` / `STARDUST_VERSION` | `ci-package.sh` 用 `ditto` 生成 `星尘之网.app.zip`，`unzip -l` 可见 `Contents/MacOS/stardust`、4 个子程序 dylib 与 `launch-stardust-web` ✅ |
+| i04 | 精简镜像里的局域网 compose 健康检查需可用 | 运行镜像安装 `curl`；compose 健康检查改为 `curl -fsS http://127.0.0.1:9787/api/health`（精简镜像没有 `wget`） | Dockerfile / compose 已核对；`/api/health` 无令牌返回 200 ✅ |

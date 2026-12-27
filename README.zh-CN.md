@@ -25,6 +25,21 @@ docker compose -f deploy/demo/docker-compose.yml up -d --build
 
 该栈由两个共享网络命名空间的容器组成：`stardust-demo-web`（Rust 主程序 + 内嵌控制台，仅监听 `127.0.0.1:9787`）与 `stardust-demo-site`（nginx：落地页、`/stardust/plugins/*` 分发文件、反代 `/console` 与 `/api/*`）。宿主端口只绑定 `127.0.0.1:9788`，由 Cloudflare 隧道对外发布。
 
+### Docker：局域网多用户共用 1 个实例
+
+`deploy/docker/docker-compose.yml` 用单个容器跑一个**局域网多用户节点**（镜像 `ghcr.io/hktalent/stardust-net:<version>` / `:latest`，linux/amd64 + linux/arm64）：
+
+```bash
+STARDUST_WEB_TOKEN='<管理员令牌>' \
+STARDUST_WEB_USERS='alice:<alice令牌>:user,bob:<bob令牌>:admin' \
+  docker compose -f deploy/docker/docker-compose.yml up -d
+# 局域网内每个用户访问：http://<服务器局域网IP>:9787/?token=<自己的令牌>
+# 后续加人（写入 /data/web_users.json，立即生效，无需重启）：
+docker exec -it stardust-net stardust web-user add carol
+```
+
+容器内以 `stardust web --lan --listen 0.0.0.0:9787` 启动。启动令牌（`STARDUST_WEB_TOKEN`）恒为**管理员**；普通用户令牌通过 `stardust web-user add|list|remove` 写入数据目录，或由环境变量 `STARDUST_WEB_USERS="名字:令牌[:admin],..."` 提供。管理员拥有全部权限；普通用户共享同一节点（同一社交关系、转发路由与同步状态），可以聊天、传文件、使用服务转发与同步，但**不能**改策略/限额、装卸/升级模块、停守护进程或改节点参数（这些 RPC 返回 `403`，并在错误信息中带上用户名）。未携带有效令牌的请求返回 `401`（先延迟约 150ms 以抬高在线猜令牌成本）；令牌使用常量时间比较。不加 `--lan` 时，即使监听 `0.0.0.0`，非回环来源的连接也会被直接断开。
+
 ---
 
 ## 一、设计要点
@@ -105,14 +120,25 @@ stardust social recv 星尘闲聊
 ```bash
 stardust init --agree-covenant     # 首次使用
 stardust web                       # 启动控制台（默认 127.0.0.1:9787）并自动打开默认浏览器
-# 可选参数：--listen 127.0.0.1:9787（仅允许回环地址）  --no-open（不自动开浏览器）  --token <自定义令牌，≥8 字符>
+# 可选参数：--listen 127.0.0.1:9787  --no-open  --token <自定义管理员令牌，≥8 字符>
+#           --lan  允许非回环来源访问（局域网多用户，见下）
 ```
 
-macOS 想要“双击图标即用”，生成一个包装应用：
+macOS 想要“双击图标即用”，生成一个自包含的应用包（主程序和全部子程序动态库都内嵌在 `Contents/MacOS`）：
 
 ```bash
 bash scripts/make-macos-app.sh     # 生成 ~/Applications/星尘之网.app（双击 → 启动控制台 → 打开浏览器）
+# 为任意 release 构建：APP_DIR=dist STARDUST_VERSION=0.1.0 bash scripts/make-macos-app.sh target/x86_64-apple-darwin/release/stardust
 open ~/Applications/星尘之网.app
+```
+
+**局域网多用户模式。** `stardust web --lan --listen 0.0.0.0:9787 --token <管理员令牌>` 让同一局域网内的同事共用一个节点。用主程序命令管理额外令牌（保存在 `<数据目录>/web_users.json`，权限 0600，每次请求实时读取）：
+
+```bash
+stardust web-user add alice               # 打印随机令牌；默认角色 user，可加 --role admin
+stardust web-user list                    # 只列名字与角色，不回显完整令牌
+stardust web-user remove alice
+# 或临时方式：STARDUST_WEB_USERS="alice:tok1:user,bob:tok2:admin" stardust web --lan ...
 ```
 
 `stardust web` 会自动拉起守护进程；每次启动随机生成访问令牌，URL 形如 `http://127.0.0.1:9787/?token=sd<32位hex>`。**只有带令牌的请求才能调用 `/api/rpc`**，防其它本机程序/网页借用控制台。
@@ -323,7 +349,8 @@ stardust quality --json                  # 原始快照（控制台使用）
 - **失败策略**：清单缺失、版本不符、产物不在清单中、哈希不匹配、签名无效 ⇒ 一律拒绝更新，本地程序不被替换。
 - **子程序回滚**：更新子程序前先把当前动态库与 `manifest.json` 备份到一旁；若新版本加载失败，自动恢复旧动态库 + 旧 manifest 并重新加载（返回 `rolled_back: true`），坏版本不会把子程序「更新变砖」。
 - **环境变量覆盖**（镜像/测试用，回环 `http://` 仅允许 `127.0.0.1`）：`STARDUST_UPDATE_CHECK=0` 关闭检查；`STARDUST_UPDATE_GITHUB_API`、`STARDUST_UPDATE_TRUST_URL`、`STARDUST_UPDATE_PUBKEY`。
-- **发布流程**：`scripts/release.sh [--version X.Y.Z] [--docker-linux] [--sign --key key.hex] [--add kind:name:platform=/path]` 构建主程序与子程序、暂存到 `dist/vX.Y.Z/`、生成 `checksums.json`（及 `.sig`）并打印 `gh release create` 命令；将暂存目录内全部文件上传到 GitHub Release 即可。
+- **发布流程（本机脚本）**：`scripts/release.sh [--version X.Y.Z] [--docker-linux] [--sign --key key.hex] [--add kind:name:platform=/path]` 构建当前平台的主程序与子程序、暂存到 `dist/vX.Y.Z/`、生成 `checksums.json`（及 `.sig`）并打印 `gh release create` 命令。
+- **发布流程（自动化，全平台）**：推送版本 tag（`git tag v0.1.0 && git push origin v0.1.0`），GitHub Actions 自动构建 Windows / macOS / Linux 的命令行版与桌面版、多架构 Docker 镜像，并聚合生成全平台 `checksums.json`、创建 GitHub Release（见第十节）。
 
 ---
 
@@ -365,3 +392,50 @@ bash scripts/build_plugins.sh   # release 构建并把四个子程序登记到�
 ```
 
 架构、子程序 ABI、协议与 Web 控制台 API 见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。主程序与各子程序的功能逐条验证矩阵（core / social / tunnel / sync / dedup / 控制台共 101 项，及验证中发现并修复的缺陷）见 [docs/VERIFICATION.zh-CN.md](docs/VERIFICATION.zh-CN.md)（[English](docs/VERIFICATION.md)）。
+
+---
+
+## 十、发布自动化（GitHub Actions）
+
+`.github/workflows/release.yml` 在推送 `v*` tag 时自动发布完整版本（也支持 `workflow_dispatch` 手动输入版本号触发）。
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0     # 触发工作流
+```
+
+**任务结构**
+
+| 任务 | Runner | 作用 |
+| --- | --- | --- |
+| `resolve` | ubuntu-22.04 | 从 tag 解析 `version`（`v0.1.0` → `0.1.0`）、`tag`、`major.minor` |
+| `build`（矩阵） | ubuntu-22.04、ubuntu-24.04-arm、macos-15-intel、macos-15、windows-latest | `cargo build --release --workspace --target <triple>`，打包命令行版 + 桌面版 + 规范更新产物，冒烟测试二进制，上传 artifacts |
+| `docker` | ubuntu-22.04 + QEMU/Buildx | 用 `Dockerfile` 构建 `linux/amd64` + `linux/arm64` 镜像并推送到 `ghcr.io/<owner>/<repo>`，tag 为 `<version>`、`<major.minor>`、`latest`（配置了 `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN` 时同步推 Docker Hub） |
+| `release` | ubuntu-22.04 | 下载全部平台产物，生成聚合的 `checksums.json`（schema 1，sha256 + blake3，5 平台 ×（主程序 + 4 子程序）= 25 条），可选签名，发布 GitHub Release 并上传全部资产 |
+
+**平台与产物**
+
+| 平台（资产名里的 `<platform>`） | 构建内容 | 命令行版归档 | 桌面版归档 |
+| --- | --- | --- | --- |
+| `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu` | 命令行 + 桌面 | `stardust-net-cli-<platform>.tar.gz`（`stardust`、`libstardust_plugin_*.so`、README） | `stardust-net-desktop-<platform>.tar.gz`（`stardust-net-desktop` 启动器、`stardust-net.desktop`、`install.sh`：装到应用菜单 + `~/.local/bin/stardust-net-desktop`） |
+| `x86_64-apple-darwin`、`aarch64-apple-darwin` | 命令行 + 桌面 | `stardust-net-cli-<platform>.tar.gz` | `stardust-net-desktop-<platform>.app.zip`（`scripts/make-macos-app.sh` 生成的自包含 `星尘之网.app`） |
+| `x86_64-pc-windows-msvc` | 命令行 + 桌面 | `stardust-net-cli-<platform>.zip`（`stardust.exe`、`stardust_plugin_*.dll`、README） | `stardust-net-desktop-<platform>.zip`（`StardustNet/`，含 `stardust.exe`、DLL 与 `Stardust Net.bat` 启动器） |
+
+每个平台任务同时输出自升级与 `checksums.json` 使用的规范产物：`stardust-<platform>`（Windows 带 `.exe`）以及 `libstardust_plugin_<name>-<platform>.<so|dylib|dll>`（`social`、`tunnel`、`sync`、`dedup`）。发布任务会校验 5 个平台的主程序和每平台 4 个子程序全部齐全，否则中止。
+
+**签名（可选，推荐）。** 在仓库 Secrets 中添加 `STARDUST_RELEASE_KEY`（32 字节 Ed25519 种子的 hex）。`release` 任务会执行 `stardust upgrade sign release/checksums.json --key <文件> --out release/checksums.json.sig` 并上传 `checksums.json.sig`。把对应公钥固定到 `RELEASE_PUBKEY_HEX`（或 `STARDUST_UPDATE_PUBKEY`）后，节点会拒绝任何没有有效签名的清单。未配置该 Secret 时仍会产出发布（哈希校验，未签名）。
+
+**桌面版说明**
+
+- 工作流产出的 macOS 应用为 ad-hoc 签名（未公证）；若被 Gatekeeper 隔离：`xattr -dr com.apple.quarantine "/Applications/星尘之网.app"`（或右键 → 打开）。
+- Linux 桌面版：解压后执行 `./install.sh`，再从应用菜单启动 "Stardust Net"（启动本地控制台 `127.0.0.1:9787` 并打开浏览器）。
+- Windows 桌面版：解压 `StardustNet/` 后双击 `Stardust Net.bat`（首次运行自动初始化数据目录，然后启动控制台）。
+- Docker 局域网共用实例：`deploy/docker/docker-compose.yml` 拉取 `ghcr.io/hktalent/stardust-net:${STARDUST_VERSION:-latest}`。
+
+**使用的 Secrets：** `GITHUB_TOKEN`（内置，用于 GHCR 与 Release）、可选 `STARDUST_RELEASE_KEY`、可选 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`。
+
+**本地演练打包步骤**（不需要 CI）：
+
+```bash
+cargo build --release --workspace
+bash scripts/ci-package.sh x86_64-apple-darwin x86_64-apple-darwin macos 0.1.0 dist-stage
+```
