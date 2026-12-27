@@ -87,7 +87,8 @@
   - 社交公开频道：`social.channel.v1` + 频道名；匿名频道：`social.channel.anon.v1` + 令牌；公开频道发现：`social.discover.v1`；匿名化名：`social.pseudonym.v1` + topic + node_id
   - tunnel 服务表：`stardust.tunnel.services.v1`
   - sync 目录：`stardust.sync.folder.v1` + 目录 id + 同步密码
-- **文件完整性**：blob 以 BLAKE3 哈希寻址（`iroh-blobs`），下载后按哈希校验；附件名清洗、大小限额；同步文件路径做穿越校验。
+- **文件完整性**：blob 以 BLAKE3 哈希寻址（`iroh-blobs`），按 Bao 树切成 16 KiB 块（`IROH_BLOCK_SIZE = BlockSize::from_chunk_log(4)`，256 KiB 块组），边传边校验，支持按块范围续传；附件名清洗、大小限额；同步文件路径做穿越校验。
+- **异步 / 分块 / 并发传输**：`send-file` 只做 `blob_add`（`store.blobs().add_path(...).await`，流式读盘、异步哈希）→ 完成后才 gossip 广播 `{hash,name,mime,size,kind}`；接收端收到后对每个附件 `blob_download`（`Downloader::download(hash, providers)`，异步拉块 → 导出到 `received/<频道>/<from6>-<name>`）。`effects.rs` 中每个 effect 由 `tokio::spawn(handle_effect(...))` 独立执行（`runtime.rs`），运行时为 `tokio::runtime::Builder::new_multi_thread()`（默认 worker 数 = CPU 核数），因此多文件上传/下载彼此并行；单个文件内部由 iroh-blobs 按 16 KiB 块在 QUIC 流上连续分块传输并实时校验。
 
 ## 4. 模块清单（crates/core）
 
@@ -120,6 +121,7 @@
 | `config_show` | 返回 `config.json`、`data_dir`、`config_path`、实际 ALPN |
 | `config_set {use_relay?, enabled_plugins?, bootstrap_peers?, alpn_prefix?}` | 校验后写回 `config.json`，返回 `restart_required`（`use_relay / alpn_prefix / ipc_port` 改动需重启守护进程） |
 | `policy_set {…}` | 部分更新策略：`allowed_plugins`（不可为空）、`allow_plugin_distribution`、`min_trust_for_plugin_distribution`、`ban_below`、`initial_trust`、`accept_inbound_streams`、`limits{…}`；任何非法值整体拒绝且不落盘 |
+| `blob_preview {hash, plugin?}` | 把本地 blob 存储中的某个 blob 导出到 `data/<plugin 默认 social>/cache/preview/<hash>`（命中缓存直接返回），返回 `{path,hash}`；供控制台 `/api/blob` 内联预览图片/音视频，子模块卸载时随 `cache/` 一并清理 |
 
 控制台 HTTP 路由（`web.rs`，仅接受 `127.0.0.1 / ::1` 来源）：
 
@@ -129,6 +131,7 @@
 | `GET /api/health` | `{"app":"stardust-web","ok":true,"version":"0.1.0"}`，无需令牌 |
 | `POST /api/rpc` | 需令牌（`X-Stardust-Token` 头或 `?token=`）；请求体即 IPC 请求 JSON，响应即守护进程响应 JSON |
 | `GET /api/events?topics=a,b,c` | 需令牌；SSE 流：`data: {"topic":"social/message","payload":{…}}\n\n`，15 秒 `: ping` 心跳 |
+| `GET /api/blob?hash=<64hex>&name=<文件名>&token=<令牌>` | 需令牌；把 blob 存储里的附件流式返回给浏览器：IPC `blob_preview` 将 blob 导出到 `data/social/cache/preview/<hash>` 后按文件流式发送，支持 `Range: bytes=…`（206 / `Content-Range` / `Accept-Ranges`，越界 416）；按 `name` 扩展名白名单决定 `Content-Type`：栅格图片 / 音视频（mp4, webm, mov, mkv, mp3, wav, m4a, ogg, opus, weba, flac…）`inline`，SVG/HTML/未知类型一律 `application/octet-stream` + `attachment`，防止同源脚本注入；缺令牌 401 |
 | `POST /api/social/send-file?channel=…&name=…&text=…` | 需令牌；请求体为原始文件字节（流式写盘，不读入内存），先按 `policy.limits.max_attachment_bytes` 校验大小（超限 413），文件名经 `sanitize_upload_name` 只保留 basename、去掉控制/非法字符并限长 120 字符，`channel` 需通过 `valid_upload_channel`；落盘后转调 `call social send-file <channel> <路径> [--text <说明>]`，返回守护进程响应 JSON（失败时删除暂存目录） |
 
 ---
@@ -171,6 +174,9 @@
 - 消息体：`{"t":"msg","ch":频道名(匿名为空),"text","nick","gender","ts","att":[{"hash","name","mime","size","kind"}]}`。
 - 附件接收按频道 `receive` 过滤，落盘 `<download_dir 或 storage_dir/received>/<频道>/<发送者前6位>-<清洗后的文件名>`。
 - 匿名频道：`ch=""`，`nick` 使用 `匿·<8hex>` 化名（由 topic + node_id 派生），`gender="n"`，不上传头像哈希。
+- 附件 `kind`：由文件名扩展名判定为 `image`（jpg/jpeg/png/gif/webp/bmp/heic/heif/svg/avif）、`audio`（mp3/wav/m4a/aac/ogg/oga/opus/flac/weba/amr/aif/aiff/caf）、`video`（mp4/mov/mkv/webm/avi/m4v/flv/wmv/ts）、其余 `file`。`receive` 过滤支持 `image,video,audio,file`（旧 profile 无 `audio` 字段时默认允许）。
+- 消息渲染（`plugins/social/ui/ui.js`）：`kind=image/video/audio` 且附件已落盘（`path` 非空；自己发的用本机 blob）时，经 `/api/blob?hash=…&name=…&token=…` 内联渲染 `<img>` / `<video controls>` / `<audio controls>`；文本先 `esc()` 再把 `http(s)://` 包成 `<a target="_blank" rel="noopener noreferrer">`；🎤 用 `MediaRecorder` 录音生成 `voice-<时间>.weba|ogg|m4a` 作为 `audio` 附件走同一上传管线。
+- 媒体预览缓存：`data/social/cache/preview/<hash>`（仅只读导出，卸载 `social` 子模块时清除）。
 
 ### 6.4 sync
 

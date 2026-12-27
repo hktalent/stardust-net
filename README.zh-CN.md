@@ -128,7 +128,12 @@ open ~/Applications/星尘之网.app
 | 头像 / 性别 | `profile set --avatar <图片>`（头像经 blob 按需同步给同频道成员）、`--gender m|f|o|n` |
 | 公开频道 | 频道名派生 gossip topic；加入「公共发现主题」周期性公告，可被检索；所有成员下线后自动删除、不再广播 |
 | 匿名频道 | 以 128 位邀请令牌派生 topic；频道名与成员真实昵称都不广播，频道内使用 `匿·xxxxxxxx` 化名 |
-| 消息与文件 | 文本 / 图片 / 视频 / 一般文件；附件走 iroh-blobs，自动下载到 `~/.stardust/data/social/received/<频道>/` |
+| 消息与文件 | 文本 / 图片 / 语音（音频）/ 视频 / 一般文件；附件走 iroh-blobs，自动下载到 `~/.stardust/data/social/received/<频道>/` |
+| 媒体内联显示 | 图片直接在消息内显示（点击在新窗口打开原图）；视频、语音/音频附件带内联 `<video>` / `<audio>` 播放器，可拖动进度（控制台 `/api/blob` 支持 HTTP Range；仅栅格图片/音频/视频内联返回，SVG、HTML 与未知类型强制作为附件下载，防止同源脚本注入） |
+| 消息中的链接 | 文本里的 `http(s)://` 链接自动变成可点击链接并在新窗口打开（`target="_blank" rel="noopener noreferrer"`）；先做 HTML 转义再匹配，杜绝脚本注入 |
+| 语音消息 | 输入框 🎤 按钮调用浏览器 `MediaRecorder` 录音（Opus/WebM→`.weba`、Ogg→`.ogg`、MP4→`.m4a`），停止后自动上传并作为 `audio` 附件发送，双方消息内直接播放 |
+| 加密 P2P 传输 | 消息与文件块只走 iroh QUIC（TLS 1.3，端点公钥即节点身份），并叠加 Ed25519 签名信封；relay 只转发密文 |
+| 异步 / 自动分块 / 并发 | `send-file` 立刻返回（仅把文件流式写入本地 blob 存储并广播哈希）；接收端按需拉块 —— iroh-blobs 把文件切成 16 KiB 的 BLAKE3（Bao）块（256 KiB 块组），边传边校验；每个上传/下载 effect 都是独立的 `tokio::spawn` 任务，运行在多线程运行时（每核一个 worker），多个文件自然并行传输 |
 | 发现规则 | `profile set --rule <关键词>` 可配置若干关键词，匹配人名 / 频道名 / 简介，命中时推 `social/discover` 通知 |
 | 接收类型 | `send-file` 遵守频道 `--receive image,video,file` 过滤；发送端超过策略 `max_attachment_bytes` 直接拒绝 |
 | 消息自动删除（倒计时） | **默认开启：每条消息从本机收到时开始倒计时 1 分钟（60 秒）自动删除。** 消息气泡上实时显示剩余时间（`⏳ 42s`）；子程序每秒 tick 清理到期消息并推送 `social/expired`。`social profile set --auto-delete <秒数>` 可改时长（1–86400 秒），`--auto-delete off` 关闭（控制台聊天工具栏的勾选框 + 秒数输入框等价）。倒计时按接收节点本地计时，不会撤回对方已收到的消息 |
@@ -139,13 +144,14 @@ open ~/Applications/星尘之网.app
 stardust social whoami
 stardust social profile set --nick 阿星 --gender m --avatar ~/avatar.png
 stardust social profile set --rule 星尘 --rule alice
-stardust social channel create 星尘闲聊 --desc "公开频道" --receive image,video,file
+stardust social channel create 星尘闲聊 --desc "公开频道" --receive image,video,audio,file
 stardust social channel create --anon                       # 打印匿名邀请令牌
 stardust social channel join --token <令牌> --name 私密小群
 stardust social channels
 stardust social discover [--rule 关键词] [--all]
 stardust social send 星尘闲聊 你好
 stardust social send-file 星尘闲聊 ~/Pictures/a.png --text "图片说明"
+stardust social send-file 星尘闲聊 ~/voice-1.weba   # 音频附件归类为 kind=audio，消息内直接播放
 stardust social recv 星尘闲聊 [--limit 50]
 stardust social channel leave 星尘闲聊
 stardust social profile set --auto-delete 60      # 默认：消息收到 60 秒后自动删除；off 关闭

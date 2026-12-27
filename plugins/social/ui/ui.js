@@ -96,11 +96,42 @@ async function loadMessages(){
   }
 }
 window.loadMessages = loadMessages;
-function attHtml(a){
-  let ico = a.kind === 'image' ? '🖼' : a.kind === 'video' ? '🎞' : '📎';
-  let sub = '';
-  if(a.kind==='image' && a.path) sub = `<img src="file://${encodeURI(a.path)}" alt="" style="max-width:220px;max-height:160px;border-radius:8px;display:block;margin-top:4px" onerror="this.style.display='none'">`;
-  return `<div class="att"><span>${ico}</span><div style="min-width:0"><div><b>${esc(a.name)}</b> <span class="dim">${fmtSize(a.size)}</span></div><div class="mono">${esc(a.path||'…')}</div>${sub}</div></div>`;
+/** 通过本机控制台的 /api/blob 流式读取（支持 Range）读取 blob 存储里的附件内容。 */
+function blobUrl(a){
+  return '/api/blob?hash=' + encodeURIComponent(a.hash || '') + '&name=' + encodeURIComponent(a.name || '') + '&token=' + encodeURIComponent(TOKEN);
+}
+/** 把纯文本里的 http(s) 链接变成可点击、在新窗口打开的 <a>（先转义 HTML 再匹配，杜绝 XSS）。 */
+function linkify(text){
+  return esc(text).replace(/https?:\/\/[^\s<>"']+/g, m => {
+    let trail = '';
+    while(/[),.;:!?，。；：！？)）】》」』]$/.test(m)){ trail = m.slice(-1) + trail; m = m.slice(0, -1); }
+    if(!m) return trail;
+    return `<a class="msg-link" href="${m}" target="_blank" rel="noopener noreferrer">${m}</a>` + trail;
+  });
+}
+function attHtml(a, mine){
+  const nm = esc(a.name || '');
+  const url = (a.hash && a.hash.length === 64) ? blobUrl(a) : '';
+  // 图片 / 视频 / 语音（音频）：下载完成（收到文件已落盘）后直接内联渲染并可播放
+  const ready = !!url && (mine || !!a.path);
+  const cap = `<div class="att-cap"><b>${nm}</b> <span class="dim">${fmtSize(a.size)}</span></div>`;
+  // 只有栅格图片才内联 <img>（SVG 不在服务端内联白名单里，按普通附件下载，避免同源脚本注入）
+  if(a.kind === 'image' && ready && /^.*\.(png|jpe?g|gif|webp|bmp|avif|ico)$/i.test(a.name || '')){
+    return `<div class="att att-media-wrap"><a class="att-img-link" href="${url}" target="_blank" rel="noopener noreferrer" title="${nm}"><img class="att-img" src="${url}" alt="${nm}" loading="lazy"></a>${cap}</div>`;
+  }
+  if(a.kind === 'video' && ready){
+    return `<div class="att att-media-wrap"><video class="att-video" controls preload="metadata" playsinline src="${url}"></video>${cap}</div>`;
+  }
+  if(a.kind === 'audio' && ready){
+    return `<div class="att att-media-wrap"><div class="att-audio-row"><span>🎤</span><audio class="att-audio" controls preload="metadata" src="${url}"></audio></div>${cap}</div>`;
+  }
+  if((a.kind === 'image' || a.kind === 'video' || a.kind === 'audio') && !ready && a.hash){
+    const ico = a.kind === 'image' ? '🖼' : a.kind === 'video' ? '🎞' : '🎤';
+    return `<div class="att"><span>${ico}</span><div style="min-width:0"><div><b>${nm}</b> <span class="dim">${fmtSize(a.size)} · ${t('social.receiving')}</span></div><div class="mono">${esc(a.path||'…')}</div></div></div>`;
+  }
+  const ico = a.kind === 'video' ? '🎞' : a.kind === 'audio' ? '🎤' : a.kind === 'image' ? '🖼' : '📎';
+  const title = url ? `<a class="msg-link" href="${url}" target="_blank" rel="noopener noreferrer" download="${nm}"><b>${nm}</b></a>` : `<b>${nm}</b>`;
+  return `<div class="att"><span>${ico}</span><div style="min-width:0"><div>${title} <span class="dim">${fmtSize(a.size)}</span></div><div class="mono">${esc(a.path||'…')}</div></div></div>`;
 }
 function renderMessages(){
   const box = $('msgs'); if(!box) return;
@@ -111,8 +142,8 @@ function renderMessages(){
     const exp = ttl > 0 ? ((m.received_ms || m.ts_ms) + ttl * 1000) : 0;
     return `<div class="msg ${m.mine?'mine':''}">
       <div class="meta"><span>${esc(m.nickname||'')}</span><span>${fmtTs(m.ts_ms)}</span>${exp?`<span class="ttl" data-exp="${exp}"></span>`:''}</div>
-      ${m.text?`<div class="txt">${esc(m.text)}</div>`:''}
-      ${(m.attachments||[]).map(attHtml).join('')}
+      ${m.text?`<div class="txt">${linkify(m.text)}</div>`:''}
+      ${(m.attachments||[]).map(a => attHtml(a, m.mine)).join('')}
     </div>`;
   }).join('') : `<div class="empty">${t('social.chat.empty')}</div>`;
   box.scrollTop = box.scrollHeight;
@@ -256,8 +287,56 @@ function renderAttachList(){
   const box = $('attach-list'); if(!box) return;
   const list = state.social.pending || [];
   box.classList.toggle('hidden', !list.length);
-  box.innerHTML = list.map((f,i) => `<span class="attach-chip" title="${esc(t('social.pendingTip'))}"><span>${/^image\//.test(f.file.type)?'🖼':/^video\//.test(f.file.type)?'🎞':'📎'}</span><span class="nm">${esc(f.name)}</span><span class="dim">${fmtSize(f.size)}</span>${f.pct!=null?`<span class="pct">${f.pct}%</span>`:''}<button title="${esc(t('social.remove'))}" onclick="removePending(${i})" ${f.pct!=null?'disabled':''}>×</button></span>`).join('');
+  box.innerHTML = list.map((f,i) => `<span class="attach-chip" title="${esc(t('social.pendingTip'))}"><span>${/^image\//.test(f.file.type)?'🖼':/^video\//.test(f.file.type)?'🎞':/^audio\//.test(f.file.type)?'🎤':'📎'}</span><span class="nm">${esc(f.name)}</span><span class="dim">${fmtSize(f.size)}</span>${f.pct!=null?`<span class="pct">${f.pct}%</span>`:''}<button title="${esc(t('social.remove'))}" onclick="removePending(${i})" ${f.pct!=null?'disabled':''}>×</button></span>`).join('');
 }
+/* ---- 语音消息：浏览器录音（MediaRecorder）→ 作为音频附件发送 → 双方消息内直接播放 ---- */
+let __rec = null, __recChunks = [], __recStart = 0, __recTimer = null, __recStream = null;
+function pickVoiceMime(){
+  const cands = [['audio/webm;codecs=opus','weba'],['audio/ogg;codecs=opus','ogg'],['audio/mp4','m4a'],['audio/webm','weba']];
+  for(const [mime, ext] of cands){ if(window.MediaRecorder && MediaRecorder.isTypeSupported(mime)) return {mime, ext}; }
+  return null;
+}
+function stopVoiceUi(){
+  if(__recTimer){ clearInterval(__recTimer); __recTimer = null; }
+  if(__recStream){ try{ __recStream.getTracks().forEach(tr => tr.stop()); }catch(e){} __recStream = null; }
+  const btn = $('btn-voice'); if(btn && btn.classList.contains('recording')){ btn.classList.remove('recording'); btn.textContent = '🎤'; btn.title = t('social.voice'); }
+  if(__rec && __rec.state === 'recording'){ try{ __rec.onstop = null; __rec.stop(); }catch(e){} }
+  __rec = null; __recChunks = [];
+}
+window.toggleVoice = async () => {
+  if(__rec && __rec.state === 'recording'){ try{ __rec.stop(); }catch(e){ stopVoiceUi(); } return; }
+  if(!state.social.sel){ toast(t('social.pickChannelFirst'),'err'); return; }
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder){ toast(t('social.voiceUnsupported'),'err'); return; }
+  const pk = pickVoiceMime(); if(!pk){ toast(t('social.voiceUnsupported'),'err'); return; }
+  let stream;
+  try{ stream = await navigator.mediaDevices.getUserMedia({audio:true}); }
+  catch(e){ toast(t('social.voiceDenied'),'err'); return; }
+  try{
+    __recChunks = []; __recStream = stream;
+    const rec = new MediaRecorder(stream, {mimeType: pk.mime});
+    __rec = rec; __recStart = Date.now();
+    rec.ondataavailable = e => { if(e.data && e.data.size) __recChunks.push(e.data); };
+    rec.onstop = () => {
+      if(__recTimer){ clearInterval(__recTimer); __recTimer = null; }
+      try{ stream.getTracks().forEach(tr => tr.stop()); }catch(e){}
+      __recStream = null;
+      const btn = $('btn-voice'); if(btn){ btn.classList.remove('recording'); btn.textContent = '🎤'; btn.title = t('social.voice'); }
+      const chunks = __recChunks.slice();
+      __rec = null; __recChunks = [];
+      if(!__sdAlive) return;
+      const blob = new Blob(chunks, {type: pk.mime});
+      if(!blob.size){ toast(t('social.voiceEmpty'),'err'); return; }
+      const d = new Date(), pad = n => String(n).padStart(2,'0');
+      const fname = `voice-${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${pk.ext}`;
+      addFiles([new File([blob], fname, {type: pk.mime})]);
+      sendPendingFiles();
+    };
+    rec.start();
+    const btn = $('btn-voice'); if(btn){ btn.classList.add('recording'); btn.textContent = '⏹'; btn.title = t('social.voiceStop'); }
+    __recTimer = setInterval(() => { const b = $('btn-voice'); if(b && __rec){ b.textContent = '⏹ ' + Math.floor((Date.now() - __recStart) / 1000) + 's'; } }, 500);
+  }catch(e){ stopVoiceUi(); toast(String(e && e.message || e),'err'); }
+};
+
 function uploadFileChunked(file, channel, caption, onProgress){
   return new Promise((resolve, reject) => {
     const qs = 'channel=' + q(channel) + '&name=' + q(file.name || 'file.bin') + (caption ? '&text=' + q(caption) : '');
@@ -322,8 +401,8 @@ SD.on({
     randomChatDefaults(false);
     await loadSocial();
   },
-  hide: () => { const c = document.querySelector('.content'); if (c) c.classList.remove('content-fixed'); },
-  destroy: () => { __sdAlive = false; },
+  hide: () => { stopVoiceUi(); const c = document.querySelector('.content'); if (c) c.classList.remove('content-fixed'); },
+  destroy: () => { __sdAlive = false; stopVoiceUi(); },
   lang: () => {
     const bs = $('btn-save-profile'); if (bs) bs.textContent = t('social.saveProfile');
     if (!state.social.channels) return;   // 频道数据还没加载时无需重绘（首次加载后 loadSocial 会渲染）

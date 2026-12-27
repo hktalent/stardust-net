@@ -97,11 +97,18 @@ pub struct ReceiveFilter {
     pub image: bool,
     pub video: bool,
     pub file: bool,
+    /// 语音/音频附件（旧版 profile 文件没有该字段时默认允许接收）
+    #[serde(default = "default_true")]
+    pub audio: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ReceiveFilter {
     fn default() -> Self {
-        ReceiveFilter { image: true, video: true, file: true }
+        ReceiveFilter { image: true, video: true, file: true, audio: true }
     }
 }
 
@@ -110,19 +117,21 @@ impl ReceiveFilter {
         match kind {
             "image" => self.image,
             "video" => self.video,
+            "audio" => self.audio,
             _ => self.file,
         }
     }
     fn from_csv(s: &str) -> Result<ReceiveFilter, String> {
-        let mut f = ReceiveFilter { image: false, video: false, file: false };
+        let mut f = ReceiveFilter { image: false, video: false, file: false, audio: false };
         for part in s.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()) {
             match part.as_str() {
                 "image" | "img" | "图片" => f.image = true,
                 "video" | "视频" => f.video = true,
+                "audio" | "voice" | "语音" | "音频" => f.audio = true,
                 "file" | "files" | "文件" => f.file = true,
                 "all" | "全部" => f = ReceiveFilter::default(),
                 "none" | "无" => {}
-                other => return Err(format!("未知接收类型: {other}（可用: image,video,file,all,none）")),
+                other => return Err(format!("未知接收类型: {other}（可用: image,video,audio,file,all,none）")),
             }
         }
         Ok(f)
@@ -134,6 +143,9 @@ impl ReceiveFilter {
         }
         if self.video {
             v.push("video");
+        }
+        if self.audio {
+            v.push("audio");
         }
         if self.file {
             v.push("file");
@@ -259,6 +271,7 @@ pub fn kind_from_name(name: &str) -> &'static str {
     match ext.as_str() {
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "avif" => "image",
         "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "flv" | "wmv" | "ts" => "video",
+        "mp3" | "wav" | "m4a" | "aac" | "ogg" | "oga" | "opus" | "flac" | "weba" | "amr" | "aif" | "aiff" | "caf" => "audio",
         _ => "file",
     }
 }
@@ -276,6 +289,14 @@ pub fn mime_from_name(name: &str) -> &'static str {
         "mov" => "video/quicktime",
         "webm" => "video/webm",
         "mkv" => "video/x-matroska",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "weba" => "audio/webm",
+        "flac" => "audio/flac",
+        "aif" | "aiff" => "audio/aiff",
         "pdf" => "application/pdf",
         "txt" | "md" | "log" => "text/plain",
         "zip" => "application/zip",
@@ -559,7 +580,7 @@ impl SocialPlugin {
 
     fn cmd_channel(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         let Some(sub) = args.first() else {
-            return Err("用法: social channel create <名称> [--anon] [--token 令牌] [--desc 简介] [--receive image,video,file] | join <名称> | join --token <令牌> [--name 标签] | leave <名称> | list".into());
+            return Err("用法: social channel create <名称> [--anon] [--token 令牌] [--desc 简介] [--receive image,video,audio,file] | join <名称> | join --token <令牌> [--name 标签] | leave <名称> | list".into());
         };
         let rest = &args[1..];
         match sub.as_str() {
@@ -667,7 +688,7 @@ impl SocialPlugin {
                 "note": "匿名频道：频道名与聊天者昵称均不对外广播，凭令牌加入；请通过可信渠道分享邀请。",
             }));
         }
-        let name = name.ok_or("用法: social channel create <频道名> [--desc 简介] [--receive image,video,file]")?;
+        let name = name.ok_or("用法: social channel create <频道名> [--desc 简介] [--receive image,video,audio,file]")?;
         valid_channel_name(&name)?;
         if self.find_channel(&name).is_some() {
             return Err(format!("已加入频道 {name}"));
@@ -1079,7 +1100,7 @@ impl SocialPlugin {
                         continue;
                     }
                     a.name = sanitize_file_name(&a.name);
-                    if !["image", "video", "file"].contains(&a.kind.as_str()) {
+                    if !["image", "video", "audio", "file"].contains(&a.kind.as_str()) {
                         a.kind = kind_from_name(&a.name).to_string();
                     }
                     if !ch.receive.allows(&a.kind) {
@@ -1398,9 +1419,16 @@ mod tests {
     fn kinds_and_mimes() {
         assert_eq!(kind_from_name("photo.JPG"), "image");
         assert_eq!(kind_from_name("clip.mp4"), "video");
+        // 语音/音频附件单独归为 audio，消息里直接内联播放
+        assert_eq!(kind_from_name("voice-20261227-101500.weba"), "audio");
+        assert_eq!(kind_from_name("song.MP3"), "audio");
+        assert_eq!(kind_from_name("clip.ogg"), "audio");
+        assert_eq!(kind_from_name("rec.m4a"), "audio");
         assert_eq!(kind_from_name("notes.pdf"), "file");
         assert_eq!(kind_from_name("noext"), "file");
         assert_eq!(mime_from_name("a.png"), "image/png");
+        assert_eq!(mime_from_name("voice.weba"), "audio/webm");
+        assert_eq!(mime_from_name("song.mp3"), "audio/mpeg");
         assert_eq!(mime_from_name("a.bin"), "application/octet-stream");
     }
 
@@ -1425,7 +1453,19 @@ mod tests {
         assert!(!none.allows("image"));
         assert!(ReceiveFilter::from_csv("bogus").is_err());
         let all = ReceiveFilter::default();
-        assert_eq!(all.to_vec(), vec!["image", "video", "file"]);
+        assert_eq!(all.to_vec(), vec!["image", "video", "audio", "file"]);
+        // audio 作为独立接收类型：可单独放行，也可随 file 一起放行
+        let voice = ReceiveFilter::from_csv("audio").unwrap();
+        assert!(voice.allows("audio"));
+        assert!(!voice.allows("image"));
+        // 只选 image,file 时不收语音
+        assert!(!f.allows("audio"));
+        // 旧版 profile 里没有 audio 字段时，反序列化默认允许接收语音
+        let legacy: ReceiveFilter = serde_json::from_str(r#"{"image":true,"video":true,"file":true}"#).unwrap();
+        assert!(legacy.audio);
+        let off: ReceiveFilter = serde_json::from_str(r#"{"image":true,"video":true,"file":true,"audio":false}"#).unwrap();
+        assert!(!off.allows("audio"));
+        assert!(ReceiveFilter::from_csv("image,video,audio,file").unwrap().to_vec().contains(&"audio"));
 
         assert!(matches_rules(&[], "any", "any", ""));
         assert!(matches_rules(&["星尘".into()], "星尘闲聊", "", ""));

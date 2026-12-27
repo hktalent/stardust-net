@@ -41,7 +41,7 @@
   "social.fileNote": "附言（可选）",
   "social.sendFile": "发送文件",
   "social.attach": "添加文件",
-  "social.attachHint": "点击 ＋ 选择文件，也可把文件拖放到聊天框或直接粘贴发送",
+  "social.attachHint": "点击 ＋ 选择文件，点 🎤 录语音；也可把文件拖放到聊天框或直接粘贴发送",
   "social.dropHint": "松开即可添加文件",
   "social.remove": "移除",
   "social.queued": "已添加 {n} 个文件，点「发送」发出",
@@ -91,7 +91,13 @@
   "social.rndTip": "换一组随机默认值",
   "social.enterHint": "输入框已填好随机默认值：在「频道名 / 简介」里回车 = 创建公开频道并进入；在「本地标签 / 匿名令牌」里回车 = 开启匿名聊天（粘贴别人的令牌再回车 = 加入对方的匿名频道）。",
   "social.copyToken": "复制令牌",
-  "social.tokenCopied": "匿名频道令牌已复制"
+  "social.tokenCopied": "匿名频道令牌已复制",
+  "social.voice": "录制语音",
+  "social.voiceStop": "停止录音并发送",
+  "social.voiceUnsupported": "当前浏览器不支持录音（需要麦克风与 MediaRecorder）",
+  "social.voiceDenied": "无法使用麦克风：未授权或被占用",
+  "social.voiceEmpty": "没有录到声音",
+  "social.receiving": "接收中…"
  },
  "en": {
   "social.profile": "Profile",
@@ -135,7 +141,7 @@
   "social.fileNote": "Note (optional)",
   "social.sendFile": "Send file",
   "social.attach": "Add files",
-  "social.attachHint": "Click ＋ to pick files, or drag & drop / paste them into the chat",
+  "social.attachHint": "Click ＋ to pick files, click 🎤 to record voice, or drag & drop / paste files into the chat",
   "social.dropHint": "Release to attach files",
   "social.remove": "Remove",
   "social.queued": "{n} file(s) attached — press Send to deliver",
@@ -185,6 +191,12 @@
   "social.rndTip": "New random defaults",
   "social.enterHint": "Inputs are pre-filled with random defaults: press Enter in “Channel name / Description” to create and enter a public channel; press Enter in “Local label / Anonymous token” to start an anonymous chat (paste someone else's token and press Enter to join their anonymous channel).",
   "social.copyToken": "Copy token",
-  "social.tokenCopied": "Anonymous channel token copied"
+  "social.tokenCopied": "Anonymous channel token copied",
+  "social.voice": "Record voice message",
+  "social.voiceStop": "Stop and send",
+  "social.voiceUnsupported": "Voice recording is not supported in this browser (needs microphone + MediaRecorder)",
+  "social.voiceDenied": "Microphone unavailable: permission denied or in use",
+  "social.voiceEmpty": "Recording is empty",
+  "social.receiving": "receiving…"
  }
 }

@@ -39,8 +39,8 @@
                 <div class="row">
                   <input type="text" id="new-ch-name" data-i-ph="social.newChPh" placeholder="公开频道名" style="flex:1">
                   <select id="new-ch-recv" style="width:auto">
-                    <option value="image,video,file" data-i="social.recvAll">全部</option>
-                    <option value="image,file" data-i="social.recvNoVideo">不含视频</option>
+                    <option value="image,video,audio,file" data-i="social.recvAll">全部</option>
+                    <option value="image,audio,file" data-i="social.recvNoVideo">不含视频</option>
                     <option value="image" data-i="social.recvImage">仅图片</option>
                     <option value="none" data-i="social.recvNone">不接收附件</option>
                   </select>
@@ -89,11 +89,12 @@
                 <div id="attach-list" class="attach-list hidden"></div>
                 <div class="row composer">
                   <button id="btn-attach" class="attach-btn" data-i-title="social.attach" title="添加文件" onclick="$('msg-file-pick').click()">＋</button>
+                  <button id="btn-voice" class="attach-btn" data-i-title="social.voice" title="录制语音" onclick="toggleVoice()">🎤</button>
                   <input type="file" id="msg-file-pick" multiple class="hidden" onchange="onPickFiles(this.files); this.value='';">
                   <input type="text" id="msg-text" data-i-ph="social.chat.textPh" placeholder="输入消息，回车发送" style="flex:1;min-width:0" onkeydown="if(event.key==='Enter')sendText()">
                   <button class="primary" onclick="sendText()" data-i="social.send">发送</button>
                 </div>
-                <div class="hint" data-i="social.attachHint">点击 ＋ 选择文件，也可把文件拖放到聊天框或直接粘贴发送</div>
+                <div class="hint" data-i="social.attachHint">点击 ＋ 选择文件，点 🎤 录语音；也可把文件拖放到聊天框或直接粘贴发送</div>
               </div>
               <div class="drop-hint" data-i="social.dropHint">松开即可添加文件</div>
             </div>

@@ -145,6 +145,42 @@ impl RuntimeHandle {
                     "open_streams": self.shared.handles.lock().unwrap().len(),
                 }})
             }
+            // 把本地 blob 存储里的内容导出到某子模块的缓存目录（供本地 Web 控制台流式内联预览图片/音视频）。
+            // 缓存落在 data/<plugin>/cache/preview/ 下，子模块卸载时随 cache 一并清除；重复请求直接命中缓存。
+            "blob_preview" => {
+                let hash_hex = req.get("hash").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+                let plugin = req
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                    .unwrap_or("social")
+                    .to_string();
+                let hash = match crate::effects::parse_hash(&hash_hex) {
+                    Ok(h) => h,
+                    Err(e) => return json!({"ok": false, "error": e}),
+                };
+                let dir = self.shared.paths.plugin_data_dir(&plugin).join("cache").join("preview");
+                let dest = dir.join(&hash_hex);
+                if !dest.exists() {
+                    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+                        return json!({"ok": false, "error": format!("创建预览缓存目录失败: {e}")});
+                    }
+                    let tmp = dir.join(format!(".{}.tmp-{}", hash_hex, crate::util::random_hex(4)));
+                    match self.shared.store.blobs().export(hash, &tmp).await {
+                        Ok(_bytes) => {
+                            if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+                                let _ = tokio::fs::remove_file(&tmp).await;
+                                return json!({"ok": false, "error": format!("预览缓存落盘失败: {e}")});
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            return json!({"ok": false, "error": format!("blob 尚未就绪或不存在: {e}")});
+                        }
+                    }
+                }
+                json!({"ok": true, "output": {"path": dest.to_string_lossy(), "hash": hash_hex}})
+            }
             "stop" => {
                 let _ = self.shutdown.send(true);
                 json!({"ok": true, "output": "守护进程正在退出"})

@@ -128,7 +128,12 @@ Security model: `/api/rpc` forwards requests verbatim to the daemon IPC (`ipc.so
 | Avatar / gender | `profile set --avatar <image>` (avatars are synced on demand to channel members via blobs), `--gender m|f|o|n` |
 | Public channels | The channel name derives the gossip topic; the channel is announced periodically on the public discovery topic and is searchable; when all members go offline the channel is removed and stops broadcasting |
 | Anonymous channels | The topic is derived from a 128-bit invite token; the channel name and real nicknames are never broadcast — members appear as `anon·xxxxxxxx` |
-| Messages and files | Text / image / video / generic files; attachments go through iroh-blobs and are saved to `~/.stardust/data/social/received/<channel>/` |
+| Messages and files | Text / image / audio (voice) / video / generic files; attachments go through iroh-blobs and are saved to `~/.stardust/data/social/received/<channel>/` |
+| Inline media | Images render inline (click opens the original in a new window); video and voice/audio attachments get built-in `<video>` / `<audio>` players with seeking (the console serves them from `/api/blob` with HTTP Range support, only raster images / audio / video are served inline — SVG, HTML and unknown types are forced to download) |
+| Links in messages | `http(s)://` links in message text are auto-linked and open in a new window (`target="_blank" rel="noopener noreferrer"`); HTML is escaped first, so no script injection |
+| Voice messages | The 🎤 button in the composer records from the microphone (`MediaRecorder`, Opus/WebM→`.weba`, Ogg→`.ogg`, MP4→`.m4a`), auto-uploads and sends it as an `audio` attachment that both sides can play inline |
+| Encrypted transport | Messages and blobs travel only over iroh QUIC (TLS 1.3, endpoint public keys are the node identities) plus Ed25519-signed envelopes; the relay only forwards ciphertext |
+| Async, chunked, concurrent transfer | `send-file` returns immediately (it only streams the file into the local blob store and publishes its hash); the receiver pulls chunks on demand — iroh-blobs splits every file into 16 KiB BLAKE3 (Bao) chunks (256 KiB chunk groups) verified while streaming; each upload/download effect runs in its own `tokio::spawn` task on the multi-threaded runtime (one worker per CPU core), so several files transfer in parallel |
 | Discovery rules | `profile set --rule <keyword>` adds keywords matched against nicknames, channel names and descriptions; matches push `social/discover` notifications |
 | Receive filter | `send-file` respects the channel's `--receive image,video,file` filter; sending above the policy `max_attachment_bytes` is rejected |
 | Auto-delete (TTL) | **On by default: every message is deleted 1 minute (60 s) after this node received it.** Each message shows a live countdown (`⏳ 42s`); the plugin's 1-second tick removes expired messages from the local store and emits `social/expired`. `social profile set --auto-delete <seconds>` changes the TTL (1–86400 s) and `--auto-delete off` disables it (also a checkbox + seconds box in the console's chat toolbar). The countdown is per receiving node and local-only — it does not recall the copy already stored on a peer |
@@ -139,13 +144,14 @@ Security model: `/api/rpc` forwards requests verbatim to the daemon IPC (`ipc.so
 stardust social whoami
 stardust social profile set --nick star --gender m --avatar ~/avatar.png
 stardust social profile set --rule stardust --rule alice
-stardust social channel create stardust-lounge --desc "public channel" --receive image,video,file
+stardust social channel create stardust-lounge --desc "public channel" --receive image,video,audio,file
 stardust social channel create --anon                       # prints the anonymous invite token
 stardust social channel join --token <token> --name secret-group
 stardust social channels
 stardust social discover [--rule <keyword>] [--all]
 stardust social send stardust-lounge "hello"
 stardust social send-file stardust-lounge ~/Pictures/a.png --text "caption"
+stardust social send-file stardust-lounge ~/voice-1.weba   # audio attachments are classified as kind=audio
 stardust social recv stardust-lounge [--limit 50]
 stardust social channel leave stardust-lounge
 stardust social profile set --auto-delete 60      # default: delete each message 60 s after receipt; use 'off' to disable
@@ -251,7 +257,7 @@ Stored in `~/.stardust/policy.json`, inspectable and editable with `stardust pol
 ## 8. Security and Privacy Notes
 
 - The node identity key lives in `~/.stardust/identity.key` (0600). Lose it and you lose the identity — keep a backup; **never export it on an untrusted machine**.
-- Every gossip message carries an application-layer Ed25519 envelope (`from / ts / nonce / body / sig`); messages with a time skew over 600 seconds or a bad signature are dropped. Blob downloads are verified against their BLAKE3 hash.
+- All P2P traffic (gossip messages, blob chunks, app streams) runs over iroh QUIC connections encrypted with TLS 1.3; each endpoint authenticates with its node key, the relay never sees plaintext. Every gossip message additionally carries an application-layer Ed25519 envelope (`from / ts / nonce / body / sig`); messages with a time skew over 600 seconds or a bad signature are dropped. Blob downloads are verified against their BLAKE3 hash.
 - Anonymous channels only hide the channel name and nicknames from broadcast; your public IP / direct addresses may still be visible to peers (as in every P2P network). For stronger anonymity use `--no-relay` on a trusted LAN, or put the node behind a system-level VPN/Tor.
 - `--no-relay` uses iroh `Minimal` presets with relay disabled; the endpoint only accepts direct addresses from known node tickets.
 - The repository contains no real credentials, domains or user data; tests use synthetic values.

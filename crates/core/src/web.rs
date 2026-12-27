@@ -171,6 +171,12 @@ async fn handle_conn(stream: TcpStream, paths: Paths, token: String) -> std::io:
             };
             respond(&mut wr, 200, "application/json; charset=utf-8", &serde_json::to_vec(&resp).unwrap()).await
         }
+        ("GET", "/api/blob") => {
+            if !authorized {
+                return respond(&mut wr, 401, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "未授权：缺少或错误的访问令牌"})).unwrap()).await;
+            }
+            handle_blob_get(&mut wr, &paths, &query, &headers).await
+        }
         ("GET", "/api/events") => {
             if !authorized {
                 return respond(&mut wr, 401, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "未授权"})).unwrap()).await;
@@ -329,6 +335,154 @@ fn valid_upload_channel(name: &str) -> bool {
         && !name.chars().any(|c| c.is_control() || c == '/' || c == '\\')
 }
 
+/// 可按「内联预览」方式返回的媒体类型白名单（按文件名扩展名判断，不信任客户端传入的 MIME）。
+/// 只允许栅格图片、常见音视频容器；SVG/HTML 等可执行脚本的格式一律按附件下载，避免同源脚本注入。
+fn preview_content_type(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "weba" => "audio/webm",
+        "flac" => "audio/flac",
+        _ => return None,
+    })
+}
+
+/// RFC 5987 风格的百分号编码（用于 Content-Disposition 的 filename*）。
+fn pct_encode_uri_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// 解析单段 `Range: bytes=start-end` 请求头，返回闭区间 (start, end)。
+fn parse_byte_range(header: &str, total: u64) -> Result<(u64, u64), ()> {
+    let spec = header.trim().strip_prefix("bytes=").ok_or(())?;
+    let spec = spec.split(',').next().unwrap_or("").trim();
+    let (a, b) = spec.split_once('-').ok_or(())?;
+    if total == 0 {
+        return Err(());
+    }
+    if a.is_empty() {
+        // 后缀形式：bytes=-N（最后 N 字节）
+        let n: u64 = b.parse().map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        return Ok((total.saturating_sub(n), total - 1));
+    }
+    let start: u64 = a.parse().map_err(|_| ())?;
+    if start >= total {
+        return Err(());
+    }
+    let end = if b.is_empty() { total - 1 } else { b.parse::<u64>().map_err(|_| ())?.min(total - 1) };
+    if end < start {
+        return Err(());
+    }
+    Ok((start, end))
+}
+
+/// `GET /api/blob?hash=<hex>&name=<文件名>&token=<令牌>`：把本机 blob 存储里的附件流式返回给浏览器，
+/// 支持 Range 请求（视频拖动进度条 / 音频 seek），内容只来自守护进程导出的只读预览缓存。
+async fn handle_blob_get<W: AsyncWriteExt + Unpin>(
+    wr: &mut W,
+    paths: &Paths,
+    query: &str,
+    headers: &HashMap<String, String>,
+) -> std::io::Result<()> {
+    let bad = |msg: &str| json!({"ok": false, "error": msg});
+    let hash = query_param(query, "hash").unwrap_or_default().trim().to_ascii_lowercase();
+    if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return respond(wr, 400, "application/json; charset=utf-8", &json_resp_bytes(&bad("缺少或非法的 hash"))).await;
+    }
+    let name = sanitize_upload_name(&query_param(query, "name").unwrap_or_default());
+    let resp = match ipc::request(paths, json!({"id": 1, "cmd": "blob_preview", "hash": hash, "plugin": "social"})).await {
+        Ok(v) => v,
+        Err(e) => return respond(wr, 500, "application/json; charset=utf-8", &json_resp_bytes(&bad(&format!("请求守护进程失败: {e:#}")))).await,
+    };
+    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = resp.get("error").and_then(Value::as_str).unwrap_or("blob 不可用").to_string();
+        return respond(wr, 404, "application/json; charset=utf-8", &json_resp_bytes(&bad(&msg))).await;
+    }
+    let path = resp.pointer("/output/path").and_then(Value::as_str).unwrap_or("").to_string();
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(e) => return respond(wr, 500, "application/json; charset=utf-8", &json_resp_bytes(&bad(&format!("打开预览缓存失败: {e}")))).await,
+    };
+    let total = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(e) => return respond(wr, 500, "application/json; charset=utf-8", &json_resp_bytes(&bad(&format!("读取文件信息失败: {e}")))).await,
+    };
+    let inline_ct = preview_content_type(&name);
+    let (status, content_type, disposition) = match inline_ct {
+        Some(ct) => (200u16, ct, "inline".to_string()),
+        None => (
+            200u16,
+            "application/octet-stream",
+            format!("attachment; filename=\"download.bin\"; filename*=UTF-8''{}", pct_encode_uri_component(&name)),
+        ),
+    };
+    let mut start: u64 = 0;
+    let mut end: u64 = total.saturating_sub(1);
+    let mut status = status;
+    if let Some(rh) = headers.get("range") {
+        match parse_byte_range(rh, total) {
+            Ok((s, e)) => {
+                start = s;
+                end = e;
+                status = 206;
+            }
+            Err(()) => {
+                let head = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                wr.write_all(head.as_bytes()).await?;
+                return wr.flush().await;
+            }
+        }
+    }
+    let len: u64 = if total == 0 { 0 } else { end - start + 1 };
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nCache-Control: private, max-age=3600\r\nContent-Disposition: {disposition}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
+        reason = if status == 206 { "Partial Content" } else { "OK" }
+    );
+    if status == 206 {
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+    }
+    head.push_str("\r\n");
+    wr.write_all(head.as_bytes()).await?;
+    if len > 0 {
+        let mut file = file;
+        use tokio::io::AsyncSeekExt;
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+        let mut limited = file.take(len);
+        tokio::io::copy(&mut limited, wr).await?;
+    }
+    wr.flush().await
+}
+
 fn json_resp_bytes(v: &Value) -> Vec<u8> {
     serde_json::to_vec(v).unwrap_or_default()
 }
@@ -445,5 +599,44 @@ async fn prune_uploads(dir: &std::path::Path) {
                 let _ = tokio::fs::remove_file(&p).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_types_whitelist_media_only() {
+        assert_eq!(preview_content_type("a.PNG"), Some("image/png"));
+        assert_eq!(preview_content_type("clip.mp4"), Some("video/mp4"));
+        assert_eq!(preview_content_type("voice-1.weba"), Some("audio/webm"));
+        assert_eq!(preview_content_type("song.mp3"), Some("audio/mpeg"));
+        // SVG/HTML/JS/未知类型不允许内联，只能作为附件下载
+        assert_eq!(preview_content_type("x.svg"), None);
+        assert_eq!(preview_content_type("x.html"), None);
+        assert_eq!(preview_content_type("x.js"), None);
+        assert_eq!(preview_content_type("x.bin"), None);
+        assert_eq!(preview_content_type("noext"), None);
+    }
+
+    #[test]
+    fn byte_range_parsing() {
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Ok((0, 99)));
+        assert_eq!(parse_byte_range("bytes=100-", 1000), Ok((100, 999)));
+        assert_eq!(parse_byte_range("bytes=900-5000", 1000), Ok((900, 999)));
+        assert_eq!(parse_byte_range("bytes=-200", 1000), Ok((800, 999)));
+        assert_eq!(parse_byte_range("bytes=0-0", 1), Ok((0, 0)));
+        assert!(parse_byte_range("bytes=1000-", 1000).is_err());
+        assert!(parse_byte_range("bytes=5-1", 1000).is_err());
+        assert!(parse_byte_range("items=0-1", 1000).is_err());
+        assert!(parse_byte_range("bytes=abc", 1000).is_err());
+        assert!(parse_byte_range("bytes=0-1", 0).is_err());
+    }
+
+    #[test]
+    fn pct_encode_keeps_unreserved() {
+        assert_eq!(pct_encode_uri_component("a-b_c.d~e"), "a-b_c.d~e");
+        assert_eq!(pct_encode_uri_component("中文 1.png"), "%E4%B8%AD%E6%96%87%201.png");
     }
 }
