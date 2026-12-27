@@ -23,7 +23,7 @@ pub const DEFAULT_GITHUB_API: &str = "https://api.github.com/repos/hktalent/star
 pub const CHECKSUMS_ASSET: &str = "checksums.json";
 pub const CHECKSUMS_SIG_ASSET: &str = "checksums.json.sig";
 /// 编译期内置的发布签名公钥（hex Ed25519）。非空时要求 `checksums.json.sig` 存在且验签通过。
-pub const RELEASE_PUBKEY_HEX: &str = "b2d9e89b4bfec8ba15d3ad70d6edc779fdad90a21abd42aaa2b5c70dad95e5fd";
+pub const RELEASE_PUBKEY_HEX: &str = "5a6401c497383616e9302728f6906f79b13d15293386fdd410c38d6502c0ebad";
 
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
