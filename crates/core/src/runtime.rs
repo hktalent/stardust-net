@@ -201,19 +201,44 @@ impl RuntimeHandle {
             }
             "plugin_load" => {
                 let name = req.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                if name.is_empty() {
+                    return json!({"ok": false, "error": "需要 name"});
+                }
+                let cfg_path = self.shared.paths.config();
+                let mut cfg = NodeConfig::load(&cfg_path);
+                // 启动时不检查更新；只有用户点击「加载」时才并发查询 sdn / GitHub / P2P，
+                // 选择最新版本，校验（BLAKE3）后安装，再加载。更新失败自动回退本地版本。
+                let mut update = Value::Null;
+                if cfg.plugin_update_on_load && crate::plugin_update::enabled() {
+                    // 已加载的先卸载：释放旧动态库（Windows 需先卸载才能替换文件），随后统一加载
+                    if self.plugins.has(&name).await {
+                        let _ = self.plugins.unload(&name).await;
+                        let _ = self.hub.leave_all(&name).await;
+                    }
+                    update = crate::plugin_update::check_and_update(&self.shared, &self.hub, &self.plugins, &name).await;
+                }
                 match self.plugins.load(&name).await {
-                    Ok(v) => {
+                    Ok(mut v) => {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("update".to_string(), update);
+                        }
                         // 持久化：加入 config.enabled_plugins（下次启动自动加载）
-                        let cfg_path = self.shared.paths.config();
-                        let mut cfg = NodeConfig::load(&cfg_path);
                         if !cfg.enabled_plugins.contains(&name) {
                             cfg.enabled_plugins.push(name.clone());
                             let _ = cfg.save(&cfg_path);
                         }
                         json!({"ok": true, "output": v})
                     }
-                    Err(e) => json!({"ok": false, "error": e}),
+                    Err(e) => json!({"ok": false, "error": e, "update": update}),
                 }
+            }
+            "plugin_check_update" => {
+                let name = req.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                if name.is_empty() {
+                    return json!({"ok": false, "error": "需要 name"});
+                }
+                let rep = crate::plugin_update::check_and_update(&self.shared, &self.hub, &self.plugins, &name).await;
+                json!({"ok": true, "output": rep})
             }
             "plugin_unload" => {
                 let name = req.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -615,9 +640,14 @@ pub async fn run_daemon(
         }
     }
 
-    // 9. 加入发现主题
+    // 9. 加入发现主题与子程序发布主题（供点击「加载」时向对等节点查询最新版本）
+    crate::plugin_update::ensure_crypto_provider();
     if let Err(e) = hub.join("", &discovery_topic).await {
         crate::log_line("warn", &format!("加入发现主题失败: {e}"));
+    }
+    let release_topic = crate::plugin_update::release_topic();
+    if let Err(e) = hub.join("", &release_topic).await {
+        crate::log_line("warn", &format!("加入子程序发布主题失败: {e}"));
     }
 
     // 10. gossip 事件循环
@@ -637,6 +667,10 @@ pub async fn run_daemon(
                         shared.touch_peer(&from, None);
                         if topic == discovery {
                             handle_discovery_hello(&shared, &hub, &from, &body, &rt2).await;
+                            continue;
+                        }
+                        if topic == crate::plugin_update::release_topic() {
+                            crate::plugin_update::handle_release_gossip(&shared, &hub, &from, &body).await;
                             continue;
                         }
                         for plugin in hub.subscribers(&topic).await {

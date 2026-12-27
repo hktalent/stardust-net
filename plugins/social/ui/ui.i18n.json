@@ -97,7 +97,16 @@
   "social.voiceUnsupported": "当前浏览器不支持录音（需要麦克风与 MediaRecorder）",
   "social.voiceDenied": "无法使用麦克风：未授权或被占用",
   "social.voiceEmpty": "没有录到声音",
-  "social.receiving": "接收中…"
+  "social.receiving": "接收中…",
+  "social.rail.profile": "个人资料（点击图标弹出浮动图层修改保存）",
+  "social.rail.profileLbl": "资料",
+  "social.rail.rules": "发现规则",
+  "social.rail.rulesLbl": "规则",
+  "social.rail.channels": "频道（创建 / 加入 / 一键回车开启聊天）",
+  "social.rail.channelsLbl": "频道",
+  "social.rail.discover": "发现公开频道",
+  "social.rail.discoverLbl": "发现",
+  "social.close": "关闭"
  },
  "en": {
   "social.profile": "Profile",
@@ -197,6 +206,15 @@
   "social.voiceUnsupported": "Voice recording is not supported in this browser (needs microphone + MediaRecorder)",
   "social.voiceDenied": "Microphone unavailable: permission denied or in use",
   "social.voiceEmpty": "Recording is empty",
-  "social.receiving": "receiving…"
+  "social.receiving": "receiving…",
+  "social.rail.profile": "Profile (click the icon to open a floating panel and edit/save)",
+  "social.rail.profileLbl": "Profile",
+  "social.rail.rules": "Discovery rules",
+  "social.rail.rulesLbl": "Rules",
+  "social.rail.channels": "Channels (create / join / press Enter to start chatting)",
+  "social.rail.channelsLbl": "Channels",
+  "social.rail.discover": "Discover public channels",
+  "social.rail.discoverLbl": "Discover",
+  "social.close": "Close"
  }
 }

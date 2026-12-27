@@ -1,7 +1,61 @@
-        <div class="social">
-          <div class="col">
-            <div class="card">
-              <h3><span data-i="social.profile">个人资料</span> <span class="sub" data-i="social.profileSub">无需注册 · 随机身份</span></h3>
+<div class="social">
+          <!-- 左侧小图标栏：个人资料 / 发现规则 / 频道 / 发现公开频道 —— 均不默认展开，点击图标弹出浮动图层 -->
+          <div class="rail" id="sd-rail">
+            <button class="rail-btn" id="rail-profile" onclick="openSdDialog('profile')" data-i-title="social.rail.profile" title="个人资料">
+              <span class="ico">👤</span><span class="lbl" data-i="social.rail.profileLbl">资料</span>
+            </button>
+            <button class="rail-btn" id="rail-rules" onclick="openSdDialog('rules')" data-i-title="social.rail.rules" title="发现规则">
+              <span class="ico">🏷</span><span class="lbl" data-i="social.rail.rulesLbl">规则</span>
+            </button>
+            <button class="rail-btn" id="rail-channels" onclick="openSdDialog('channels')" data-i-title="social.rail.channels" title="频道">
+              <span class="ico">#️⃣</span><span class="lbl" data-i="social.rail.channelsLbl">频道</span>
+              <span class="rail-badge hidden" id="ch-badge"></span>
+            </button>
+            <button class="rail-btn" id="rail-discover" onclick="openSdDialog('discover')" data-i-title="social.rail.discover" title="发现公开频道">
+              <span class="ico">🔍</span><span class="lbl" data-i="social.rail.discoverLbl">发现</span>
+            </button>
+          </div>
+
+          <div class="col chatcol">
+            <div class="card chat" id="chat-card">
+              <div class="chat-head">
+                <b id="chat-title" data-i="social.chat.none">未选择频道</b>
+                <span id="chat-badges"></span>
+                <span class="spacer"></span>
+                <span class="sm muted" id="chat-members"></span>
+                <button class="sm ghost" onclick="loadMessages()" data-i="social.chat.refresh">刷新消息</button>
+              </div>
+              <div class="chat-tools">
+                <label class="check sm" id="ttl-label"><input type="checkbox" id="ttl-on" checked onchange="applyTtlSetting()"> <span data-i="social.ttlLabel">收到后自动删除</span></label>
+                <input type="number" id="ttl-secs" min="1" max="86400" step="1" value="60" onchange="applyTtlSetting()">
+                <span class="sm muted" data-i="social.ttlUnit">秒后（默认 60）</span>
+                <span class="spacer"></span>
+                <button class="sm danger" onclick="clearMessages()" data-i="social.clearMsgs">清空消息</button>
+              </div>
+              <div class="msgs" id="msgs"><div class="empty" data-i="social.chat.pick">点击左侧 # 图标创建 / 加入频道，即可开始高匿聊天</div></div>
+              <div class="chat-input" id="chat-input">
+                <div id="attach-list" class="attach-list hidden"></div>
+                <div class="row composer">
+                  <button id="btn-attach" class="attach-btn" data-i-title="social.attach" title="添加文件" onclick="$('msg-file-pick').click()">＋</button>
+                  <button id="btn-voice" class="attach-btn" data-i-title="social.voice" title="录制语音" onclick="toggleVoice()">🎤</button>
+                  <input type="file" id="msg-file-pick" multiple class="hidden" onchange="onPickFiles(this.files); this.value='';">
+                  <input type="text" id="msg-text" data-i-ph="social.chat.textPh" placeholder="输入消息，回车发送" style="flex:1;min-width:0" onkeydown="if(event.key==='Enter')sendText()">
+                  <button class="primary" onclick="sendText()" data-i="social.send">发送</button>
+                </div>
+                <div class="hint" data-i="social.attachHint">点击 ＋ 选择文件，点 🎤 录语音；也可把文件拖放到聊天框或直接粘贴发送</div>
+              </div>
+              <div class="drop-hint" data-i="social.dropHint">松开即可添加文件</div>
+            </div>
+          </div>
+
+          <!-- 浮动图层：个人资料 -->
+          <div class="sd-modal" id="dlg-profile" hidden onclick="if(event.target===this)closeSdDialog('profile')">
+            <div class="sd-dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-profile-title">
+              <div class="sd-dialog-head">
+                <span class="ico">👤</span><b id="dlg-profile-title" data-i="social.profile">个人资料</b>
+                <span class="sub" data-i="social.profileSub">无需注册 · 随机身份</span>
+                <button class="sd-dialog-x" onclick="closeSdDialog('profile')" data-i-title="social.close" title="关闭">×</button>
+              </div>
               <div class="grid" style="gap:10px">
                 <label class="f"><span data-i="social.nick">昵称</span><input type="text" id="pf-nick" maxlength="24"></label>
                 <label class="f"><span data-i="social.gender">性别</span>
@@ -20,21 +74,35 @@
                 </div>
               </div>
             </div>
+          </div>
 
-            <div class="card">
-              <h3><span data-i="social.rules">发现规则</span> <span class="sub" data-i="social.rulesSub">匹配昵称 / 频道名 / 简介</span></h3>
+          <!-- 浮动图层：发现规则 -->
+          <div class="sd-modal" id="dlg-rules" hidden onclick="if(event.target===this)closeSdDialog('rules')">
+            <div class="sd-dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-rules-title">
+              <div class="sd-dialog-head">
+                <span class="ico">🏷</span><b id="dlg-rules-title" data-i="social.rules">发现规则</b>
+                <span class="sub" data-i="social.rulesSub">匹配昵称 / 频道名 / 简介</span>
+                <button class="sd-dialog-x" onclick="closeSdDialog('rules')" data-i-title="social.close" title="关闭">×</button>
+              </div>
               <div class="row">
                 <input type="text" id="pf-rule" data-i-ph="social.rulePh" placeholder="例如：星尘 或 alice" style="flex:1">
                 <button class="sm" onclick="setRule()" data-i="social.setRule">设为规则</button>
                 <button class="sm ghost" onclick="setRule(true)" data-i="social.clear">清空</button>
               </div>
-              <div class="hint" id="rule-hint" style="margin-top:6px"></div>
+              <div class="hint" id="rule-hint"></div>
             </div>
+          </div>
 
-            <div class="card">
-              <h3><span data-i="social.channels">频道</span> <span class="sub" id="ch-count"></span></h3>
+          <!-- 浮动图层：频道（已加入列表 + 创建公开 / 创建匿名 / 输入令牌加入匿名） -->
+          <div class="sd-modal" id="dlg-channels" hidden onclick="if(event.target===this)closeSdDialog('channels')">
+            <div class="sd-dialog wide" role="dialog" aria-modal="true" aria-labelledby="dlg-channels-title">
+              <div class="sd-dialog-head">
+                <span class="ico">#️⃣</span><b id="dlg-channels-title" data-i="social.channels">频道</b>
+                <span class="sub" id="ch-count"></span>
+                <button class="sd-dialog-x" onclick="closeSdDialog('channels')" data-i-title="social.close" title="关闭">×</button>
+              </div>
               <div class="chlist" id="channel-list"></div>
-              <hr style="border:none;border-top:1px solid var(--line);margin:12px 0">
+              <hr style="border:none;border-top:1px solid var(--line);margin:4px 0">
               <div class="grid" style="gap:8px">
                 <div class="row">
                   <input type="text" id="new-ch-name" data-i-ph="social.newChPh" placeholder="公开频道名" style="flex:1">
@@ -60,43 +128,18 @@
                 <div class="hint" data-i="social.chanHint"></div>
               </div>
             </div>
-
-            <div class="card">
-              <h3><span data-i="social.discover">发现公开频道</span> <span class="sub" data-i="social.discoverSub">仅公开频道可被检索</span></h3>
-              <div class="row" style="margin-bottom:8px"><button class="sm primary" onclick="discoverChannels()" data-i="social.discoverBtn">检索附近公开频道</button></div>
-              <div id="discover-list"></div>
-            </div>
           </div>
 
-          <div class="col chatcol">
-            <div class="card chat" id="chat-card">
-              <div class="chat-head">
-                <b id="chat-title" data-i="social.chat.none">未选择频道</b>
-                <span id="chat-badges"></span>
-                <span class="spacer"></span>
-                <span class="sm muted" id="chat-members"></span>
-                <button class="sm ghost" onclick="loadMessages()" data-i="social.chat.refresh">刷新消息</button>
+          <!-- 浮动图层：发现公开频道 -->
+          <div class="sd-modal" id="dlg-discover" hidden onclick="if(event.target===this)closeSdDialog('discover')">
+            <div class="sd-dialog wide" role="dialog" aria-modal="true" aria-labelledby="dlg-discover-title">
+              <div class="sd-dialog-head">
+                <span class="ico">🔍</span><b id="dlg-discover-title" data-i="social.discover">发现公开频道</b>
+                <span class="sub" data-i="social.discoverSub">仅公开频道可被检索</span>
+                <button class="sd-dialog-x" onclick="closeSdDialog('discover')" data-i-title="social.close" title="关闭">×</button>
               </div>
-              <div class="chat-tools">
-                <label class="check sm" id="ttl-label"><input type="checkbox" id="ttl-on" checked onchange="applyTtlSetting()"> <span data-i="social.ttlLabel">收到后自动删除</span></label>
-                <input type="number" id="ttl-secs" min="1" max="86400" step="1" value="60" onchange="applyTtlSetting()">
-                <span class="sm muted" data-i="social.ttlUnit">秒后（默认 60）</span>
-                <span class="spacer"></span>
-                <button class="sm danger" onclick="clearMessages()" data-i="social.clearMsgs">清空消息</button>
-              </div>
-              <div class="msgs" id="msgs"><div class="empty" data-i="social.chat.pick">从左侧选择一个频道，或先创建 / 加入频道</div></div>
-              <div class="chat-input" id="chat-input">
-                <div id="attach-list" class="attach-list hidden"></div>
-                <div class="row composer">
-                  <button id="btn-attach" class="attach-btn" data-i-title="social.attach" title="添加文件" onclick="$('msg-file-pick').click()">＋</button>
-                  <button id="btn-voice" class="attach-btn" data-i-title="social.voice" title="录制语音" onclick="toggleVoice()">🎤</button>
-                  <input type="file" id="msg-file-pick" multiple class="hidden" onchange="onPickFiles(this.files); this.value='';">
-                  <input type="text" id="msg-text" data-i-ph="social.chat.textPh" placeholder="输入消息，回车发送" style="flex:1;min-width:0" onkeydown="if(event.key==='Enter')sendText()">
-                  <button class="primary" onclick="sendText()" data-i="social.send">发送</button>
-                </div>
-                <div class="hint" data-i="social.attachHint">点击 ＋ 选择文件，点 🎤 录语音；也可把文件拖放到聊天框或直接粘贴发送</div>
-              </div>
-              <div class="drop-hint" data-i="social.dropHint">松开即可添加文件</div>
+              <div class="row"><button class="sm primary" onclick="discoverChannels()" data-i="social.discoverBtn">检索附近公开频道</button></div>
+              <div id="discover-list"></div>
             </div>
           </div>
         </div>

@@ -16,7 +16,7 @@ A decentralized, anonymous, end-to-end encrypted P2P communication network. **No
 | Encrypted P2P at the lowest layer | The host is built directly on `iroh` 1.x: `Endpoint` (QUIC/TLS 1.3), `iroh-gossip` (group broadcast), `iroh-blobs` (BLAKE3 content-addressed file transfer) |
 | Basic file transfer | The host owns blob storage and downloads (`iroh-blobs`, with identity checks and size limits from the policy) |
 | Policy engine (rewards/limits/distribution) | `policy.rs` in the host: submodule whitelist, traffic and size limits, trust score (reward/penalty ledger), blocklist, P2P submodule distribution switch |
-| Submodule distribution | Submodules are `cdylib` libraries (`.dylib`/`.so`/`.dll`) managed by `plugin install / fetch / load`; **they cannot run on their own** |
+| Submodule distribution | Submodules are `cdylib` libraries (`.dylib`/`.so`/`.dll`) managed by `plugin install / fetch / load / check-update`; **they cannot run on their own**. Loading a submodule checks `sdn.51pwn.com`, GitHub Releases and P2P peers in parallel, installs the newest version after BLAKE3 verification, and falls back to the local copy if anything fails |
 | Shared dependencies live in the host | Submodules depend only on `stardust-sdk` (~300 lines, plain JSON FFI) and `serde_json`; tokio / iroh / crypto / storage all live in the host binary |
 | Minimal footprint | Submodules link no network or crypto libraries; each release submodule is ~0.4–0.5 MB while the host is ~8.5 MB; unused submodules are never loaded |
 | Command-line operation | `stardust <submodule> <command> ...`, e.g. `stardust social send general hello`; the daemon is started on demand in the background |
@@ -107,7 +107,7 @@ Layout: the sidebar contains Dashboard + Policy + Node Settings plus **one entry
 | Page | What you can do |
 | --- | --- |
 | Dashboard | Node ID / ticket (one-click copy), runtime metrics, **on/off cards for the four submodules** (load/unload, persisted to `enabled_plugins` in `config.json`; loading/unloading also adds/removes the module's UI), add peers (paste a ticket), live event stream |
-| Anonymous Social | Edit nickname / gender / avatar / download folder and discovery rules; create public or anonymous channels, join, leave, search public channels; chat with text, images, videos and files. The composer stays pinned to the bottom while messages scroll (the panel fills the viewport on desktop). Click **＋** to pick files, or **drag & drop / paste** them into the chat card — files are staged as chips (removable, with upload progress), the text box becomes the caption of the first file, and Send delivers everything; open a channel to read messages and attachment paths. **Create / start a chat:** every creation input is pre-filled with a random default (channel name, description, local label, anonymous token — 🎲 re-rolls them); **press Enter in any of them to start chatting at once** — Enter in name/description creates and enters a public channel, Enter in label/token starts an anonymous channel (if you paste someone else's token first, Enter joins theirs); an anonymous channel's token can be copied from the chat header |
+| Anonymous Social | The left side is a slim **icon rail** (👤 profile, 🏷 discovery rules, #️⃣ channels, 🔍 discover public channels) — nothing is expanded by default; clicking an icon opens a **floating panel** (close with ×, Esc or a click on the backdrop) for editing and saving. **Channels** (create public / create anonymous, join by token, the joined-channel list, switch channel) live in the #️⃣ floating panel. Edit nickname / gender / avatar / download folder and discovery rules; create public or anonymous channels, join, leave, search public channels; chat with text, images, videos and files. The composer stays pinned to the bottom while messages scroll (the panel fills the viewport on desktop). Click **＋** to pick files, or **drag & drop / paste** them into the chat card — files are staged as chips (removable, with upload progress), the text box becomes the caption of the first file, and Send delivers everything; open a channel to read messages and attachment paths. **Create / start a chat:** every creation input is pre-filled with a random default (channel name, description, local label, anonymous token — 🎲 re-rolls them); **press Enter in any of them to start chatting at once** — Enter in name/description creates and enters a public channel, Enter in label/token starts an anonymous channel (if you paste someone else's token first, Enter joins theirs); an anonymous channel's token can be copied from the chat header |
 | Service Tunnel | Expose a local/LAN service (`host:port` → `txxx://label.number`, broadcast or private); browse discovered public services and open a local forward in one click; manage active local forwards (click the URL to open it in the browser) |
 | Work Sync | Add sync folders (folder ID + shared password, never stored), see file count / size / online devices / pending downloads per folder, sync now, pause/resume, remove, live sync events |
 | Duplicate Cleanup | Dry-run or apply cleanup on multiple folders (hard-link dedup + empty/temp files to trash), inspect per-item results and freed space |
@@ -216,7 +216,23 @@ stardust dedup config --trash ~/.Trash/stardust   # custom trash folder (default
 - Zero-byte files and temp/backup files (`*.tmp`, `*.bak`, `~$*`, `.DS_Store`, `Thumbs.db`, ...) are **moved to trash** (never deleted outright) under `timestamp/random-dir/original-name`.
 - Skips `.git`, `node_modules`, `$RECYCLE.BIN`, `System Volume Information` and similar folders.
 
-### 5.5 Host commands
+### 5.5 Submodule update on load (three sources)
+
+Nothing is checked at startup. Each time you click **Load** on a submodule (console card) or run `stardust plugin load <name>`, the daemon queries all sources **in parallel**, picks the newest version, verifies it, installs it and then loads it (if every source fails or is unreachable, the local copy is loaded and the check report says why):
+
+| Source | Descriptor URL | Binary |
+| --- | --- | --- |
+| `sdn` | `https://sdn.51pwn.com/stardust/plugins/{name}/{platform}.json` | `url` field, or a sibling `libstardust_plugin_{name}-{platform}.{dylib,so,dll}` |
+| `github` | `https://github.com/hktalent/stardust-net/releases/latest/download/{name}-{platform}.json` | `url` field, or a sibling asset with the same name convention |
+| `p2p` | gossip topic `stardust.plugin.release.v1`: `{"t":"query","name","platform","nonce"}` → `{"t":"offer","nonce","name","platform","version","blake3","size","node"}` | iroh-blobs by BLAKE3 from the offering peer |
+
+- Descriptor JSON: `{ "name", "platform", "version", "blake3", "size", "url"?, "notes"? }`; `platform` is a Rust target triple style string (`x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, ...). Only `https://` URLs are accepted (plus loopback `http://` for local tests).
+- Selection: higher semantic version wins; same version with a different `blake3` counts as a new build (source priority `sdn` > `github` > `http` > `p2p`); identical `blake3` means no update. Downloads must match the descriptor's `blake3`. P2P installs additionally require `allow_plugin_distribution=true` and the peer's trust score ≥ `min_trust_for_plugin_distribution`.
+- Timing: HTTP requests time out after 4 s each, the P2P offer window is 1.8 s, so a click takes ~2–4 s in the worst case.
+- Settings (`config.json`): `plugin_update_on_load` (default `true`, set `false` to only load the local copy) and `plugin_update_sources` (array of URL templates with `{name}` / `{platform}`; empty = the two defaults above). Environment overrides: `STARDUST_PLUGIN_UPDATE=0` disables the check, `STARDUST_PLUGIN_SOURCES` replaces the whole template list, `STARDUST_PLUGIN_SDN_BASE` / `STARDUST_PLUGIN_GITHUB_BASE` replace the two base URLs, `STARDUST_PLUGIN_P2P_WAIT_MS` changes the P2P wait.
+- The console shows the version from `manifest.json` on each card, disables the button with “Checking…” while querying and reports the result as a toast (`updated x → y (source …)` / `already up to date` / `update failed, loaded local copy`). `stardust plugin check-update <name>` prints the same check report without loading.
+
+### 5.6 Host commands
 
 ```bash
 stardust covenant                                   # covenant text + digest + consent status
@@ -225,8 +241,8 @@ stardust daemon [--no-relay] [--plugins social,tunnel] [--peer <ticket>]...   # 
 stardust status [--json]                            # status (includes node ticket)
 stardust stop
 stardust peer list | stardust peer add <node ticket|node id>
-stardust policy show | trust <peer> <+/-score> [reason] | block <peer> | unblock <peer> | allow-dist true|false
-stardust plugin list | install <library> | load <name> | fetch <node> <hash> <name>
+stardust policy show | trust <peer> <+/-score> [reason] | block <peer> | unblock <peer> | allow-dist [--enable]
+stardust plugin list | install <library> | load <name> | fetch <node> <hash> <name> | check-update <name>
 stardust subscribe social/ tunnel/ sync/            # subscribe to event streams
 stardust web [--listen 127.0.0.1:9787] [--no-open] [--token <token>]   # local web console (desktop UI)
 ```

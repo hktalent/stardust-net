@@ -68,6 +68,7 @@
 - `plugin install <file>` 把动态库复制到 `<data_dir>/plugins/`、计算 BLAKE3 校验和并写 `plugins/manifest.json`。
 - `plugin fetch <peer> <hash> <name>` 从可信节点经 blob 存储拉取子程序，要求策略 `allow_plugin_distribution=true` 且对端信任分 ≥ `min_trust_for_plugin_distribution`；安装成功后奖励对端信任分。
 - 加载前检查：策略白名单 `allowed_plugins`、策略不受信任的 `PluginLoad` 拒绝、manifest 校验和匹配、`abi_version` 一致。
+- 按需更新（`plugin_update.rs`）：启动时不检查；`plugin_load` / `plugin_check_update` 时并发查询 sdn / GitHub 描述符（`https://sdn.51pwn.com/stardust/plugins/{name}/{platform}.json`、GitHub Releases `{name}-{platform}.json`）与 P2P 发布主题（`stardust.plugin.release.v1`，query → offer，二进制走 iroh-blobs）；按版本号 + 来源优先级选最优，下载后校验 `blake3`，以原子替换方式写入 `plugins/` 并把版本号写入 manifest，随后预加入 blob store 供其他节点分发；全部来源失败则回退本地加载。reqwest 使用 `rustls-no-provider` + 进程级 ring `CryptoProvider`（复用依赖树，不引入 aws-lc-rs）。
 - 插件 panic 被 `catch_unwind` 拦截，转为错误 JSON，不会拖垮宿主（release profile 保留 `panic="unwind"`）。
 
 ## 3. 加密传输与信任模型

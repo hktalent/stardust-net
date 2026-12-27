@@ -16,7 +16,7 @@
 | 最底层加密 P2P | 主程序直接基于 `iroh` 1.x：`Endpoint`（QUIC/TLS 1.3）、`iroh-gossip`（群组广播）、`iroh-blobs`（BLAKE3 内容寻址文件传输） |
 | 基础文件传输 | 主程序统一管理 blob 存储与下载（`iroh-blobs`，带身份校验与大小上限策略） |
 | 策略库（奖惩/限制/分发） | 主程序 `policy.rs`：插件白名单、流量与大小限制、信任分（奖惩账本）、封禁、子程序 P2P 分发开关 |
-| 子程序分发 | 子程序是 `cdylib`（`.dylib`/`.so`/`.dll`），由主程序 `plugin install / fetch / load` 管理；**不能独立运行** |
+| 子程序分发 | 子程序是 `cdylib`（`.dylib`/`.so`/`.dll`），由主程序 `plugin install / fetch / load / check-update` 管理；**不能独立运行**。点击「加载」时并发检查 sdn.51pwn.com、GitHub Releases 与 P2P 节点的最新版本，校验 BLAKE3 后安装，任一步失败回退本地版本 |
 | 共用依赖放主程序 | 子程序只依赖 `stardust-sdk`（~300 行，纯 JSON FFI）与 `serde_json`；tokio / iroh / 加密 / 存储全在主程序二进制里 |
 | 模块最小化 | 子程序不链接任何网络/加密库，单个子程序 release 动态库约 0.4~0.5 MB、主程序约 8.4 MB；用不到的子程序不会被加载 |
 | 命令行运行 | `stardust <子程序> <命令> ...`，例如 `stardust social send 频道 你好`；守护进程按需自动在后台拉起 |
@@ -107,7 +107,7 @@ open ~/Applications/星尘之网.app
 | 页面 | 能做的事 |
 | --- | --- |
 | 仪表盘 | 节点 ID / 票据（一键复制）、运行指标、**四个子模块卡片开关**（加载/卸载，自动写入 `config.json` 的 `enabled_plugins`，同时增删该模块的界面）、添加对等节点（粘贴票据）、实时事件流 |
-| 高匿名社交 | 编辑昵称/性别/头像/下载目录、发现规则；创建公开/匿名频道、加入、离开、检索公开频道；聊天（文本、图片、视频、文件）。消息列表滚动时输入框与「发送」行始终锁定在聊天框底部（桌面宽度下聊天区铺满视口）；点 **＋** 选文件，或把文件**拖放 / 粘贴**到聊天框，文件先以待发标签列出（可移除、显示上传进度），输入框文字作为首个文件的附言，点「发送」统一发出；选频道看消息与附件路径。**创建 / 发起聊天**：各输入项（频道名、简介、本地标签、匿名令牌）都预填随机默认值（🎲 一键换一组）；**在任一输入框直接回车即可开启聊天**——频道名/简介里回车创建并进入公开频道，本地标签/匿名令牌里回车开启匿名频道（若先粘贴别人的令牌再回车则加入对方频道）；匿名频道令牌可在聊天顶部一键复制 |
+| 高匿名社交 | 左侧是一条**小图标栏**（👤 个人资料、🏷 发现规则、#️⃣ 频道、🔍 发现公开频道），默认全部收起；点击图标弹出**浮动图层**（× / Esc / 点遮罩关闭）进行修改与保存。**频道**（创建公开 / 创建匿名、令牌加入匿名、已加入列表与切换频道）都在 #️⃣ 浮动图层中。编辑昵称/性别/头像/下载目录、发现规则；创建公开/匿名频道、加入、离开、检索公开频道；聊天（文本、图片、视频、文件）。消息列表滚动时输入框与「发送」行始终锁定在聊天框底部（桌面宽度下聊天区铺满视口）；点 **＋** 选文件，或把文件**拖放 / 粘贴**到聊天框，文件先以待发标签列出（可移除、显示上传进度），输入框文字作为首个文件的附言，点「发送」统一发出；选频道看消息与附件路径。**创建 / 发起聊天**：各输入项（频道名、简介、本地标签、匿名令牌）都预填随机默认值（🎲 一键换一组）；**在任一输入框直接回车即可开启聊天**——频道名/简介里回车创建并进入公开频道，本地标签/匿名令牌里回车开启匿名频道（若先粘贴别人的令牌再回车则加入对方频道）；匿名频道令牌可在聊天顶部一键复制 |
 | 本地服务转发 | 暴露本机/内网服务（`host:port` → `txxx://自定义字符.唯一数字`，公开广播或私有）；查看发现的公开服务并一键打开本地转发；管理活动中的本地转发（点开即用浏览器访问） |
 | 工作成果同步 | 添加同步目录（目录 ID + 共享密码，密码不落盘）、查看每个目录的文件数/大小/在线设备/待下载数、立即同步、暂停/恢复、移除、实时同步事件 |
 | 重复文件清理 | 多目录预演扫描或执行清理（硬链接去重 + 空文件/临时文件进回收站），查看逐项结果与释放空间 |
@@ -225,11 +225,27 @@ stardust daemon [--no-relay] [--plugins social,tunnel] [--peer <ticket>]...   # 
 stardust status [--json]                            # 状态（含节点票据）
 stardust stop
 stardust peer list | stardust peer add <node ticket|node id>
-stardust policy show | trust <peer> <+/-分数> [原因] | block <peer> | unblock <peer> | allow-dist true|false
-stardust plugin list | install <动态库> | load <名称> | fetch <节点> <hash> <名称>
+stardust policy show | trust <peer> <+/-分数> [原因] | block <peer> | unblock <peer> | allow-dist [--enable]
+stardust plugin list | install <动态库> | load <名称> | fetch <节点> <hash> <名称> | check-update <名称>
 stardust subscribe social/ tunnel/ sync/            # 订阅事件流
 stardust web [--listen 127.0.0.1:9787] [--no-open] [--token <令牌>]   # 本地 Web 控制台（桌面界面）
 ```
+
+### 5.5 子程序加载时更新（三源并发）
+
+程序启动时**不**检查更新；只有点击子程序卡片上的「加载」（或执行 `stardust plugin load <名称>`）时，守护进程才**并发**查询所有来源，选出最新版本、校验、安装后再加载（全部来源不可用或失败时回退加载本地版本，检查报告里写明每个来源的结果）：
+
+| 来源 | 描述符地址 | 二进制 |
+| --- | --- | --- |
+| `sdn` | `https://sdn.51pwn.com/stardust/plugins/{name}/{platform}.json` | 描述符 `url` 字段，或同目录的 `libstardust_plugin_{name}-{platform}.{dylib,so,dll}` |
+| `github` | `https://github.com/hktalent/stardust-net/releases/latest/download/{name}-{platform}.json` | 描述符 `url` 字段，或同名规则的 release 资产 |
+| `p2p` | gossip 主题 `stardust.plugin.release.v1`：`{"t":"query","name","platform","nonce"}` → `{"t":"offer","nonce","name","platform","version","blake3","size","node"}` | 经 iroh-blobs 按 BLAKE3 从报价节点拉取 |
+
+- 描述符 JSON：`{ "name", "platform", "version", "blake3", "size", "url"?, "notes"? }`；`platform` 为 Rust target triple 风格字符串（`x86_64-apple-darwin`、`aarch64-apple-darwin`、`x86_64-unknown-linux-gnu`、`x86_64-pc-windows-msvc` 等）。只接受 `https://` 地址（本机回环 `http://` 仅用于测试）。
+- 选择规则：语义版本号更高者胜；版本相同但 `blake3` 与本地不同视为新构建（来源优先级 `sdn` > `github` > `http` > `p2p`）；`blake3` 相同则不更新。下载内容必须与描述符 `blake3` 一致；P2P 安装还要求策略 `allow_plugin_distribution=true` 且对端信任分 ≥ `min_trust_for_plugin_distribution`。
+- 时延：每个 HTTP 请求 4 秒超时，P2P 报价等待 1.8 秒，最坏约 2–4 秒。
+- 配置（`config.json`）：`plugin_update_on_load`（默认 `true`，设 `false` 则只加载本地版本）、`plugin_update_sources`（带 `{name}` / `{platform}` 占位符的模板数组，留空 = 默认的 sdn + GitHub 两个地址）。环境变量覆盖：`STARDUST_PLUGIN_UPDATE=0` 关闭检查，`STARDUST_PLUGIN_SOURCES` 整体替换模板列表，`STARDUST_PLUGIN_SDN_BASE` / `STARDUST_PLUGIN_GITHUB_BASE` 替换两个基础地址，`STARDUST_PLUGIN_P2P_WAIT_MS` 调整 P2P 等待时间。
+- 控制台在每张卡片显示 `manifest.json` 里的版本号，点击「加载」后按钮变为「检查更新中…」禁用态，完成后 toast 提示结果（`已更新 x → y（来源 …）` / `已是最新` / `更新失败，已加载本地版本`）。`stardust plugin check-update <名称>` 只输出同样的检查报告，不加载。
 
 ---
 

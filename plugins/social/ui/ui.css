@@ -1,9 +1,29 @@
 /* social */
-.content.content-fixed{overflow:hidden;padding-bottom:14px}
-#view-social.active{display:flex;flex-direction:column;height:100%;min-height:0}
-.social{display:grid;grid-template-columns:320px minmax(0,1fr);gap:16px;height:100%;min-height:0;flex:1}
+.content.content-fixed{overflow:hidden;padding-bottom:14px;display:flex;flex-direction:column}
+/* 插件视图挂在 #plugin-views 下：让它撑满内容区，社交视图才能真正占满高度（不再依赖左栏内容撑高） */
+.content.content-fixed > #plugin-views{display:flex;flex-direction:column;flex:1 1 0;min-height:0}
+#view-social.active{display:flex;flex-direction:column;flex:1 1 0;min-height:0}
+.social{display:grid;grid-template-columns:64px minmax(0,1fr);gap:16px;height:100%;min-height:0;flex:1}
 .social .col{display:flex;flex-direction:column;gap:14px;min-height:0;overflow:auto}
 .social .col.chatcol{overflow:hidden}
+/* 左侧小图标栏：个人资料 / 发现规则 / 频道 / 发现公开频道（点击弹出浮动图层，不默认展开） */
+.rail{display:flex;flex-direction:column;align-items:center;gap:10px;padding:10px 6px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);height:fit-content;position:sticky;top:0;z-index:4}
+.rail-btn{position:relative;width:50px;height:52px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:0;border-radius:12px;border:1px solid transparent;background:transparent;color:var(--muted);cursor:pointer;transition:.15s}
+.rail-btn:hover,.rail-btn:focus-visible{background:rgba(124,108,255,.18);border-color:rgba(124,108,255,.45);color:#fff;outline:none}
+.rail-btn .ico{font-size:20px;line-height:1}
+.rail-btn .lbl{font-size:10px;line-height:1.2;white-space:nowrap}
+.rail-badge{position:absolute;top:3px;right:3px;min-width:16px;height:16px;padding:0 4px;border-radius:8px;background:var(--violet);color:#fff;font-size:10px;line-height:16px;text-align:center;font-variant-numeric:tabular-nums}
+/* 浮动图层（模态） */
+.sd-modal[hidden]{display:none!important}
+.sd-modal{position:fixed;inset:0;z-index:90;background:rgba(4,6,12,.62);backdrop-filter:blur(3px);display:grid;place-items:center;padding:20px}
+.sd-dialog{width:min(540px,94vw);max-height:min(84vh,780px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 24px 60px rgba(0,0,0,.55);padding:16px 18px;display:flex;flex-direction:column;gap:12px;animation:sdPop .16s ease-out}
+.sd-dialog.wide{width:min(680px,94vw)}
+@keyframes sdPop{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
+.sd-dialog-head{display:flex;align-items:center;gap:8px;font-size:15px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.sd-dialog-head .ico{font-size:18px;line-height:1}
+.sd-dialog-head .sub{font-size:12px;color:var(--muted);font-weight:400}
+.sd-dialog-x{margin-left:auto;width:30px;height:30px;padding:0;display:grid;place-items:center;background:transparent;border:1px solid var(--line);border-radius:8px;color:var(--muted);font-size:18px;line-height:1;cursor:pointer;flex:none}
+.sd-dialog-x:hover{color:#fff;border-color:rgba(124,108,255,.6);background:rgba(124,108,255,.14)}
 .chat{display:flex;flex-direction:column;min-height:0;padding:0;overflow:hidden;position:relative;flex:1}
 .chat-head{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .chat-head b{font-size:14px}
@@ -46,4 +66,5 @@
 .chlist .item.sel{background:rgba(124,108,255,.14);border-color:rgba(124,108,255,.4)}
 
 /* narrow screens: stack channel list above chat, allow page scrolling again */
-@media (max-width:1100px){.content.content-fixed{overflow:auto;padding-bottom:60px}#view-social.active{display:block;height:auto}.social{grid-template-columns:1fr;height:auto;flex:none}.social .col.chatcol{overflow:visible}.chat{height:520px;flex:none}}
+@media (max-width:1100px){.content.content-fixed{overflow:auto;padding-bottom:60px}#view-social.active{display:block;height:auto}.social{grid-template-columns:1fr;height:auto;flex:none}.social .col.chatcol{overflow:visible}.chat{height:520px;flex:none}
+.rail{flex-direction:row;justify-content:center;position:static;gap:8px}.rail-btn{width:58px;height:48px}}

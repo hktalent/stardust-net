@@ -2,6 +2,20 @@
 /* 私有状态默认值：主程序壳只创建空对象 state.social，这里补齐字段 */
 (() => { const d = { channels:[], discovered:[], sel:null, messages:[], profile:null, pending:[], ttl:60, clockSkew:0, autoToken:'' };
   for (const k of Object.keys(d)) if (state.social[k] === undefined) state.social[k] = d[k]; })();
+/* ---- 浮动图层：个人资料 / 发现规则 / 频道 / 发现公开频道（不默认展开，点左侧图标弹出） ---- */
+window.openSdDialog = (name) => {
+  document.querySelectorAll('.sd-modal').forEach(m => m.hidden = true);
+  const m = $('dlg-' + name); if (!m) return;
+  if (name === 'channels') randomChatDefaults(false);      // 打开即带随机默认值，回车即可开启聊天
+  m.hidden = false;
+  if (name === 'discover') discoverChannels(true);
+  setTimeout(() => {
+    const el = name === 'channels' ? $('new-ch-name') : name === 'rules' ? $('pf-rule') : name === 'profile' ? $('pf-nick') : m.querySelector('button');
+    try{ if (el) el.focus(); }catch(e){}
+  }, 30);
+};
+window.closeSdDialog = (name) => { const m = $('dlg-' + name); if (m) m.hidden = true; };
+window.closeAllSdDialogs = () => document.querySelectorAll('.sd-modal').forEach(m => m.hidden = true);
 async function loadSocial(){
   const info = await call('social','whoami');
   state.social.profile = info.profile;
@@ -25,7 +39,7 @@ window.saveProfile = async () => {
   const args = ['set','--nick',$('pf-nick').value.trim(),'--gender',$('pf-gender').value];
   const av = $('pf-avatar').value.trim(); if(av) args.push('--avatar', av);
   args.push('--download-dir', $('pf-dl').value.trim());
-  try{ await call('social','profile',...args); toast(t('social.profileSaved'),'ok'); await loadSocial(); }catch(e){ toast(e.message,'err'); }
+  try{ await call('social','profile',...args); toast(t('social.profileSaved'),'ok'); await loadSocial(); closeSdDialog('profile'); }catch(e){ toast(e.message,'err'); }
 };
 window.applyTtlSetting = async () => {
   const on = $('ttl-on').checked;
@@ -69,6 +83,7 @@ async function loadChannels(){
 function renderChannels(){
   const chs = state.social.channels;
   $('ch-count').textContent = chs.length ? t('social.joinedN',{n:chs.length}) : '';
+  const bd = $('ch-badge'); if (bd) { bd.textContent = chs.length ? String(chs.length) : ''; bd.classList.toggle('hidden', !chs.length); }
   $('channel-list').innerHTML = chs.length ? chs.map(c => {
     const sel = state.social.sel === c.name ? 'sel' : '';
     const badges = (c.public ? `<span class="badge v">${t('social.public')}</span>` : `<span class="badge a">${t('social.anon')}</span>`) + (c.creator ? `<span class="badge">${t('social.mine')}</span>` : '');
@@ -80,7 +95,7 @@ function renderChannels(){
   }).join('') : `<div class="empty">${t('social.noChannels')}</div>`;
   renderChatHead();
 }
-window.selectChannel = async (name) => { state.social.sel = name; await loadChannels(); await loadMessages(); };
+window.selectChannel = async (name) => { state.social.sel = name; closeSdDialog('channels'); closeSdDialog('discover'); await loadChannels(); await loadMessages(); setTimeout(() => { const el = $('msg-text'); if (el) try{ el.focus(); }catch(e){} }, 30); };
 async function loadMessages(){
   const sel = state.social.sel;
   if(!sel){ renderMessages(); return; }
@@ -224,7 +239,9 @@ window.createChannel = async (anon) => {
       $('new-ch-name').value=''; $('new-ch-desc').value='';
       randomChatDefaults(false);
     }
+    closeSdDialog('channels');
     await loadChannels(); await loadMessages();
+    setTimeout(() => { const el = $('msg-text'); if (el) try{ el.focus(); }catch(e){} }, 30);
   }catch(e){ toast(e.message,'err'); }
 };
 window.joinAnon = async () => {
@@ -236,11 +253,13 @@ window.joinAnon = async () => {
     toast(t('social.joinedAnon',{name:r.joined}), 'ok'); state.social.sel = r.joined;
     $('anon-token').value=''; $('anon-name').value='';
     randomChatDefaults(false);
+    closeSdDialog('channels');
     await loadChannels(); await loadMessages();
+    setTimeout(() => { const el = $('msg-text'); if (el) try{ el.focus(); }catch(e){} }, 30);
   }catch(e){ toast(e.message,'err'); }
 };
 window.joinPublic = async (name) => {
-  try{ const r = await call('social','channel','join', name); toast(t('social.joinedPublic',{name:r.joined}), 'ok'); state.social.sel = r.joined; await loadChannels(); await loadMessages(); }
+  try{ const r = await call('social','channel','join', name); toast(t('social.joinedPublic',{name:r.joined}), 'ok'); state.social.sel = r.joined; closeSdDialog('discover'); closeSdDialog('channels'); await loadChannels(); await loadMessages(); }
   catch(e){ toast(e.message,'err'); }
 };
 window.discoverChannels = async (quiet) => {
@@ -395,13 +414,19 @@ SD.on({
         chatCard.addEventListener('drop', e => { e.preventDefault(); e.stopPropagation(); chatCard.classList.remove('dragging'); if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files); });
         chatCard.addEventListener('paste', e => { const fs = e.clipboardData && e.clipboardData.files; if(fs && fs.length){ e.preventDefault(); addFiles(fs); } });
       }
+      // Esc 关闭当前浮动图层（仅当本模块实例存活时生效）
+      document.addEventListener('keydown', e => {
+        if (!__sdAlive || e.key !== 'Escape') return;
+        const open = document.querySelector('.sd-modal:not([hidden])');
+        if (open) { e.preventDefault(); open.hidden = true; }
+      });
       setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'social' || !state.social.sel) return; loadMessages().catch(()=>{}); }, 4000);
       setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'social') return; tickCountdowns(); }, 1000);
     }
     randomChatDefaults(false);
     await loadSocial();
   },
-  hide: () => { stopVoiceUi(); const c = document.querySelector('.content'); if (c) c.classList.remove('content-fixed'); },
+  hide: () => { stopVoiceUi(); closeAllSdDialogs(); const c = document.querySelector('.content'); if (c) c.classList.remove('content-fixed'); },
   destroy: () => { __sdAlive = false; stopVoiceUi(); },
   lang: () => {
     const bs = $('btn-save-profile'); if (bs) bs.textContent = t('social.saveProfile');

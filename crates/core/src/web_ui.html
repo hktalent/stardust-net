@@ -340,6 +340,7 @@ const I18N = {
   "ev.sub": "来自所有子模块的推送（SSE）",
   "ev.empty": "暂无事件",
   "plugin.load": "加载",
+  "plugin.checking": "检查更新中…",
   "plugin.unload": "卸载",
   "plugin.running": "运行中",
   "plugin.stopped": "已停止",
@@ -367,6 +368,10 @@ const I18N = {
   "toast.stopConfirm": "确定停止守护进程？所有子模块将下线。",
   "toast.stopSent": "已发送停止指令",
   "toast.refreshed": "已刷新",
+  "toast.pluginChecking": "正在检查 {name} 的最新版本（sdn / GitHub / P2P）…",
+  "toast.pluginUpdated": "{name} 已更新 {from} → {to}（来源 {src}）并加载",
+  "toast.pluginUpToDate": "{name} 已加载（已检查 sdn / GitHub / P2P，无更新）",
+  "toast.pluginUpdateFail": "{name} 已加载本地版本（更新失败：{e}）",
   "plugin.note.restart": "已保存；部分参数重启守护进程后生效（stardust stop 后再执行任意命令）",
   "plugin.note.saved": "已保存",
   "ev.fileReceived": "收到文件 {name}：{path}",
@@ -490,6 +495,7 @@ const I18N = {
   "ev.sub": "Pushes from all submodules (SSE)",
   "ev.empty": "No events yet",
   "plugin.load": "Load",
+  "plugin.checking": "Checking…",
   "plugin.unload": "Unload",
   "plugin.running": "Running",
   "plugin.stopped": "Stopped",
@@ -517,6 +523,10 @@ const I18N = {
   "toast.stopConfirm": "Stop the daemon? All submodules will go offline.",
   "toast.stopSent": "Stop signal sent",
   "toast.refreshed": "Refreshed",
+  "toast.pluginChecking": "Checking latest version of {name} (sdn / GitHub / P2P)…",
+  "toast.pluginUpdated": "{name} updated {from} → {to} (source: {src}) and loaded",
+  "toast.pluginUpToDate": "{name} loaded (checked sdn / GitHub / P2P, already up to date)",
+  "toast.pluginUpdateFail": "{name} loaded from local copy (update failed: {e})",
   "plugin.note.restart": "Saved; some settings take effect after restarting the daemon (stardust stop, then run any command)",
   "plugin.note.saved": "Saved",
   "ev.fileReceived": "File received {name}: {path}",
@@ -828,14 +838,18 @@ function renderPlugins(){
     else if (!p.installed) badge = `<span class="badge r">${t('plugin.notInstalled')}</span>`;
     else if (!p.in_whitelist) badge = `<span class="badge a">${t('plugin.blocked')}</span>`;
     else badge = `<span class="badge">${t('plugin.stopped')}</span>`;
+    const busy = !!(state.pluginBusy && state.pluginBusy[p.name]);
+    const ver = p.manifest && p.manifest.version ? `<span class="badge" title="manifest">v${esc(String(p.manifest.version))}</span>` : '';
     const btn = p.loaded
       ? `<button class="sm danger" onclick="togglePlugin('${q(p.name)}', false)">${t('plugin.unload')}</button>`
-      : `<button class="sm primary" onclick="togglePlugin('${q(p.name)}', true)" ${p.installed?'':'disabled'}>${t('plugin.load')}</button>`;
+      : busy
+        ? `<button class="sm primary" disabled>⏳ ${t('plugin.checking')}</button>`
+        : `<button class="sm primary" onclick="togglePlugin('${q(p.name)}', true)" ${p.installed?'':'disabled'}>${t('plugin.load')}</button>`;
     const extra = p.loaded ? '' : (p.in_whitelist ? '' : `<div class="hint" style="margin-top:6px">${t('plugin.wlHint')}</div>`);
     return `<div class="pcard">
       <div class="pic" style="background:${meta.color}22;border:1px solid ${meta.color}55">${meta.icon}</div>
       <div style="flex:1;min-width:0">
-        <div class="row between" style="justify-content:space-between"><span class="name">${esc(p.name)}</span>${badge}</div>
+        <div class="row between" style="justify-content:space-between"><span class="name">${esc(p.name)} ${ver}</span>${badge}</div>
         <div class="desc">${esc(desc)}</div>
         <div class="row">${btn}${p.local_only?`<span class="badge">${t('plugin.localOnly')}</span>`:''}</div>
         ${extra}
@@ -851,12 +865,24 @@ async function refreshPlugins(){
 window.togglePlugin = async (name, load) => {
   name = decodeURIComponent(name);
   try{
-    if(load){ await ipc({cmd:'plugin_load', name}); toast(t('toast.pluginLoaded',{name}), 'ok'); }
+    if(load){
+      // 点击「加载」时才并发检查更新：sdn.51pwn.com / GitHub / P2P，取最新版本校验后安装并加载
+      state.pluginBusy = state.pluginBusy || {}; state.pluginBusy[name] = true; renderPlugins();
+      toast(t('toast.pluginChecking',{name}), 'ok');
+      let out = null;
+      try{ out = await ipc({cmd:'plugin_load', name}); }
+      finally{ state.pluginBusy[name] = false; }
+      const u = out && out.update;
+      if(u && u.checked && u.updated) toast(t('toast.pluginUpdated',{name, from: u.local_version_before || '—', to: u.version, src: u.from}), 'ok');
+      else if(u && u.checked && u.error) toast(t('toast.pluginUpdateFail',{name, e: u.error}), 'err');
+      else if(u && u.checked) toast(t('toast.pluginUpToDate',{name}), 'ok');
+      else toast(t('toast.pluginLoaded',{name}), 'ok');
+    }
     else { await ipc({cmd:'plugin_unload', name}); toast(t('toast.pluginUnloaded',{name}), 'ok'); }
     await refreshStatus(); await refreshPlugins(); await refreshPluginUi();
     if(state.view && state.view !== 'dash' && !CORE_VIEWS.includes(state.view) && !state.pluginUi[state.view]) nav('dash');
     else await loadView(state.view);
-  }catch(e){ toast(e.message, 'err'); }
+  }catch(e){ state.pluginBusy = state.pluginBusy || {}; state.pluginBusy[name] = false; renderPlugins(); toast(e.message, 'err'); }
 };
 async function loadPeers(){
   const peers = await ipc({cmd:'peers'});

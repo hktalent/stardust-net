@@ -128,8 +128,12 @@ enum PolicyCmd {
     Block { peer: String },
     /// 解除封禁
     Unblock { peer: String },
-    /// 开启/关闭 P2P 子程序分发（true/false）
-    AllowDist { enable: bool },
+    /// 开启/关闭 P2P 子程序分发（带 --enable 开启，省略则关闭）
+    AllowDist {
+        /// 开启 P2P 子程序分发；不传该参数表示关闭
+        #[arg(long)]
+        enable: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -142,6 +146,8 @@ enum PluginCmd {
     Load { name: String },
     /// 从可信节点经 P2P 分发获取子程序（需策略允许且信任分达标）
     Fetch { peer: String, hash: String, name: String },
+    /// 并发检查 sdn / GitHub / P2P 上该子程序的最新版本（有更新则校验并安装，不加载）
+    CheckUpdate { name: String },
 }
 
 fn main() {
@@ -335,6 +341,11 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
             PluginCmd::Fetch { peer, hash, name } => {
                 ipc::ensure_daemon(&paths).await?;
                 let resp = ipc::request(&paths, json!({"id": 1, "cmd": "plugin_fetch", "peer": peer, "hash": hash, "name": name})).await?;
+                print_resp(resp)
+            }
+            PluginCmd::CheckUpdate { name } => {
+                ipc::ensure_daemon(&paths).await?;
+                let resp = ipc::request(&paths, json!({"id": 1, "cmd": "plugin_check_update", "name": name})).await?;
                 print_resp(resp)
             }
         },

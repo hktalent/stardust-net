@@ -109,6 +109,12 @@ pub struct NodeConfig {
     /// 守护进程 IPC 端口（仅 Windows 使用 TCP 回环）。
     #[serde(default)]
     pub ipc_port: u16,
+    /// 点击「加载」子程序时是否并发检查并安装最新版本（默认开启；启动时不检查）。
+    #[serde(default = "default_true")]
+    pub plugin_update_on_load: bool,
+    /// 子程序描述符来源模板（含 `{name}`、`{platform}` 占位符）；留空 = 默认 sdn.51pwn.com + GitHub Releases。
+    #[serde(default)]
+    pub plugin_update_sources: Vec<String>,
     /// 关闭匿名模式时显示的昵称等（聊天展示用，profile 由 social 插件维护）。
     #[serde(default)]
     pub extra: serde_json::Value,
@@ -132,6 +138,8 @@ impl Default for NodeConfig {
             bootstrap_peers: Vec::new(),
             alpn_prefix: default_alpn(),
             ipc_port: 0,
+            plugin_update_on_load: true,
+            plugin_update_sources: Vec::new(),
             extra: serde_json::Value::Null,
         }
     }

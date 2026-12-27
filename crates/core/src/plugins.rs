@@ -341,7 +341,13 @@ fn load_plugin(name: &str, cfg: &PluginRuntimeCfg) -> Result<LoadedPlugin, Strin
 }
 
 /// 本地安装子程序：复制动态库到 `plugins/` 并登记到 manifest.json（含 BLAKE3 校验和）。
+/// 版本号默认取主程序版本（`CARGO_PKG_VERSION`），需要登记分发版本时用 [`install_local_plugin_versioned`]。
 pub fn install_local_plugin(paths: &Paths, src: &Path, name: Option<String>) -> Result<Value, String> {
+    install_local_plugin_versioned(paths, src, name, None)
+}
+
+/// 与 [`install_local_plugin`] 相同，但可显式指定登记到 manifest 的版本号（按需更新下载到的新版本使用）。
+pub fn install_local_plugin_versioned(paths: &Paths, src: &Path, name: Option<String>, version: Option<String>) -> Result<Value, String> {
     paths.ensure().map_err(|e| e.to_string())?;
     let file_name = src.file_name().and_then(|s| s.to_str()).ok_or("非法源文件路径")?.to_string();
     let name = name.unwrap_or_else(|| {
@@ -354,18 +360,33 @@ pub fn install_local_plugin(paths: &Paths, src: &Path, name: Option<String>) -> 
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return Err(format!("非法子程序名: {name}"));
     }
+    let version = match version.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        Some(v) => {
+            if v.len() > 64 || !v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_')) {
+                return Err(format!("非法版本号: {v}"));
+            }
+            v
+        }
+        None => env!("CARGO_PKG_VERSION").to_string(),
+    };
     let data = std::fs::read(src).map_err(|e| format!("读取 {} 失败: {e}", src.display()))?;
     let hash = blake3::hash(&data).to_hex().to_string();
     let dest = paths.plugins_dir().join(lib_file_name(&name));
-    std::fs::write(&dest, &data).map_err(|e| format!("写入 {} 失败: {e}", dest.display()))?;
+    // 先写临时文件再原子替换，避免半截动态库被并发加载
+    let staging = paths.plugins_dir().join(format!(".install-{}-{}.tmp", name, crate::util::random_hex(6)));
+    std::fs::write(&staging, &data).map_err(|e| format!("写入 {} 失败: {e}", staging.display()))?;
+    std::fs::rename(&staging, &dest).map_err(|e| {
+        let _ = std::fs::remove_file(&staging);
+        format!("替换 {} 失败: {e}", dest.display())
+    })?;
     let mut manifest = read_manifest(paths);
     manifest["plugins"][&name] = json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": version,
         "file": lib_file_name(&name),
         "blake3": hash,
         "size": data.len(),
         "installed_ms": crate::util::now_ms(),
     });
     save_json(&paths.plugin_manifest(), &manifest).map_err(|e| e.to_string())?;
-    Ok(json!({"name": name, "file": dest.to_string_lossy(), "blake3": hash, "size": data.len()}))
+    Ok(json!({"name": name, "version": version, "file": dest.to_string_lossy(), "blake3": hash, "size": data.len()}))
 }

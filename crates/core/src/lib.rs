@@ -9,6 +9,7 @@
 //! - [`gossip_hub`]：gossip 主题订阅与消息收发
 //! - [`effects`]：子程序 effect 执行（blob 传输、应用流、本地端口桥接）
 //! - [`plugins`]：cdylib 子程序加载与宿主线程
+//! - [`plugin_update`]：子程序按需更新（sdn / GitHub / P2P 并发检查最新版本）
 //! - [`ipc`]：守护进程 IPC（CLI 客户端/服务端）
 //! - [`runtime`]：守护进程装配
 //! - [`util`]：时间、随机数等小工具
@@ -20,6 +21,7 @@ pub mod gossip_hub;
 pub mod identity;
 pub mod ipc;
 pub mod plugins;
+pub mod plugin_update;
 pub mod policy;
 pub mod runtime;
 pub mod state;
