@@ -104,7 +104,7 @@
 | `plugins.rs` | 插件宿主线程、动态库加载（libloading）、安装/清单、查找 |
 | `ipc.rs` | 本地 IPC（unix socket；Windows 本地 TCP 端口）、`ensure_daemon` 自动拉起、订阅推送、`serve_conn` |
 | `runtime.rs` | `run_daemon`：端点构建（N0 / Minimal+禁 relay）、Router（gossip/blobs/app ALPN）、发现主题、gossip 事件循环、每秒 tick、节点表落盘、信号与优雅退出、`dispatch_ipc` 全部命令 |
-| `web.rs` | 本地 Web 控制台：仅回环 HTTP/1.1 服务（手写，无新 crate）、令牌校验、`POST /api/rpc` 转发守护进程 IPC、`GET /api/events` 把 `ipc::subscribe` 转 SSE、`GET /` 返回内嵌页面、`GET /footer.js` 返回公共页脚脚本、`open` 调系统浏览器 |
+| `web.rs` | 本地 Web 控制台：仅回环 HTTP/1.1 服务（手写，无新 crate）、令牌校验、`POST /api/rpc` 转发守护进程 IPC、`GET /api/events` 把 `ipc::subscribe` 转 SSE、`GET /` 返回内嵌页面、`GET /footer.js` 返回公共页脚脚本、`POST /api/social/send-file` 流式接收浏览器上传的文件（暂存到 `<data>/data/social/uploads/<随机>/<原文件名>`，24 小时后在下次上传时清理）并转调 `call social send-file`、`open` 调系统浏览器 |
 | `web_ui.html` | 控制台单页界面（暗色，纯 HTML/CSS/JS，零外部依赖，经 `include_str!` 编入二进制）：仪表盘 / 社交 / 转发 / 同步 / 去重 / 策略库 / 节点参数；SSE 实时事件；**双语 zh/en**，默认按 `navigator.languages` 选择系统语言，顶栏按钮切换并写入 `localStorage.sd_lang` |
 | `web_footer.js` | **生成物**（勿手改）：由 `site-links/sync.py` 从 `site-links/links.json` 的 `targets.stardust-net` 生成，`web.rs` 通过 `include_str!` 内嵌并经 `GET /footer.js` 提供；页面底部 `footer.app-footer` 由该脚本渲染，`position: fixed` 始终可见，`syncChrome()` 量测高度写回 `--footer-h`，`app` 高度与 toast 据此留位 |
 
@@ -127,6 +127,7 @@
 | `GET /api/health` | `{"app":"stardust-web","ok":true,"version":"0.1.0"}`，无需令牌 |
 | `POST /api/rpc` | 需令牌（`X-Stardust-Token` 头或 `?token=`）；请求体即 IPC 请求 JSON，响应即守护进程响应 JSON |
 | `GET /api/events?topics=a,b,c` | 需令牌；SSE 流：`data: {"topic":"social/message","payload":{…}}\n\n`，15 秒 `: ping` 心跳 |
+| `POST /api/social/send-file?channel=…&name=…&text=…` | 需令牌；请求体为原始文件字节（流式写盘，不读入内存），先按 `policy.limits.max_attachment_bytes` 校验大小（超限 413），文件名经 `sanitize_upload_name` 只保留 basename、去掉控制/非法字符并限长 120 字符，`channel` 需通过 `valid_upload_channel`；落盘后转调 `call social send-file <channel> <路径> [--text <说明>]`，返回守护进程响应 JSON（失败时删除暂存目录） |
 
 ---
 

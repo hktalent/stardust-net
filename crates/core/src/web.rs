@@ -21,6 +21,10 @@ const INDEX_HTML: &str = include_str!("web_ui.html");
 const FOOTER_JS: &str = include_str!("web_footer.js");
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// 上传硬上限（策略里的 max_attachment_bytes 会再校验一次）。
+const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// 上传暂存文件保留时长，超过后在下次上传时清理。
+const UPLOAD_TTL_SECS: u64 = 24 * 3600;
 
 /// 启动本地 Web 控制台（阻塞直到进程被终止）。
 pub async fn run_web(paths: Paths, listen: String, open_browser: bool, fixed_token: Option<String>) -> anyhow::Result<()> {
@@ -110,14 +114,6 @@ async fn handle_conn(stream: TcpStream, paths: Paths, token: String) -> std::io:
         }
         line_no += 1;
     }
-    if content_length > MAX_BODY_BYTES {
-        return respond(&mut wr, 413, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "请求体过大"})).unwrap()).await;
-    }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body).await?;
-    }
-
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
@@ -132,6 +128,19 @@ async fn handle_conn(stream: TcpStream, paths: Paths, token: String) -> std::io:
         .map(|(_, v)| v.to_string());
     let provided = headers.get("x-stardust-token").cloned().or(query_token);
     let authorized = provided.as_deref().map(|t| t == token).unwrap_or(false);
+
+    // 文件上传走流式落盘，不把整个请求体读进内存
+    if method == "POST" && path == "/api/social/send-file" {
+        return handle_social_send_file(reader, &mut wr, &paths, authorized, &query, content_length).await;
+    }
+
+    if content_length > MAX_BODY_BYTES {
+        return respond(&mut wr, 413, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "请求体过大"})).unwrap()).await;
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).await?;
+    }
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -187,6 +196,7 @@ async fn respond<W: AsyncWriteExt + Unpin>(wr: &mut W, status: u16, content_type
         404 => "Not Found",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
         _ => "OK",
     };
     let head = format!(
@@ -253,4 +263,186 @@ async fn sse_stream<W: AsyncWriteExt + Unpin>(wr: &mut W, paths: &Paths, topics:
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 社交文件上传：浏览器选择 / 拖放 / 粘贴的文件 → 暂存到数据目录 → 走 social send-file
+// ---------------------------------------------------------------------------
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 极简百分号解码（前端用 encodeURIComponent 编码，'+' 按字面量处理）。
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| pct_decode(v))
+}
+
+/// 只保留文件名本身：去掉目录部分、控制字符和各平台非法字符，限制长度。
+fn sanitize_upload_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '<' | '>' | '|' | ':' | '*' | '?'))
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    let name: String = trimmed.chars().take(120).collect();
+    if name.is_empty() {
+        "file.bin".to_string()
+    } else {
+        name
+    }
+}
+
+fn valid_upload_channel(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 100
+        && name != "."
+        && name != ".."
+        && !name.chars().any(|c| c.is_control() || c == '/' || c == '\\')
+}
+
+fn json_resp_bytes(v: &Value) -> Vec<u8> {
+    serde_json::to_vec(v).unwrap_or_default()
+}
+
+async fn handle_social_send_file<W: AsyncWriteExt + Unpin>(
+    mut reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    wr: &mut W,
+    paths: &Paths,
+    authorized: bool,
+    query: &str,
+    content_length: usize,
+) -> std::io::Result<()> {
+    let err = |_status: u16, msg: &str| json!({"ok": false, "error": msg});
+    if !authorized {
+        let v = err(401, "未授权：缺少或错误的访问令牌");
+        return respond(wr, 401, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;
+    }
+    let channel = query_param(query, "channel").unwrap_or_default();
+    if !valid_upload_channel(&channel) {
+        let v = err(400, "缺少或非法的 channel 参数");
+        return respond(wr, 400, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;
+    }
+    let file_name = sanitize_upload_name(&query_param(query, "name").unwrap_or_default());
+    let caption: String = query_param(query, "text").unwrap_or_default().chars().take(1000).collect();
+    if content_length == 0 {
+        let v = err(400, "文件内容为空");
+        return respond(wr, 400, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;
+    }
+    if content_length as u64 > MAX_UPLOAD_BYTES {
+        let v = err(413, "文件超过上传上限");
+        return respond(wr, 413, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;
+    }
+    // 策略上限（与 social send-file 的检查一致，提前拒绝避免白传）
+    let policy = ipc::request(paths, json!({"id": 1, "cmd": "policy_show"})).await.ok();
+    if let Some(max) = policy
+        .as_ref()
+        .and_then(|p| p.pointer("/output/policy/limits/max_attachment_bytes"))
+        .and_then(Value::as_u64)
+    {
+        if content_length as u64 > max {
+            let v = err(413, &format!("文件大小 {content_length} 超过策略上限 {max} 字节"));
+            return respond(wr, 413, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;
+        }
+    }
+    let dir = paths.plugin_data_dir("social").join("uploads");
+    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+        let v = err(500, &format!("创建上传目录失败: {e}"));
+        return respond(wr, 500, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;
+    }
+    prune_uploads(&dir).await;
+    // 每次上传放进独立随机子目录，暂存文件名保持用户原始文件名（消息里显示的附件名取自文件 basename）
+    let sub = dir.join(random_hex(8));
+    if let Err(e) = tokio::fs::create_dir_all(&sub).await {
+        let v = err(500, &format!("创建上传目录失败: {e}"));
+        return respond(wr, 500, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;
+    }
+    let saved = sub.join(&file_name);
+    let mut f = match tokio::fs::File::create(&saved).await {
+        Ok(f) => f,
+        Err(e) => {
+            let v = err(500, &format!("创建暂存文件失败: {e}"));
+            return respond(wr, 500, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;
+        }
+    };
+    let mut limited = (&mut reader).take(content_length as u64);
+    let copied = tokio::io::copy(&mut limited, &mut f).await;
+    let _ = f.flush().await;
+    let ok_copy = matches!(copied, Ok(n) if n == content_length as u64);
+    drop(f);
+    if !ok_copy {
+        let _ = tokio::fs::remove_dir_all(&sub).await;
+        let v = err(400, "上传中断：请求体长度与 Content-Length 不一致");
+        return respond(wr, 400, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;
+    }
+    let saved_str = saved.to_string_lossy().to_string();
+    let mut args: Vec<String> = vec!["send-file".into(), channel.clone(), saved_str.clone()];
+    if !caption.trim().is_empty() {
+        args.push("--text".into());
+        args.push(caption);
+    }
+    let req = json!({"id": 1, "cmd": "call", "plugin": "social", "args": args});
+    let resp = match ipc::request(paths, req).await {
+        Ok(v) => v,
+        Err(e) => err(500, &format!("转发到守护进程失败: {e:#}")),
+    };
+    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        let _ = tokio::fs::remove_dir_all(&sub).await;
+    }
+    respond(wr, 200, "application/json; charset=utf-8", &json_resp_bytes(&resp)).await
+}
+
+/// 清理超过 TTL 的上传暂存文件（blob 添加通常在秒级完成，之后的清理是安全的）。
+async fn prune_uploads(dir: &std::path::Path) {
+    let mut rd = match tokio::fs::read_dir(dir).await {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let now = std::time::SystemTime::now();
+    while let Ok(Some(ent)) = rd.next_entry().await {
+        let p = ent.path();
+        let old = ent
+            .metadata()
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() > UPLOAD_TTL_SECS)
+            .unwrap_or(false);
+        if old {
+            if ent.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
+                let _ = tokio::fs::remove_dir_all(&p).await;
+            } else {
+                let _ = tokio::fs::remove_file(&p).await;
+            }
+        }
+    }
 }

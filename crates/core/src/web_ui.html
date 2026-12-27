@@ -92,9 +92,12 @@ tr:last-child td{border-bottom:none}
 .pcard .name{font-weight:600;font-size:14px}
 .pcard .desc{font-size:12px;color:var(--muted);margin:3px 0 8px;min-height:32px}
 /* social */
-.social{display:grid;grid-template-columns:320px minmax(0,1fr);gap:16px;height:calc(100% - 40px);min-height:520px}
+.content.content-fixed{overflow:hidden;padding-bottom:14px}
+#view-social.active{display:flex;flex-direction:column;height:100%;min-height:0}
+.social{display:grid;grid-template-columns:320px minmax(0,1fr);gap:16px;height:100%;min-height:0;flex:1}
 .social .col{display:flex;flex-direction:column;gap:14px;min-height:0;overflow:auto}
-.chat{display:flex;flex-direction:column;min-height:0;padding:0;overflow:hidden}
+.social .col.chatcol{overflow:hidden}
+.chat{display:flex;flex-direction:column;min-height:0;padding:0;overflow:hidden;position:relative;flex:1}
 .chat-head{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .chat-head b{font-size:14px}
 .msgs{flex:1;overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:10px;background:radial-gradient(600px 200px at 20% 0%,rgba(124,108,255,.07),transparent)}
@@ -105,7 +108,18 @@ tr:last-child td{border-bottom:none}
 .msg .txt{white-space:pre-wrap;word-break:break-word}
 .att{margin-top:6px;padding:6px 8px;border-radius:8px;background:rgba(0,0,0,.22);font-size:12px;display:flex;gap:8px;align-items:flex-start}
 .att .mono{font-size:11px;color:var(--muted)}
-.chat-input{border-top:1px solid var(--line);padding:10px 12px;display:flex;flex-direction:column;gap:8px;background:var(--panel)}
+.chat-input{border-top:1px solid var(--line);padding:10px 12px;display:flex;flex-direction:column;gap:8px;background:var(--panel);position:sticky;bottom:0;z-index:3;flex:none}
+.chat-input .composer{flex-wrap:nowrap}
+.attach-btn{width:38px;height:38px;padding:0;font-size:20px;line-height:1;border-radius:10px;flex:none;display:grid;place-items:center}
+.attach-list{display:flex;flex-wrap:wrap;gap:6px}
+.attach-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:8px;background:var(--panel2);border:1px solid var(--line);font-size:12px;max-width:100%}
+.attach-chip .nm{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.attach-chip .pct{color:var(--cyan);font-variant-numeric:tabular-nums}
+.attach-chip button{padding:0 4px;border:none;background:transparent;color:var(--muted);font-size:14px;line-height:1}
+.attach-chip button:hover{color:var(--red);background:transparent}
+.chat.dragging{outline:2px dashed var(--violet);outline-offset:-4px}
+.drop-hint{display:none;position:absolute;inset:0;z-index:6;background:rgba(15,19,32,.86);place-items:center;border-radius:var(--radius);color:#cfc6ff;font-size:15px;pointer-events:none}
+.chat.dragging .drop-hint{display:grid}
 .chlist .item{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;border:1px solid transparent;cursor:pointer}
 .chlist .item:hover{background:rgba(255,255,255,.04)}
 .chlist .item.sel{background:rgba(124,108,255,.14);border-color:rgba(124,108,255,.4)}
@@ -135,7 +149,7 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
 .detail-head{display:flex;align-items:center;justify-content:space-between;font-weight:600;margin-bottom:8px}
 .detail-head .fb-close{background:none;border:none;font-size:18px;padding:2px 8px}
 .users-body p{margin:6px 0;color:var(--muted);font-size:13px}
-@media (max-width:1100px){.g4{grid-template-columns:repeat(2,1fr)}.g3{grid-template-columns:1fr 1fr}.social{grid-template-columns:1fr;height:auto}.chat{height:520px}}
+@media (max-width:1100px){.g4{grid-template-columns:repeat(2,1fr)}.g3{grid-template-columns:1fr 1fr}.content.content-fixed{overflow:auto;padding-bottom:60px}#view-social.active{display:block;height:auto}.social{grid-template-columns:1fr;height:auto;flex:none}.social .col.chatcol{overflow:visible}.chat{height:520px;flex:none}}
 </style>
 </head>
 <body>
@@ -281,8 +295,8 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
             </div>
           </div>
 
-          <div class="col">
-            <div class="card chat">
+          <div class="col chatcol">
+            <div class="card chat" id="chat-card">
               <div class="chat-head">
                 <b id="chat-title" data-i="social.chat.none">未选择频道</b>
                 <span id="chat-badges"></span>
@@ -291,17 +305,17 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
                 <button class="sm ghost" onclick="loadMessages()" data-i="social.chat.refresh">刷新消息</button>
               </div>
               <div class="msgs" id="msgs"><div class="empty" data-i="social.chat.pick">从左侧选择一个频道，或先创建 / 加入频道</div></div>
-              <div class="chat-input">
-                <div class="row">
-                  <input type="text" id="msg-text" data-i-ph="social.chat.textPh" placeholder="输入消息，回车发送" style="flex:1" onkeydown="if(event.key==='Enter')sendText()">
+              <div class="chat-input" id="chat-input">
+                <div id="attach-list" class="attach-list hidden"></div>
+                <div class="row composer">
+                  <button id="btn-attach" class="attach-btn" data-i-title="social.attach" title="添加文件" onclick="$('msg-file-pick').click()">＋</button>
+                  <input type="file" id="msg-file-pick" multiple class="hidden" onchange="onPickFiles(this.files); this.value='';">
+                  <input type="text" id="msg-text" data-i-ph="social.chat.textPh" placeholder="输入消息，回车发送" style="flex:1;min-width:0" onkeydown="if(event.key==='Enter')sendText()">
                   <button class="primary" onclick="sendText()" data-i="social.send">发送</button>
                 </div>
-                <div class="row">
-                  <input type="text" id="msg-file" data-i-ph="social.filePh" placeholder="本机文件路径" style="flex:1">
-                  <input type="text" id="msg-file-text" data-i-ph="social.fileNote" placeholder="附言（可选）" style="width:150px">
-                  <button onclick="sendFile()" data-i="social.sendFile">发送文件</button>
-                </div>
+                <div class="hint" data-i="social.attachHint">点击 ＋ 选择文件，也可把文件拖放到聊天框或直接粘贴发送</div>
               </div>
+              <div class="drop-hint" data-i="social.dropHint">松开即可添加文件</div>
             </div>
           </div>
         </div>
@@ -553,6 +567,8 @@ zh: {
   "social.chat.pick":"从左侧选择一个频道，或先创建 / 加入频道", "social.chat.none":"未选择频道", "social.chat.refresh":"刷新消息",
   "social.chat.empty":"暂无消息，说点什么吧", "social.chat.textPh":"输入消息，回车发送", "social.send":"发送",
   "social.filePh":"本机文件路径，例如 /Users/you/Pictures/a.png（图片/视频/任意文件）", "social.fileNote":"附言（可选）", "social.sendFile":"发送文件",
+  "social.attach":"添加文件", "social.attachHint":"点击 ＋ 选择文件，也可把文件拖放到聊天框或直接粘贴发送", "social.dropHint":"松开即可添加文件", "social.remove":"移除",
+  "social.queued":"已添加 {n} 个文件，点「发送」发出", "social.sending":"正在发送 {file} … {pct}%", "social.pendingTip":"随消息一起发送", "social.sentFiles":"已发送 {n} 个文件",
   "social.recvTag":"接收: {x}", "social.recvNone":"无", "social.chat.online":"在线 {names}", "social.onlyMe":"（仅自己）",
   "social.public":"公开", "social.anon":"匿名", "social.mine":"我创建的",
   "social.newChPh":"公开频道名", "social.recvAll":"全部", "social.recvNoVideo":"不含视频", "social.recvImage":"仅图片", "social.recvNoneOpt":"不接收附件",
@@ -667,6 +683,8 @@ en: {
   "social.chat.pick":"Pick a channel on the left, or create / join one", "social.chat.none":"No channel selected", "social.chat.refresh":"Refresh",
   "social.chat.empty":"No messages yet — say hello", "social.chat.textPh":"Type a message, press Enter to send", "social.send":"Send",
   "social.filePh":"Local file path, e.g. /Users/you/Pictures/a.png (image / video / any file)", "social.fileNote":"Note (optional)", "social.sendFile":"Send file",
+  "social.attach":"Add files", "social.attachHint":"Click ＋ to pick files, or drag & drop / paste them into the chat", "social.dropHint":"Release to attach files", "social.remove":"Remove",
+  "social.queued":"{n} file(s) attached — press Send to deliver", "social.sending":"Sending {file} … {pct}%", "social.pendingTip":"Sent together with the message", "social.sentFiles":"{n} file(s) sent",
   "social.recvTag":"Receive: {x}", "social.recvNone":"none", "social.chat.online":"Online {names}", "social.onlyMe":"(only you)",
   "social.public":"Public", "social.anon":"Anonymous", "social.mine":"Created by me",
   "social.newChPh":"Public channel name", "social.recvAll":"Everything", "social.recvNoVideo":"No video", "social.recvImage":"Images only", "social.recvNoneOpt":"No attachments",
@@ -750,7 +768,7 @@ function detectLang(){
   return 'en';
 }
 const state = { lang: detectLang(), status:null, plugins:[], peers:[], view:'dash',
-  social:{channels:[], discovered:[], sel:null, messages:[], profile:null}, tunnel:{own:[], remote:[], bridges:{}},
+  social:{channels:[], discovered:[], sel:null, messages:[], profile:null, pending:[]}, tunnel:{own:[], remote:[], bridges:{}},
   sync:{folders:[], status:[]}, policy:null, config:null, events:[], syncLog:[] };
 
 function t(k, vars){
@@ -779,7 +797,7 @@ function toggleLang(){
   state.lang = state.lang === 'zh' ? 'en' : 'zh';
   localStorage.setItem('sd_lang', state.lang);
   applyI18n();
-  renderTop(); renderEvents(); renderSyncLog(); renderMessages(); renderChatHead(); renderChannels(); renderDiscover(); renderPeers(); renderPlugins();
+  renderTop(); renderEvents(); renderSyncLog(); renderMessages(); renderChatHead(); renderChannels(); renderDiscover(); renderPeers(); renderPlugins(); renderAttachList();
   loadView(state.view);
 }
 window.toggleLang = toggleLang;
@@ -822,6 +840,7 @@ window.copyText = copyText;
 document.querySelectorAll('#nav .nav-item').forEach(el => { el.addEventListener('click', () => nav(el.dataset.view)); });
 function nav(v){
   state.view = v;
+  const contentEl = document.querySelector('.content'); if (contentEl) contentEl.classList.toggle('content-fixed', v === 'social');
   document.querySelectorAll('#nav .nav-item').forEach(e => e.classList.toggle('active', e.dataset.view === v));
   document.querySelectorAll('.view').forEach(e => e.classList.toggle('active', e.id === 'view-' + v));
   $('page-title').textContent = t('nav.' + v);
@@ -1118,23 +1137,77 @@ function renderDiscover(){
     }).join('')}</tbody></table>` : `<div class="empty">${t('social.discoverEmpty')}</div>`;
 }
 window.sendText = async () => {
-  const sel = state.social.sel; const text = $('msg-text').value.trim();
+  const sel = state.social.sel;
   if(!sel){ toast(t('social.pickChannelFirst'),'err'); return; }
+  if(state.social.pending.length){ await sendPendingFiles(); return; }
+  const text = $('msg-text').value.trim();
   if(!text){ return; }
   try{ await call('social','send', sel, text); $('msg-text').value=''; await loadMessages(); }
   catch(e){ toast(e.message,'err'); }
 };
-window.sendFile = async () => {
-  const sel = state.social.sel; const path = $('msg-file').value.trim(); const text = $('msg-file-text').value.trim();
+
+/* ---- 附件：＋ 选择 / 拖放 / 粘贴 → 流式上传到本机控制台 → social send-file ---- */
+function addFiles(fileList){
+  if(!fileList || !fileList.length) return;
+  const sel = state.social.sel;
   if(!sel){ toast(t('social.pickChannelFirst'),'err'); return; }
-  if(!path){ toast(t('social.needFilePath'),'err'); return; }
-  try{
-    const args = ['send-file', sel, path]; if(text) args.push('--text', text);
-    const r = await call('social','send-file',...args);
-    toast(t('social.uploading',{file:r.file, size:fmtSize(r.size), kind:r.kind}), 'ok');
-    $('msg-file').value=''; $('msg-file-text').value='';
-  }catch(e){ toast(e.message,'err'); }
-};
+  let added = 0;
+  for(const f of fileList){
+    state.social.pending.push({file:f, name:f.name || 'file.bin', size:f.size || 0, pct:null});
+    added++;
+  }
+  if(added){ renderAttachList(); toast(t('social.queued',{n: state.social.pending.length}), 'ok'); }
+}
+window.onPickFiles = (fl) => addFiles(fl);
+window.removePending = (idx) => { state.social.pending.splice(idx,1); renderAttachList(); };
+function renderAttachList(){
+  const box = $('attach-list'); if(!box) return;
+  const list = state.social.pending || [];
+  box.classList.toggle('hidden', !list.length);
+  box.innerHTML = list.map((f,i) => `<span class="attach-chip" title="${esc(t('social.pendingTip'))}"><span>${/^image\//.test(f.file.type)?'🖼':/^video\//.test(f.file.type)?'🎞':'📎'}</span><span class="nm">${esc(f.name)}</span><span class="dim">${fmtSize(f.size)}</span>${f.pct!=null?`<span class="pct">${f.pct}%</span>`:''}<button title="${esc(t('social.remove'))}" onclick="removePending(${i})" ${f.pct!=null?'disabled':''}>×</button></span>`).join('');
+}
+function uploadFileChunked(file, channel, caption, onProgress){
+  return new Promise((resolve, reject) => {
+    const qs = 'channel=' + q(channel) + '&name=' + q(file.name || 'file.bin') + (caption ? '&text=' + q(caption) : '');
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/social/send-file?' + qs);
+    xhr.setRequestHeader('X-Stardust-Token', TOKEN);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = e => { if(e.lengthComputable && onProgress) onProgress(Math.round(e.loaded / e.total * 100)); };
+    xhr.onload = () => {
+      let j = null; try{ j = JSON.parse(xhr.responseText); }catch(e){}
+      if(j && j.ok) resolve(j.output || {});
+      else reject(new Error((j && j.error) || ('HTTP ' + xhr.status)));
+    };
+    xhr.onerror = () => reject(new Error(t('toast.connectFail')));
+    xhr.onabort = () => reject(new Error('aborted'));
+    xhr.send(file);
+  });
+}
+async function sendPendingFiles(){
+  const sel = state.social.sel;
+  if(!sel){ toast(t('social.pickChannelFirst'),'err'); return; }
+  const list = state.social.pending.slice();
+  const text = $('msg-text').value.trim();
+  const input = $('msg-text');
+  let done = 0;
+  for(let i=0;i<list.length;i++){
+    const f = list[i];
+    f.pct = 0; renderAttachList();
+    try{
+      const r = await uploadFileChunked(f.file, sel, i===0 ? text : '', pct => { f.pct = pct; renderAttachList(); });
+      done++;
+      toast(t('social.uploading',{file:r.file||f.name, size:fmtSize(r.size||f.size), kind:r.kind||''}), 'ok');
+    }catch(e){ toast(f.name + ': ' + e.message, 'err'); }
+    f.pct = null;
+  }
+  // 已成功的从待发列表移除；全部结束则清空输入框
+  state.social.pending = [];
+  if(done && text) input.value = '';
+  renderAttachList();
+  if(done) toast(t('social.sentFiles',{n:done}), 'ok');
+  await loadMessages();
+}
 
 /* ---------------- 服务转发 ---------------- */
 async function refreshTunnel(){
@@ -1350,6 +1423,16 @@ window.refreshAll = refreshAll;
   if(!TOKEN){ toast(t('toast.unauthorized'), 'err'); }
   refreshAll().catch(e => toast(e.message,'err'));
   connectEvents();
+  // 聊天框：拖放 / 粘贴文件
+  const chatCard = $('chat-card');
+  if(chatCard){
+    ['dragenter','dragover'].forEach(ev => chatCard.addEventListener(ev, e => { e.preventDefault(); e.stopPropagation(); chatCard.classList.add('dragging'); }));
+    chatCard.addEventListener('dragleave', e => { if(!e.relatedTarget || !chatCard.contains(e.relatedTarget)) chatCard.classList.remove('dragging'); });
+    chatCard.addEventListener('drop', e => { e.preventDefault(); e.stopPropagation(); chatCard.classList.remove('dragging'); if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files); });
+    chatCard.addEventListener('paste', e => { const fs = e.clipboardData && e.clipboardData.files; if(fs && fs.length){ e.preventDefault(); addFiles(fs); } });
+  }
+  window.addEventListener('dragover', e => e.preventDefault());
+  window.addEventListener('drop', e => e.preventDefault());
   setInterval(() => { if(!document.hidden) refreshStatus().catch(()=>{}); }, 5000);
   setInterval(() => { if(document.hidden || !state.social.sel || state.view!=='social') return; loadMessages().catch(()=>{}); }, 4000);
   setInterval(() => { if(document.hidden) return; if(state.view==='tunnel') refreshTunnel().catch(()=>{}); if(state.view==='sync') refreshSync().catch(()=>{}); }, 6000);
