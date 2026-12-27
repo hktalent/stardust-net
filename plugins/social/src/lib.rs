@@ -25,8 +25,16 @@ const HI_INTERVAL_TICKS: u64 = 12;
 const MEMBER_TTL_MS: u64 = 45_000;
 /// 其他成员全部下线后，频道保留的宽限期；超过则自动删除频道。
 const CHANNEL_GRACE_MS: u64 = 60_000;
-/// 公开频道发现公告的过期时长。
-const DISCOVER_TTL_MS: u64 = 90_000;
+/// 公开频道缓存的保留时长（15 分钟无刷新才过期；优质节点据此向新上线节点推送）。
+const CHANNEL_CACHE_MS: u64 = 15 * 60_000;
+/// 单次缓存推送/交换最多携带的频道数。
+const CACHE_PUSH_MAX: usize = 32;
+/// 本地最多缓存的公开频道数。
+const MAX_CACHED_CHANNELS: usize = 200;
+/// 同一节点两次缓存推送的最小间隔（毫秒）。
+const CACHE_PUSH_THROTTLE_MS: u64 = 120_000;
+/// 主动请求频道缓存的最小间隔（毫秒）。
+const CACHE_REQ_THROTTLE_MS: u64 = 45_000;
 /// 每个频道本地保留的消息条数。
 const MAX_MESSAGES_PER_CHANNEL: usize = 500;
 
@@ -363,6 +371,12 @@ pub struct SocialPlugin {
     pending_avatars: BTreeMap<String, String>,
     /// 最近一次回复 hi 的时间：node_id -> ms（防止 hi 风暴）
     hi_replied: BTreeMap<String, u64>,
+    /// 已向哪些节点推送过频道缓存：node_id -> ms（节流）
+    cache_pushed_ms: BTreeMap<String, u64>,
+    /// 最近一次主动请求频道缓存的时间
+    cache_req_ms: u64,
+    /// 已回复过的 cache 交换 nonce（防环，最多保留 256 条）
+    cache_reply_nonces: Vec<String>,
 }
 
 impl SocialPlugin {
@@ -435,6 +449,108 @@ impl SocialPlugin {
         list.push(msg);
         trim_messages(list);
         self.save_messages();
+    }
+
+    /// 本节点是否优质节点（由主程序 quality_self 判定）。
+    fn is_quality(&self) -> bool {
+        self.host.quality_self().get("is_quality").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    /// 持久化公开频道缓存（供重启后继续作为优质节点推送）。
+    fn save_channel_cache(&self) {
+        let list: Vec<&DiscoveredChannel> = self.discovered.values().collect();
+        self.host.kv_set("chan_cache", &json!(list));
+    }
+
+    /// 取最近活跃的公开频道缓存（最多 `max` 条），转成 gossip 线上格式。
+    fn cache_entries(&self, max: usize) -> Vec<Value> {
+        let now = self.host.now_ms();
+        let mut items: Vec<&DiscoveredChannel> = self.discovered.values().filter(|d| now.saturating_sub(d.last_seen_ms) < CHANNEL_CACHE_MS).collect();
+        items.sort_by(|a, b| b.last_seen_ms.cmp(&a.last_seen_ms));
+        items
+            .into_iter()
+            .take(max.min(CACHE_PUSH_MAX))
+            .map(|d| json!({
+                "name": d.name,
+                "topic": d.topic,
+                "nick": d.owner_nick,
+                "desc": d.desc,
+                "members": d.members,
+                "ts": d.last_seen_ms,
+            }))
+            .collect()
+    }
+
+    /// 合并一条外部缓存频道（严格校验：频道名合法 + topic 必须等于公开频道派生规则）。
+    /// 返回 true 表示新加入或信息更新。
+    fn merge_cache_entry(&mut self, from: &str, v: &Value) -> bool {
+        let (Some(name), Some(topic)) = (v.get("name").and_then(Value::as_str), v.get("topic").and_then(Value::as_str)) else { return false };
+        if valid_channel_name(name).is_err() || topic.len() != 64 {
+            return false;
+        }
+        if self.topic_for(name, false, None) != topic {
+            return false;
+        }
+        let owner = v.get("nick").and_then(Value::as_str).unwrap_or("");
+        let owner_nick = if owner.is_empty() { format!("节点 {}", &from.chars().take(8).collect::<String>()) } else { owner.to_string() };
+        let desc = v.get("desc").and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>();
+        let members = v.get("members").and_then(Value::as_u64).unwrap_or(0);
+        let now = self.host.now_ms();
+        let prev = self.discovered.get(topic);
+        let changed = match prev {
+            Some(d) => d.desc != desc || d.members != members || d.owner_nick != owner_nick || now.saturating_sub(d.last_seen_ms) > 10_000,
+            None => true,
+        };
+        if !changed {
+            return false;
+        }
+        self.discovered.insert(
+            topic.to_string(),
+            DiscoveredChannel { name: name.to_string(), topic: topic.to_string(), owner_nick, desc, members, last_seen_ms: now },
+        );
+        self.trim_channel_cache();
+        true
+    }
+
+    fn trim_channel_cache(&mut self) {
+        if self.discovered.len() <= MAX_CACHED_CHANNELS {
+            return;
+        }
+        let now = self.host.now_ms();
+        let mut keys: Vec<(u64, String)> = self.discovered.iter().map(|(k, d)| (d.last_seen_ms, k.clone())).collect();
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+        let drop_n = self.discovered.len() - MAX_CACHED_CHANNELS;
+        for (_, k) in keys.into_iter().take(drop_n) {
+            if now >= 0 {
+                self.discovered.remove(&k);
+            }
+        }
+    }
+
+    /// 向指定节点推送本机缓存的公开频道（优质节点职责：新节点上线即推送）。
+    fn push_channel_cache(&self, cx: &mut Ctx, to: &str, nonce: &str, no_reply: bool) {
+        cx.effect(eff_gossip_send(
+            &self.discovery_topic,
+            json!({
+                "t": "cache",
+                "to": to,
+                "nonce": nonce,
+                "no_reply": no_reply,
+                "chans": self.cache_entries(CACHE_PUSH_MAX),
+                "ts": self.host.now_ms(),
+            }),
+        ));
+    }
+
+    /// 广播频道缓存请求（新上线节点向优质节点拉取缓存；也用于周期刷新）。
+    fn request_channel_cache(&mut self, cx: &mut Ctx, force: bool) {
+        let now = self.host.now_ms();
+        if !force && now.saturating_sub(self.cache_req_ms) < CACHE_REQ_THROTTLE_MS {
+            return;
+        }
+        self.cache_req_ms = now;
+        let nonce = self.host.random_hex(8);
+        cx.effect(eff_gossip_send(&self.discovery_topic, json!({"t": "cache_req", "nonce": nonce})));
     }
 
     fn announce_channel_discovery(&self, cx: &mut Ctx, ch: &Channel) {
@@ -821,7 +937,7 @@ impl SocialPlugin {
         let items: Vec<&DiscoveredChannel> = self
             .discovered
             .values()
-            .filter(|d| now.saturating_sub(d.last_seen_ms) < DISCOVER_TTL_MS)
+            .filter(|d| now.saturating_sub(d.last_seen_ms) < CHANNEL_CACHE_MS)
             .filter(|d| matches_rules(&rules, &d.name, &d.owner_nick, &d.desc))
             .collect();
         let joined: Vec<&str> = self.channels.iter().map(|c| c.name.as_str()).collect();
@@ -988,6 +1104,8 @@ impl SocialPlugin {
                     last_seen_ms: self.host.now_ms(),
                 };
                 self.discovered.insert(topic.to_string(), entry);
+                self.trim_channel_cache();
+                self.save_channel_cache();
                 if prev.is_none() {
                     // 新频道出现：若匹配发现规则，以通知形式提示（不自动加入）
                     let d = self.discovered.get(topic).unwrap();
@@ -1005,6 +1123,119 @@ impl SocialPlugin {
                 // 新节点进入发现主题：立即广播本机公开频道
                 for c in self.channels.iter().filter(|c| c.public).cloned().collect::<Vec<_>>() {
                     self.announce_channel_discovery(cx, &c);
+                }
+                if from == self.node_id() {
+                    return;
+                }
+                let now = self.host.now_ms();
+                let last_push = self.cache_pushed_ms.get(from).copied().unwrap_or(0);
+                // 优质节点：新节点上线（首次见到 / 超过节流窗口）即推送公开频道缓存
+                if self.is_quality() && now.saturating_sub(last_push) >= CACHE_PUSH_THROTTLE_MS {
+                    self.cache_pushed_ms.insert(from.to_string(), now);
+                    self.push_channel_cache(cx, from, "hello", true);
+                }
+                // 本机缓存为空或还不认识这个节点：向全网请求一次频道缓存
+                if self.discovered.is_empty() || !self.cache_pushed_ms.contains_key(from) {
+                    self.request_channel_cache(cx, false);
+                }
+            }
+            Some("cache_req") => {
+                // 收到频道缓存请求：有缓存或本身是优质节点的节点回复
+                if from == self.node_id() {
+                    return;
+                }
+                let nonce = data.get("nonce").and_then(Value::as_str).unwrap_or("").to_string();
+                if nonce.len() > 64 {
+                    return;
+                }
+                if self.is_quality() || !self.discovered.is_empty() {
+                    self.push_channel_cache(cx, from, &nonce, false);
+                }
+            }
+            Some("cache") => {
+                // 收到频道缓存推送：校验合并、持久化、通知新频道，并回送自己掌握的对端没有的缓存（信息交换）
+                let to = data.get("to").and_then(Value::as_str).unwrap_or("");
+                if !to.is_empty() && to != self.node_id() {
+                    return;
+                }
+                if from == self.node_id() {
+                    return;
+                }
+                let mut incoming_topics: Vec<String> = Vec::new();
+                let mut added = 0usize;
+                if let Some(arr) = data.get("chans").and_then(Value::as_array) {
+                    for v in arr.iter().take(64) {
+                        if let Some(t) = v.get("topic").and_then(Value::as_str) {
+                            incoming_topics.push(t.to_string());
+                        }
+                        if self.merge_cache_entry(from, v) {
+                            added += 1;
+                        }
+                    }
+                }
+                if added > 0 {
+                    self.save_channel_cache();
+                }
+                // 通知匹配发现规则的新频道
+                if let Some(arr) = data.get("chans").and_then(Value::as_array) {
+                    for v in arr.iter().take(64) {
+                        let (Some(name), Some(topic)) = (v.get("name").and_then(Value::as_str), v.get("topic").and_then(Value::as_str)) else { continue };
+                        if let Some(d) = self.discovered.get(topic) {
+                            if d.name == name && matches_rules(&self.profile.discover_rules, &d.name, &d.owner_nick, &d.desc) {
+                                cx.effect(eff_notify("social/discover", json!({"channel": d.name, "owner_nick": d.owner_nick, "desc": d.desc, "members": d.members, "cached": true})));
+                            }
+                        }
+                    }
+                }
+                let nonce = data.get("nonce").and_then(Value::as_str).unwrap_or("").to_string();
+                let no_reply = data.get("no_reply").and_then(Value::as_bool).unwrap_or(false) || data.get("no_reply").and_then(Value::as_u64).unwrap_or(0) == 1;
+                if !no_reply && !nonce.is_empty() && nonce != "hello" && !self.cache_reply_nonces.contains(&nonce) {
+                    // 信息交换：把对端还没有的缓存 + 本机公开频道回给对方（只回一次，避免环）
+                    self.cache_reply_nonces.push(nonce.clone());
+                    if self.cache_reply_nonces.len() > 256 {
+                        let drop_n = self.cache_reply_nonces.len() - 256;
+                        self.cache_reply_nonces.drain(0..drop_n);
+                    }
+                    let mut diff: Vec<Value> = Vec::new();
+                    for v in self.cache_entries(CACHE_PUSH_MAX) {
+                        if let Some(t) = v.get("topic").and_then(Value::as_str) {
+                            if !incoming_topics.iter().any(|x| x == t) {
+                                diff.push(v);
+                            }
+                        }
+                    }
+                    for c in self.channels.iter().filter(|c| c.public) {
+                        if !incoming_topics.iter().any(|x| x == &c.topic) && !diff.iter().any(|v| v.get("topic").and_then(Value::as_str) == Some(c.topic.as_str())) {
+                            diff.push(json!({"name": c.name, "topic": c.topic, "nick": self.profile.nickname, "desc": c.desc, "members": c.members.len() as u64 + 1, "ts": self.host.now_ms()}));
+                        }
+                    }
+                    if !diff.is_empty() {
+                        cx.effect(eff_gossip_send(
+                            &self.discovery_topic,
+                            json!({"t": "cache_diff", "to": from, "nonce": nonce, "chans": diff, "ts": self.host.now_ms()}),
+                        ));
+                    }
+                }
+            }
+            Some("cache_diff") => {
+                let to = data.get("to").and_then(Value::as_str).unwrap_or("");
+                if !to.is_empty() && to != self.node_id() {
+                    return;
+                }
+                if from == self.node_id() {
+                    return;
+                }
+                let mut added = 0usize;
+                if let Some(arr) = data.get("chans").and_then(Value::as_array) {
+                    for v in arr.iter().take(64) {
+                        if self.merge_cache_entry(from, v) {
+                            added += 1;
+                        }
+                    }
+                }
+                if added > 0 {
+                    self.save_channel_cache();
+                    cx.effect(eff_notify("social/discover", json!({"count": self.discovered.len(), "exchanged": added})));
                 }
             }
             _ => {}
@@ -1277,9 +1508,15 @@ impl SocialPlugin {
             }
             let before = self.discovered.len();
             let now2 = self.host.now_ms();
-            self.discovered.retain(|_, d| now2.saturating_sub(d.last_seen_ms) < DISCOVER_TTL_MS);
+            // 公开频道缓存 15 分钟无刷新才过期（过期才清除）
+            self.discovered.retain(|_, d| now2.saturating_sub(d.last_seen_ms) < CHANNEL_CACHE_MS);
             if self.discovered.len() != before {
+                self.save_channel_cache();
                 cx.effect(eff_notify("social/discover", json!({"count": self.discovered.len()})));
+            }
+            // 缓存过旧或为空时，向优质节点刷新一次
+            if self.discovered.is_empty() || now2.saturating_sub(self.cache_req_ms) >= CACHE_REQ_THROTTLE_MS {
+                self.request_channel_cache(cx, false);
             }
         }
     }
@@ -1305,18 +1542,33 @@ impl Plugin for SocialPlugin {
         let channels: Vec<Channel> = serde_json::from_value(host.kv_get("channels")).unwrap_or_default();
         let messages: BTreeMap<String, Vec<Message>> = serde_json::from_value(host.kv_get("messages")).unwrap_or_default();
         let discovery_topic = host.topic(DOMAIN_DISCOVER, &[]);
+        // 恢复持久化的公开频道缓存（优质节点重启后仍可向新节点推送）
+        let mut discovered: BTreeMap<String, DiscoveredChannel> = BTreeMap::new();
+        let now0 = host.now_ms();
+        if let Some(arr) = host.kv_get("chan_cache").as_array() {
+            for v in arr.iter().take(MAX_CACHED_CHANNELS) {
+                if let Ok(d) = serde_json::from_value::<DiscoveredChannel>(v.clone()) {
+                    if now0.saturating_sub(d.last_seen_ms) < CHANNEL_CACHE_MS && valid_channel_name(&d.name).is_ok() && d.topic.len() == 64 {
+                        discovered.insert(d.topic.clone(), d);
+                    }
+                }
+            }
+        }
         SocialPlugin {
             host,
             profile,
             channels,
             messages,
-            discovered: BTreeMap::new(),
+            discovered,
             discovery_topic,
             tick: 0,
             pending_uploads: BTreeMap::new(),
             pending_downloads: BTreeMap::new(),
             pending_avatars: BTreeMap::new(),
             hi_replied: BTreeMap::new(),
+            cache_pushed_ms: BTreeMap::new(),
+            cache_req_ms: 0,
+            cache_reply_nonces: Vec::new(),
         }
     }
 
@@ -1350,6 +1602,8 @@ impl Plugin for SocialPlugin {
             }
             self.send_hi(cx, &c, false);
         }
+        // 新上线：向优质节点请求公开频道缓存（缓存由优质节点保存并推送）
+        self.request_channel_cache(cx, true);
         self.tick = 0;
     }
 

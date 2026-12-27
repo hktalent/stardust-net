@@ -240,7 +240,7 @@ pub fn parse_descriptor(v: &Value, base_url: &str, want_name: &str, want_platfor
     })
 }
 
-fn build_client(timeout: Duration, connect_timeout: Duration) -> Result<reqwest::Client, String> {
+pub(crate) fn build_client(timeout: Duration, connect_timeout: Duration) -> Result<reqwest::Client, String> {
     ensure_crypto_provider();
     reqwest::Client::builder()
         .timeout(timeout)
@@ -493,11 +493,17 @@ async fn p2p_candidates(shared: &Arc<Shared>, hub: &Arc<GossipHub>, name: &str) 
             notes: None,
         });
     }
+    // 路由：优质节点（质量分高者）的提供优先
+    out.sort_by(|a, b| {
+        let sa = a.peer.as_deref().map(|p| crate::quality::peer_score(shared, p)).unwrap_or(0);
+        let sb = b.peer.as_deref().map(|p| crate::quality::peer_score(shared, p)).unwrap_or(0);
+        sb.cmp(&sa)
+    });
     Ok(out)
 }
 
-/// 应用选中的候选：按来源下载/拉取 → 校验 → 安装（写入 manifest 与 plugins/）→ 预加入 blob store 供其他节点获取。
-async fn apply_candidate(shared: &Arc<Shared>, c: &Candidate) -> Result<Value, String> {
+/// 应用选中的候选：按来源下载/拉取 → 用 GitHub 发布校验清单（SHA-256 + BLAKE3）校验 → 安装 → 预加入 blob store。
+async fn apply_candidate(shared: &Arc<Shared>, c: &Candidate, trusted: &crate::upgrade::TrustFile) -> Result<Value, String> {
     let paths = &shared.paths;
     let plugins_dir = paths.plugins_dir();
     let tmp: PathBuf;
@@ -532,9 +538,22 @@ async fn apply_candidate(shared: &Arc<Shared>, c: &Candidate) -> Result<Value, S
         let url = c.url.as_deref().ok_or("候选缺少下载地址")?;
         let client = build_client(BINARY_TIMEOUT, Duration::from_secs(5))?;
         let (t, h, sz) = download_http(&client, url, c.blake3.as_deref(), &plugins_dir).await?;
+        let data = tokio::fs::read(&t).await.map_err(|e| format!("读取下载子程序失败: {e}"))?;
+        if let Err(e) = crate::upgrade::verify_bytes_against(&data, trusted) {
+            let _ = std::fs::remove_file(&t);
+            return Err(format!("下载内容未通过 GitHub 发布校验信息: {e}"));
+        }
         tmp = t;
         actual_hash = h;
         actual_size = sz;
+    }
+    // P2P 来源同样必须与 GitHub 发布校验清单一致
+    {
+        let data = tokio::fs::read(&tmp).await.map_err(|e| format!("读取待安装子程序失败: {e}"))?;
+        if let Err(e) = crate::upgrade::verify_bytes_against(&data, trusted) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("待安装子程序未通过 GitHub 发布校验信息: {e}"));
+        }
     }
     let version = c.version.clone();
     let name = c.name.clone();
@@ -553,11 +572,16 @@ async fn apply_candidate(shared: &Arc<Shared>, c: &Candidate) -> Result<Value, S
     }))
 }
 
-/// 并发检查所有来源并应用最新版本。返回检查报告（不会返回 Err：所有失败都记录在报告中，调用方回退本地加载）。
+/// 并发检查所有来源并应用最新版本。
+///
+/// 防伪：先从 GitHub 发布版本拉取 `checksums.json`（可选 Ed25519 签名），
+/// 只有与清单 `sha256` + `blake3` + `version` 完全一致的候选才会被下载安装；
+/// sdn / P2P 来源只作为「去哪下载」的镜像线索，不能自证校验和。
+/// 拉不到 GitHub 校验信息时拒绝任何远程更新（回退本地版本）。不会返回 Err，所有失败都记录在报告中。
 pub async fn check_and_update(shared: &Arc<Shared>, hub: &Arc<GossipHub>, plugins: &PluginHost, name: &str) -> Value {
     let _ = plugins;
-    let manifest = plugins::read_manifest(&shared.paths);
-    let entry = manifest.pointer(&format!("/plugins/{name}")).cloned();
+    let manifest_local = plugins::read_manifest(&shared.paths);
+    let entry = manifest_local.pointer(&format!("/plugins/{name}")).cloned();
     let local_version = entry.as_ref().and_then(|e| e.get("version")).and_then(Value::as_str).unwrap_or("").to_string();
     let local_hash = entry.as_ref().and_then(|e| e.get("blake3")).and_then(Value::as_str).map(|s| s.to_string());
     if !enabled() {
@@ -565,13 +589,62 @@ pub async fn check_and_update(shared: &Arc<Shared>, hub: &Arc<GossipHub>, plugin
     }
     let cfg = NodeConfig::load(&shared.paths.config());
     let plat = platform();
+    // 1) 从 GitHub 发布版本获取可信校验清单（信任锚）
+    let trust = match crate::upgrade::fetch_trust_manifest(&cfg).await {
+        Ok(m) => m,
+        Err(e) => {
+            crate::log_line("warn", &format!("子程序 {name} 跳过更新：无法从 GitHub 发布版本获取校验信息: {e}"));
+            return json!({
+                "checked": false,
+                "updated": false,
+                "verified": false,
+                "local_version": local_version,
+                "error": format!("无法从 GitHub 发布版本获取校验信息，已拒绝未验证更新: {e}"),
+            });
+        }
+    };
+    let verified_by = trust.source.clone();
+    let Some(trusted) = trust.plugin_entry(name, &plat).cloned() else {
+        return json!({
+            "checked": true,
+            "updated": false,
+            "verified": true,
+            "verified_by": verified_by,
+            "local_version": local_version,
+            "latest": trust.version,
+            "note": format!("GitHub 发布 {} 中没有 {} 的 {} 产物，无需更新", trust.tag, name, plat),
+        });
+    };
+    let trusted_cand = Candidate {
+        source: "github-release".into(),
+        name: name.to_string(),
+        platform: plat.clone(),
+        version: trusted.version.clone(),
+        blake3: Some(trusted.blake3.clone()),
+        size: Some(trusted.size),
+        url: trust.download_url(&trusted),
+        peer: None,
+        notes: None,
+    };
+    if !is_update(&trusted_cand, &local_version, local_hash.as_deref()) {
+        return json!({
+            "checked": true,
+            "updated": false,
+            "verified": true,
+            "verified_by": verified_by,
+            "local_version": local_version,
+            "latest": trusted.version,
+            "sources": [],
+        });
+    }
+    // 2) 并发收集候选来源（sdn / github 描述符 / P2P），只保留与 GitHub 校验清单一致的
     let tpls: Vec<String> = templates(&cfg)
         .into_iter()
         .map(|t| t.replace("{name}", name).replace("{platform}", &plat))
         .collect();
     let client = match build_client(DESCRIPTOR_TIMEOUT, Duration::from_secs(3)) {
         Ok(c) => c,
-        Err(e) => return json!({"checked": false, "updated": false, "error": e, "local_version": local_version}),
+        Err(e) => return json!({"checked": false, "updated": false, "verified": true, "verified_by": verified_by, "error": e, "local_version": local_version}),
     };
     let name_owned = name.to_string();
     let http_futs = tpls.iter().map(|url| {
@@ -584,14 +657,21 @@ pub async fn check_and_update(shared: &Arc<Shared>, hub: &Arc<GossipHub>, plugin
         }
     });
     let (http_results, p2p_result) = tokio::join!(futures::future::join_all(http_futs), p2p_candidates(shared, hub, name));
-
     let mut sources: Vec<Value> = Vec::new();
     let mut cands: Vec<Candidate> = Vec::new();
+    let mut rejected = 0usize;
+    let matches_trust = |c: &Candidate| -> bool {
+        c.version == trusted.version && c.blake3.as_deref().map(|h| h.eq_ignore_ascii_case(&trusted.blake3)).unwrap_or(false)
+    };
     for (url, r) in http_results {
         match r {
             Ok(c) => {
                 sources.push(json!({"source": c.source, "url": url, "ok": true, "version": c.version, "blake3": c.blake3}));
-                cands.push(c);
+                if matches_trust(&c) {
+                    cands.push(c);
+                } else {
+                    rejected += 1;
+                }
             }
             Err(e) => sources.push(json!({"source": source_label(&url), "url": url, "ok": false, "error": e})),
         }
@@ -600,41 +680,48 @@ pub async fn check_and_update(shared: &Arc<Shared>, hub: &Arc<GossipHub>, plugin
         Ok(list) => {
             let versions: Vec<String> = list.iter().map(|c| c.version.clone()).collect();
             sources.push(json!({"source": "p2p", "ok": true, "offers": list.len(), "versions": versions}));
-            cands.extend(list.clone());
+            for c in list {
+                if matches_trust(c) {
+                    cands.push(c.clone());
+                } else if !c.version.is_empty() {
+                    rejected += 1;
+                }
+            }
         }
         Err(e) => sources.push(json!({"source": "p2p", "ok": false, "error": e})),
     }
-    let latest_any = cands.iter().max_by(|a, b| cmp_version(&a.version, &b.version)).map(|c| c.version.clone());
+    // 3) 选下载路径：GitHub 资产优先（最权威），其次 sdn/http，最后 P2P（优质节点优先）
+    let github_trusted = trusted_cand.clone();
+    cands.push(github_trusted); // source = github-release，优先级最高
     let best = choose_best(cands, &local_version, local_hash.as_deref());
     let Some(best) = best else {
         return json!({
             "checked": true,
             "updated": false,
+            "verified": true,
+            "verified_by": verified_by,
             "local_version": local_version,
-            "latest": latest_any,
+            "latest": trusted.version,
             "sources": sources,
+            "error": "没有可用的下载来源（GitHub 资产与镜像均不可用）",
         });
     };
-    crate::log_line(
-        "info",
-        &format!(
-            "子程序 {name} 发现新版本 {}（本地 {}，来源 {}），开始下载校验",
-            best.version,
-            if local_version.is_empty() { "未安装" } else { &local_version },
-            best.source
-        ),
-    );
-    match apply_candidate(shared, &best).await {
+    crate::log_line("info", &format!("子程序 {name} 发现新版本 {}（本地 {}，来源 {}，校验来源 {verified_by}）", best.version, if local_version.is_empty() { "未安装" } else { &local_version }, best.source));
+    match apply_candidate(shared, &best, &trusted).await {
         Ok(info) => {
-            crate::log_line("info", &format!("子程序 {name} 已更新到 {}（来源 {}）", best.version, best.source));
+            crate::log_line("info", &format!("子程序 {name} 已更新到 {}（来源 {}，已通过 {verified_by} 校验）", best.version, best.source));
             json!({
                 "checked": true,
                 "updated": true,
+                "verified": true,
+                "verified_by": verified_by,
                 "from": best.source,
                 "local_version_before": local_version,
                 "version": best.version,
                 "blake3": info.get("blake3").cloned().unwrap_or(Value::Null),
+                "sha256": trusted.sha256,
                 "size": info.get("size").cloned().unwrap_or(Value::Null),
+                "rejected_untrusted": rejected,
                 "sources": sources,
             })
         }
@@ -643,6 +730,8 @@ pub async fn check_and_update(shared: &Arc<Shared>, hub: &Arc<GossipHub>, plugin
             json!({
                 "checked": true,
                 "updated": false,
+                "verified": true,
+                "verified_by": verified_by,
                 "error": e,
                 "candidate": best.to_json(),
                 "local_version": local_version,

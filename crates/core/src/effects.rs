@@ -508,6 +508,7 @@ async fn download_to_file(shared: &Arc<Shared>, hash_hex: &str, dest: &str, peer
         Err(e) => return json!({"type": "blob_downloaded", "ok": false, "error": e}),
     };
     let has = shared.store.blobs().has(h).await.unwrap_or(false);
+    let mut net_bytes: u64 = 0;
     if !has {
         let providers: Vec<EndpointId> = if peers.is_empty() { shared.known_peer_ids() } else { peers };
         if providers.is_empty() {
@@ -529,6 +530,12 @@ async fn download_to_file(shared: &Arc<Shared>, hash_hex: &str, dest: &str, peer
                 return json!({"type": "blob_downloaded", "ok": false, "error": format!("文件超过策略上限 {limit} 字节")});
             }
         }
+        net_bytes = size.unwrap_or(0);
+    }
+    // 实测下载吞吐（kbps）→ 优质节点评分里的「网速」指标
+    if net_bytes > 0 {
+        let elapsed = now_ms().saturating_sub(started).max(1);
+        shared.record_bw_kbps(net_bytes.saturating_mul(8) / elapsed);
     }
     match export_from_store(shared, hash_hex, dest).await {
         Ok(()) => json!({"type": "blob_downloaded", "ok": true, "path": dest, "elapsed_ms": now_ms().saturating_sub(started)}),

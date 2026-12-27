@@ -9,7 +9,9 @@
 //! - [`gossip_hub`]：gossip 主题订阅与消息收发
 //! - [`effects`]：子程序 effect 执行（blob 传输、应用流、本地端口桥接）
 //! - [`plugins`]：cdylib 子程序加载与宿主线程
-//! - [`plugin_update`]：子程序按需更新（sdn / GitHub / P2P 并发检查最新版本）
+//! - [`plugin_update`]：子程序按需更新（sdn / GitHub / P2P 并发检查最新版本；校验信息只信任 GitHub 发布版本）
+//! - [`quality`]：优质节点评分、路由与活跃节点目录 / 最新版本信息缓存推送
+//! - [`upgrade`]：独立升级与更新防伪（GitHub Release checksums.json，可选 Ed25519 签名）
 //! - [`ipc`]：守护进程 IPC（CLI 客户端/服务端）
 //! - [`runtime`]：守护进程装配
 //! - [`util`]：时间、随机数等小工具
@@ -22,9 +24,11 @@ pub mod identity;
 pub mod ipc;
 pub mod plugins;
 pub mod plugin_update;
+pub mod quality;
 pub mod policy;
 pub mod runtime;
 pub mod state;
+pub mod upgrade;
 pub mod util;
 pub mod web;
 

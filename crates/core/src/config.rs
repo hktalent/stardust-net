@@ -40,6 +40,9 @@ impl Paths {
     pub fn trust(&self) -> PathBuf {
         self.root.join("trust.json")
     }
+    pub fn quality_file(&self) -> PathBuf {
+        self.root.join("quality.json")
+    }
     pub fn plugins_dir(&self) -> PathBuf {
         self.root.join("plugins")
     }
@@ -118,6 +121,61 @@ pub struct NodeConfig {
     /// 关闭匿名模式时显示的昵称等（聊天展示用，profile 由 social 插件维护）。
     #[serde(default)]
     pub extra: serde_json::Value,
+    /// 优质节点 / 路由 / 目录推送 / 版本信息相关配置。
+    #[serde(default)]
+    pub quality: QualityConfig,
+}
+
+/// 优质节点（Quality Node）与路由相关配置。
+///
+/// 优质节点条件：网速快（本地测得的 RTT / 下载吞吐）+ 长时间在线 + 存储空间充足 + 信任分良好。
+/// 优质节点承担：节点目录缓存与向新上线节点推送、主程序版本信息推送、公开频道缓存推送、P2P 子程序分发优先路由。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QualityConfig {
+    /// 是否启用优质节点评分与目录/版本/频道缓存推送。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 成为优质节点的最低综合分（0~1000）。
+    #[serde(default = "default_quality_min_score")]
+    pub min_score: u32,
+    /// 强制把本节点标记为优质节点（局域网/演示/测试用）。
+    #[serde(default)]
+    pub force_quality: bool,
+    /// 质量公告与节点目录广播间隔（秒）。
+    #[serde(default = "default_quality_interval")]
+    pub announce_interval_s: u64,
+    /// 新节点目录推送里最多携带的活跃节点数。
+    #[serde(default = "default_directory_entries")]
+    pub max_directory_entries: usize,
+    /// 主动检查主程序新版本（GitHub 发布）间隔（秒），0 表示不主动检查（只响应对等节点推送）。
+    #[serde(default = "default_release_interval")]
+    pub release_check_interval_s: u64,
+}
+
+fn default_quality_min_score() -> u32 {
+    600
+}
+fn default_quality_interval() -> u64 {
+    10
+}
+fn default_directory_entries() -> usize {
+    32
+}
+fn default_release_interval() -> u64 {
+    6 * 3600
+}
+
+impl Default for QualityConfig {
+    fn default() -> Self {
+        QualityConfig {
+            enabled: true,
+            min_score: default_quality_min_score(),
+            force_quality: false,
+            announce_interval_s: default_quality_interval(),
+            max_directory_entries: default_directory_entries(),
+            release_check_interval_s: default_release_interval(),
+        }
+    }
 }
 
 fn default_plugins() -> Vec<String> {
@@ -141,6 +199,7 @@ impl Default for NodeConfig {
             plugin_update_on_load: true,
             plugin_update_sources: Vec::new(),
             extra: serde_json::Value::Null,
+            quality: QualityConfig::default(),
         }
     }
 }

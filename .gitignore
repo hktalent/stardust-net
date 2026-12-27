@@ -3,3 +3,4 @@
 .DS_Store
 *.log
 deploy/demo/site/stardust
+dist

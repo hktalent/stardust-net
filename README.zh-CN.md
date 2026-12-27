@@ -248,9 +248,15 @@ stardust policy show | trust <peer> <+/-分数> [原因] | block <peer> | unbloc
 stardust plugin list | install <动态库> | load <名称> | fetch <节点> <hash> <名称> | check-update <名称>
 stardust subscribe social/ tunnel/ sync/            # 订阅事件流
 stardust web [--listen 127.0.0.1:9787] [--no-open] [--token <令牌>]   # 本地 Web 控制台（桌面界面）
+stardust quality [--json] [--min-score N] [--force-quality true|false] [--enabled true|false]   # 优质节点：评分、路由表与配置
+stardust upgrade check | apply | info               # 主程序独立升级（经 GitHub Release 校验）
+stardust upgrade sign checksums.json --key <私钥文件> [--out checksums.json.sig]   # 发布者对清单做 Ed25519 签名
 ```
 
-### 5.5 子程序加载时更新（三源并发）
+### 5.5 子程序加载时更新（三源并发，以 GitHub 发布校验清单为准）
+
+> **信任锚：** 任何远程更新（子程序或主程序）都必须与 GitHub Release（`hktalent/stardust-net`）发布的 `checksums.json` 一致。`sdn` / P2P 描述符只提供「去哪下载」的线索；版本或 `blake3` 不在 GitHub 清单中的候选一律丢弃；拉不到清单则拒绝任何远程更新。详见 §5.8。
+
 
 程序启动时**不**检查更新；只有点击子程序卡片上的「加载」（或执行 `stardust plugin load <名称>`）时，守护进程才**并发**查询所有来源，选出最新版本、校验、安装后再加载（全部来源不可用或失败时回退加载本地版本，检查报告里写明每个来源的结果）：
 
@@ -265,6 +271,52 @@ stardust web [--listen 127.0.0.1:9787] [--no-open] [--token <令牌>]   # 本地
 - 时延：每个 HTTP 请求 4 秒超时，P2P 报价等待 1.8 秒，最坏约 2–4 秒。
 - 配置（`config.json`）：`plugin_update_on_load`（默认 `true`，设 `false` 则只加载本地版本）、`plugin_update_sources`（带 `{name}` / `{platform}` 占位符的模板数组，留空 = 默认的 sdn + GitHub 两个地址）。环境变量覆盖：`STARDUST_PLUGIN_UPDATE=0` 关闭检查，`STARDUST_PLUGIN_SOURCES` 整体替换模板列表，`STARDUST_PLUGIN_SDN_BASE` / `STARDUST_PLUGIN_GITHUB_BASE` 替换两个基础地址，`STARDUST_PLUGIN_P2P_WAIT_MS` 调整 P2P 等待时间。
 - 控制台在每张卡片显示 `manifest.json` 里的版本号，点击「加载」后按钮变为「检查更新中…」禁用态，完成后 toast 提示结果（`已更新 x → y（来源 …）` / `已是最新` / `更新失败，已加载本地版本`）。`stardust plugin check-update <名称>` 只输出同样的检查报告，不加载。
+
+### 5.6 优质节点：评分、路由、目录与版本推送
+
+**定义**：每个节点按 5 项可测指标计算 0–1000 的综合分；`score >= min_score`（默认 600，见 `config.json → quality.min_score`）或开启 `force_quality` 即为**优质节点**。
+
+| 指标 | 满分 | 测量方式 |
+| --- | --- | --- |
+| 时延 RTT | 240 | 发现主题上的 ping/pong 测速；≤5 ms 满分，≥800 ms 归零（未测过给 48 保底） |
+| 吞吐 | 60 | 实测 blob 下载吞吐的 EWMA（`bw_kbps`，对数映射到 100 Mbps 满分） |
+| 在线时长/资历 | 250 | 自节点首次启动起的 `1 + 小时数`（对数映射，168 小时满分） |
+| 空闲存储 | 250 | 数据目录所在磁盘剩余空间（对数映射到 100 GB 满分；未知给 125 中性分） |
+| 信任分 | 200 | 信任账本 `-100..100` 线性映射到 `0..200` |
+
+**优质节点的特殊职责**
+- **活跃节点目录**：缓存有上限并持久化的在线节点目录（节点 ID、端点票据、评分、是否优质、版本、平台），**新节点一上线立即推送**（对已认识的节点重复 `hello` 时每 60 秒最多推一次）。
+- **最新主程序版本**：缓存最新的主程序发布信息（版本/tag/sha256/blake3/下载地址），随目录一起推送，并在发现主题上 gossip `release` 更新。
+- **路由**：gossip bootstrap、blob 提供方与子程序分发查询通过 `Shared::known_peer_ids()` 优先选择优质节点（分数高者在前）；发现主题协议包括 `quality`（周期公告）、`ping`/`pong`（测 RTT）、`dir_req`/`dir`（拉取/推送目录）、`release`。
+- **公开频道缓存（social 子模块）**：优质节点持久化公开频道条目（15 分钟 TTL、最多 200 条）并推送给新上线节点；任何节点收到 `cache_req` 都会回自己的缓存，并回送对端没有的 `cache_diff` 做信息交换，因此即使原频道创建者下线，频道信息仍然可发现。
+
+**命令**
+```bash
+stardust quality                         # 中文摘要：评分、门槛、优质路由表、对等节点质量、缓存频道数
+stardust quality --force-quality true    # 在本数据目录成为优质节点
+stardust quality --min-score 500         # 调整门槛
+stardust quality --json                  # 原始快照（控制台使用）
+```
+配置项在 `config.json → quality`：`enabled`、`min_score`、`force_quality`、`announce_interval_s`、`max_directory_entries`、`release_check_interval_s`。
+
+### 5.7 独立升级与防伪校验
+
+- **各自独立升级**：主程序用 `stardust upgrade check|apply`（替换可执行文件后以 `daemon --takeover <pid>` 重启接管）；每个子程序通过 `stardust plugin check-update <名称>` 或控制台「加载」按钮独立升级，互不绑定。
+- **唯一信任锚 = GitHub Release**：两条路径都先请求 `https://api.github.com/repos/hktalent/stardust-net/releases/latest`，取 `checksums.json` 资产，并要求 `manifest.version == tag_name`（去掉前缀 `v`）。
+- **清单格式**（由 `scripts/release.sh` 生成）：
+  ```json
+  {"schema":1,"version":"0.1.0","tag":"v0.1.0","files":[
+    {"kind":"core","name":"stardust","platform":"x86_64-apple-darwin","file":"stardust-x86_64-apple-darwin",
+     "version":"0.1.0","size":9487448,"sha256":"…","blake3":"…"},
+    {"kind":"plugin","name":"social","platform":"x86_64-apple-darwin",
+     "file":"libstardust_plugin_social-x86_64-apple-darwin.dylib","version":"0.1.0","size":632840,"sha256":"…","blake3":"…"}
+  ]}
+  ```
+- **双重校验**：下载产物必须匹配清单中的 `blake3`；清单条目受信任后再以 `sha256` + `blake3` + 大小复核一次才安装。sdn/P2P 描述符自带的校验和**不**单独采信。
+- **可选 Ed25519 签名**：`scripts/release.sh --sign` 会生成 `checksums.json.sig`（对清单原始字节的十六进制签名）。一旦固定公钥（`crates/core/src/upgrade.rs` 的 `RELEASE_PUBKEY_HEX` 或环境变量 `STARDUST_UPDATE_PUBKEY`），签名无效即拒绝更新。
+- **失败策略**：清单缺失、版本不符、产物不在清单中、哈希不匹配、签名无效 ⇒ 一律拒绝更新，本地程序不被替换。
+- **环境变量覆盖**（镜像/测试用，回环 `http://` 仅允许 `127.0.0.1`）：`STARDUST_UPDATE_CHECK=0` 关闭检查；`STARDUST_UPDATE_GITHUB_API`、`STARDUST_UPDATE_TRUST_URL`、`STARDUST_UPDATE_PUBKEY`。
+- **发布流程**：`scripts/release.sh [--version X.Y.Z] [--docker-linux] [--sign --key key.hex] [--add kind:name:platform=/path]` 构建主程序与子程序、暂存到 `dist/vX.Y.Z/`、生成 `checksums.json`（及 `.sig`）并打印 `gh release create` 命令；将暂存目录内全部文件上传到 GitHub Release 即可。
 
 ---
 

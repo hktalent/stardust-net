@@ -182,3 +182,18 @@ stardust --data-dir /tmp/sd-demo web --listen 127.0.0.1:9471 --no-open --token <
 - 报告中所有昵称、票据、密码、路径均为合成测试值。
 - 平台范围：第一阶段 Windows/macOS/Linux 共用同一套 Rust + iroh 代码（本次在 macOS x86_64 上实测），移动端为第二阶段。
 - 验证后补充：`https://sdn.51pwn.com` 现已上线本项目的在线 Demo（落地页、控制台、`/stardust/plugins/{name}/{platform}.json` 分发索引）。全新节点仅配置该来源即可下载、校验（BLAKE3）并加载 `social`；演示栈见 `deploy/demo/docker-compose.yml`。
+
+## 优质节点 / 目录推送 / 频道缓存 / 升级防伪（本轮补充）
+
+| 编号 | 验证项 | 方式 | 结果 |
+| --- | --- | --- | --- |
+| q01 | 评分配置、优质节点判定、路由排序、目录/版本缓存、ping/pong | `cargo test --release -p stardust-net`（quality.rs 单测） | ✅ PASS |
+| q02 | GitHub `checksums.json` 解析、签名校验、版本一致性、拒绝缺失清单、替换可执行文件 | `cargo test --release -p stardust-net`（upgrade.rs 单测，本地回环 HTTP 模拟 GitHub API） | ✅ PASS |
+| q03 | 子程序更新强制 GitHub 校验清单（sdn/P2P 描述符不可自证） | `plugin_update.rs` 改造 + 全仓 `cargo test --release --workspace` | ✅ PASS（52 项） |
+| q04 | 优质节点 A 被标记后缓存活跃节点目录；新上线的 B 收到优质节点公告/目录 | `scripts/e2e_smoke.sh` 第 7 步 | ✅ PASS |
+| q05 | B 通过 `cache_req`/`cache`/`cache_diff` 获取并持久化公开频道缓存（`kv/social.json → chan_cache`） | 同上 + `stardust quality --json` 的 `channels_cached` | ✅ PASS |
+| q06 | 缺失 `checksums.json` 或校验和不匹配时拒绝升级（防伪造） | `scripts/e2e_smoke.sh` 第 8 步（本地假 GitHub API） | ✅ PASS |
+| q07 | `scripts/release.sh` 生成 `checksums.json` 并用 Ed25519 私钥签名（`checksums.json.sig`） | 使用一次性合成测试种子运行 `--sign` | ✅ PASS |
+| q08 | 状态/质量查询在持锁下重入导致 IPC 卡死（缺陷回归） | `status_view` 先算 routing 再加锁；`peers`/`status`/`quality_status` IPC 实测返回 | ✅ 已修复并验证 |
+
+复现：`STARDUST_UPDATE_CHECK=0 bash scripts/e2e_smoke.sh target/release/stardust`

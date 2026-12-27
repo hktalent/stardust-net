@@ -687,6 +687,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer",
+ "const-oid",
  "crypto-common",
 ]
 
@@ -3369,17 +3370,20 @@ dependencies = [
  "blake3",
  "bytes",
  "clap",
+ "ed25519-dalek",
  "futures",
  "getrandom 0.4.4",
  "iroh",
  "iroh-blobs",
  "iroh-gossip",
  "iroh-tickets",
+ "libc",
  "libloading",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "stardust-sdk",
  "tempfile",
  "tokio",

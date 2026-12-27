@@ -182,3 +182,18 @@ stardust --data-dir /tmp/sd-demo web --listen 127.0.0.1:9471 --no-open --token <
 - All names, tickets, passwords and paths in this report are synthetic test values.
 - Platform scope: stage 1 is Windows/macOS/Linux on the shared Rust + iroh codebase (verified on macOS x86_64 here); mobile targets are stage 2.
 - Post-verification: `https://sdn.51pwn.com` now serves the live demo (landing page, console, and the `/stardust/plugins/{name}/{platform}.json` distribution index). A fresh node configured with only that source downloaded, verified (BLAKE3) and loaded `social`; the demo stack is `deploy/demo/docker-compose.yml`.
+
+## Quality nodes, directory push, channel cache, upgrade anti-forgery (this round)
+
+| ID | Check | How | Result |
+| --- | --- | --- | --- |
+| q01 | Scoring, quality threshold, weighted routing, directory/release cache, ping/pong | `cargo test --release -p stardust-net` (quality.rs unit tests) | ✅ PASS |
+| q02 | GitHub `checksums.json` parsing, Ed25519 signature check, tag/version match, refusal when manifest missing, executable replacement | `cargo test --release -p stardust-net` (upgrade.rs tests against a loopback fake GitHub API) | ✅ PASS |
+| q03 | Submodule updates require the GitHub manifest (sdn / P2P descriptors are only download hints) | `plugin_update.rs` rewrite + full `cargo test --release --workspace` | ✅ PASS (52 tests) |
+| q04 | Quality node A caches the active-node directory; newly online B receives quality announcement + directory | `scripts/e2e_smoke.sh` step 7 | ✅ PASS |
+| q05 | B obtains and persists the public channel cache via `cache_req` / `cache` / `cache_diff` (`kv/social.json → chan_cache`) | same + `stardust quality --json` → `channels_cached` | ✅ PASS |
+| q06 | Missing `checksums.json` or mismatching hashes refuse the upgrade (anti-forgery) | `scripts/e2e_smoke.sh` step 8 (local fake GitHub API) | ✅ PASS |
+| q07 | `scripts/release.sh` writes `checksums.json` and signs it with Ed25519 (`checksums.json.sig`) | run with `--sign` and a throwaway synthetic seed | ✅ PASS |
+| q08 | Re-entrant quality mutex in `status_view` froze IPC (regression) | compute routing before locking; `peers` / `status` / `quality_status` IPC verified | ✅ Fixed & verified |
+
+Reproduce: `STARDUST_UPDATE_CHECK=0 bash scripts/e2e_smoke.sh target/release/stardust`

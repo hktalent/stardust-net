@@ -29,10 +29,17 @@ libloading = "0.9"
 # 子程序按需更新：仅 https 校验（使用依赖树里已有的 rustls + ring，避免引入 aws-lc-rs 编译链）
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# 更新防伪：GitHub 发布校验清单的 SHA-256 校验 + 可选 Ed25519 发布签名
+sha2 = "0.11"
+ed25519-dalek = "3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 stardust-sdk = { workspace = true }
 tokio = { version = "1.55", features = ["full"] }
+
+[target.'cfg(unix)'.dependencies]
+# 读取磁盘剩余空间（优质节点存储条件）
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

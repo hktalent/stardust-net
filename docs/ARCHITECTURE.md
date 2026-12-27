@@ -191,6 +191,13 @@
 - 计划生成：`plan(entries, hashes, keep_policy)` 输出 `Trash`（空文件/临时文件）与 `Link`（硬链接到真身）；`apply_action` 执行：`fs::hard_link` 或移入回收站。
 - 保留策略：`oldest`（默认）/`newest`/`path`（最短路径优先）。
 
+### 6.6 quality（优质节点、目录与版本推送）
+
+- 发现主题（`stardust.discovery.v1`）新增消息：`quality`（周期质量公告 `Quote`）、`ping`/`pong`（RTT 实测）、`dir_req`/`dir`（目录拉取/推送，仅优质节点应答）、`release`（最新主程序版本）。
+- 状态文件 `quality.json`：`first_seen_ms`（资历基准）、`directory`（活跃节点目录，上限 `max_directory_entries`）、`latest_release`。
+- 评分：`quality::score_quote` 由 RTT(240)+吞吐(60)+在线时长(250)+空闲存储(250)+信任分(200) 组成，`>= min_score` 或 `force_quality` 即优质节点；路由（gossip bootstrap / blob provider / 子程序分发）通过 `Shared::known_peer_ids()` 优先优质节点。
+- 升级：`upgrade.rs` 从 GitHub Releases 拉取 `checksums.json`（可选 `checksums.json.sig` Ed25519），校验版本、sha256、blake3 后才允许替换；`plugin_update.rs` 同样先取 GitHub 校验清单，描述符仅作下载线索。更新后的主程序以 `daemon --takeover <pid>` 接管重启。
+
 ## 7. 未完成 / 已知限制（如实记录）
 
 1. 移动端（Android / iOS / 鸿蒙）为第二阶段；当前 IPC 基于本地 socket，移动端需要进程内调用或平台 IPC 适配。

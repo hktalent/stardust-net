@@ -143,6 +143,13 @@ impl RuntimeHandle {
                 let online = peers.iter().filter(|p| p["online"] == json!(true)).count();
                 json!({"ok": true, "output": {
                     "node_id": self.shared.node_id(),
+                    "version": self.shared.version,
+                    "quality": {
+                        "score": crate::quality::status_view(&self.shared)["score"],
+                        "is_quality": crate::quality::status_view(&self.shared)["is_quality"],
+                        "min_score": crate::quality::status_view(&self.shared)["min_score"],
+                        "latest_release": crate::quality::status_view(&self.shared)["latest_release"],
+                    },
                     "data_dir": self.shared.paths.root.to_string_lossy(),
                     "uptime_s": now_ms().saturating_sub(self.shared.started_ms) / 1000,
                     "use_relay": self.shared.use_relay,
@@ -523,6 +530,86 @@ impl RuntimeHandle {
                 }
             }
             "peers" => json!({"ok": true, "output": self.shared.peers_snapshot()}),
+            "quality_status" => json!({"ok": true, "output": crate::quality::status_view(&self.shared)}),
+            "directory" => {
+                let cfg = NodeConfig::load(&self.shared.paths.config());
+                json!({"ok": true, "output": crate::quality::directory_entries(&self.shared, cfg.quality.max_directory_entries)})
+            }
+            "quality_set" => {
+                let cfg_path = self.shared.paths.config();
+                let mut cfg = NodeConfig::load(&cfg_path);
+                if let Some(b) = req.get("enabled").and_then(Value::as_bool) {
+                    cfg.quality.enabled = b;
+                }
+                if let Some(b) = req.get("force_quality").and_then(Value::as_bool) {
+                    cfg.quality.force_quality = b;
+                }
+                if let Some(n) = req.get("min_score").and_then(Value::as_u64) {
+                    if n > 1000 {
+                        return json!({"ok": false, "error": "min_score 需在 0~1000 之间"});
+                    }
+                    cfg.quality.min_score = n as u32;
+                }
+                if let Some(n) = req.get("announce_interval_s").and_then(Value::as_u64) {
+                    if n == 0 || n > 3600 {
+                        return json!({"ok": false, "error": "announce_interval_s 需在 1~3600 之间"});
+                    }
+                    cfg.quality.announce_interval_s = n;
+                }
+                if let Some(n) = req.get("max_directory_entries").and_then(Value::as_u64) {
+                    cfg.quality.max_directory_entries = (n as usize).clamp(4, 256);
+                }
+                if let Some(n) = req.get("release_check_interval_s").and_then(Value::as_u64) {
+                    cfg.quality.release_check_interval_s = n.min(7 * 86400);
+                }
+                match cfg.save(&cfg_path) {
+                    Ok(()) => json!({"ok": true, "output": {"quality": cfg.quality}}),
+                    Err(e) => json!({"ok": false, "error": format!("保存配置失败: {e}")}),
+                }
+            }
+            "release_info" => {
+                let st = self.shared.quality.lock().unwrap();
+                json!({"ok": true, "output": {
+                    "current": self.shared.version,
+                    "platform": crate::plugin_update::platform(),
+                    "latest_release": st.latest_release,
+                    "update_enabled": crate::upgrade::enabled(),
+                }})
+            }
+            "upgrade_check" => {
+                let rep = crate::upgrade::check_core_update(&self.shared, Some(&self.hub)).await;
+                json!({"ok": true, "output": rep})
+            }
+            "upgrade_apply" => {
+                match crate::upgrade::apply_core_update(&self.shared).await {
+                    Ok(rep) => {
+                        let updated = rep.get("updated").and_then(Value::as_bool) == Some(true);
+                        if updated {
+                            // 先回复再重启：拉起新进程（等待旧进程退出后接管），随后关闭当前守护进程
+                            if let Ok(exe) = std::env::current_exe() {
+                                let pid = std::process::id().to_string();
+                                let log = std::fs::OpenOptions::new().create(true).append(true).open(self.shared.paths.daemon_log()).ok();
+                                let mut cmd = std::process::Command::new(exe);
+                                cmd.arg("daemon").arg("--takeover").arg(&pid);
+                                if let Some(l) = log {
+                                    if let Ok(l2) = l.try_clone() {
+                                        cmd.stdout(std::process::Stdio::from(l2));
+                                    }
+                                    cmd.stderr(std::process::Stdio::from(l));
+                                }
+                                let _ = cmd.spawn();
+                            }
+                            let tx = self.shutdown.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(600)).await;
+                                let _ = tx.send(true);
+                            });
+                        }
+                        json!({"ok": true, "output": rep})
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
             other => json!({"ok": false, "error": format!("未知 IPC 命令: {other}")}),
         }
     }
@@ -589,7 +676,14 @@ pub async fn run_daemon(
         events_tx,
         started_ms: now_ms(),
         use_relay: cfg.use_relay,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        bw_kbps: AtomicU64::new(0),
+        quality: std::sync::Mutex::new(crate::quality::QualityState::default()),
+        loaded_plugins: std::sync::Mutex::new(Vec::new()),
     });
+    // 优质节点状态（first_seen / 目录缓存 / 最新版本缓存）从 quality.json 恢复
+    *shared.quality.lock().unwrap() = crate::quality::QualityState::load(&shared);
+    crate::quality::save(&shared);
 
     // 4. 插件宿主 + effect 执行器
     let (effect_tx, mut effect_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
@@ -677,7 +771,11 @@ pub async fn run_daemon(
                         }
                         shared.touch_peer(&from, None);
                         if topic == discovery {
-                            handle_discovery_hello(&shared, &hub, &from, &body, &rt2).await;
+                            if body.get("t").and_then(Value::as_str) == Some("hello") {
+                                handle_discovery_hello(&shared, &hub, &from, &body, &rt2).await;
+                            } else {
+                                crate::quality::handle_gossip(&shared, &hub, &from, &body, &rt2.peers_dirty).await;
+                            }
                             continue;
                         }
                         if topic == crate::plugin_update::release_topic() {
@@ -698,6 +796,8 @@ pub async fn run_daemon(
                                 hub.join_peer_everywhere(id).await;
                             }
                             rt2.peers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                            // 新节点上线：向优质节点请求活跃节点目录与最新版本信息
+                            crate::quality::request_directory(&shared, &hub).await;
                         }
                         for plugin in hub.subscribers(&topic).await {
                             plugins.call(&plugin, json!({"op": "event", "event": {"type": "peer", "peer": peer, "online": true}})).await;
@@ -714,11 +814,13 @@ pub async fn run_daemon(
     }
 
     // 11. 心跳：每秒向子程序发 tick；每 5 秒广播发现 hello；周期重连与落盘
+    let next_release_check = Arc::new(std::sync::Mutex::new(now_ms() + 8000));
     {
         let shared = shared.clone();
         let hub = hub.clone();
         let plugins = plugin_host.clone();
         let discovery = discovery_topic.clone();
+        let next_release_check = next_release_check.clone();
         let mut tick: u64 = 0;
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -738,6 +840,37 @@ pub async fn run_daemon(
                     let _ = hub.send(&discovery, &json!({"t": "hello", "addr": addr})).await;
                     if tick % 15 == 0 {
                         hub.rejoin_all().await;
+                    }
+                }
+                // 优质节点：周期广播自身质量公告 + 给未知 RTT 的节点测速；每 30 秒持久化目录
+                {
+                    let qcfg = crate::config::NodeConfig::load(&shared.paths.config()).quality;
+                    let iv = qcfg.announce_interval_s.max(2);
+                    if tick % iv == 0 {
+                        crate::quality::tick(&shared, &hub).await;
+                    }
+                    if tick % 30 == 0 {
+                        crate::quality::save(&shared);
+                        // 刷新已加载子程序列表（质量公告里展示）
+                        let names: Vec<String> = plugins
+                            .list()
+                            .await
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|p| p.get("name").and_then(Value::as_str).map(String::from)).collect())
+                            .unwrap_or_default();
+                        *shared.loaded_plugins.lock().unwrap() = names;
+                    }
+                    // 主程序版本检查（默认每 6 小时；启动约 8 秒后做第一次）
+                    let rel_iv = qcfg.release_check_interval_s;
+                    let next = *next_release_check.lock().unwrap();
+                    if rel_iv > 0 && crate::upgrade::enabled() && now_ms() >= next {
+                        *next_release_check.lock().unwrap() = now_ms() + rel_iv.saturating_mul(1000);
+                        let shared2 = shared.clone();
+                        let hub2 = hub.clone();
+                        tokio::spawn(async move {
+                            let _ = crate::upgrade::check_core_update(&shared2, Some(&hub2)).await;
+                            crate::quality::save(&shared2);
+                        });
                     }
                 }
             }
@@ -844,6 +977,8 @@ async fn handle_discovery_hello(shared: &Arc<Shared>, hub: &Arc<GossipHub>, from
         crate::log_line("info", &format!("发现新节点 {from}"));
         hub.join_peer_everywhere(addr.id).await;
     }
+    // 优质节点向新上线节点推送活跃节点目录 + 最新版本信息；所有节点互相 ping 测 RTT
+    crate::quality::on_peer_hello(shared, hub, from, is_new, &rt.peers_dirty).await;
 }
 
 /// 日志：带 UTC 时间戳写到 stderr（守护进程模式下被重定向到 daemon.log）。

@@ -138,6 +138,17 @@ impl Host {
         let _ = self.call(json!({"op": "trust_report", "peer": peer, "delta": delta, "reason": reason}));
     }
 
+    /// 本节点优质节点状态：`{enabled, is_quality, score, min_score}`。
+    /// 优质节点负责缓存并向新上线节点推送公开频道缓存（高匿社交）等信息。
+    pub fn quality_self(&self) -> Value {
+        self.data(json!({"op": "quality_self"}))
+    }
+
+    /// 当前活跃的优质节点目录：`[{node_id, ticket, score, quality, version, ...}]`。
+    pub fn quality_peers(&self) -> Vec<Value> {
+        self.data(json!({"op": "quality_peers"})).as_array().cloned().unwrap_or_default()
+    }
+
     /// 密码学安全随机字节（hex）。
     pub fn random_hex(&self, n: usize) -> String {
         self.data(json!({"op": "random_hex", "n": n}))

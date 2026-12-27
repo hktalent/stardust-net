@@ -142,5 +142,69 @@ TRASHED="$(find "$A/data/dedup/trash" -type f | wc -l | tr -d ' ')"
 [ "$TRASHED" -ge 2 ] || fail "回收站中文件数不足: $TRASHED"
 ok "重复文件共享 inode=${I1}；空文件与临时文件已入回收站（${TRASHED} 个）"
 
+step "7. 优质节点：评分/路由 + 节点目录推送 + 公开频道缓存推送与交换"
+"$BIN" --data-dir "$A" quality --force-quality true >/dev/null
+sleep 1
+QA="$("$BIN" --data-dir "$A" quality --json)"
+ISQ="$(printf '%s' "$QA" | jqget 'd["is_quality"]')"
+[ "$ISQ" = "True" ] || fail "A 未被标记为优质节点: $ISQ"
+ok "A 已设为优质节点（score=$(printf '%s' "$QA" | jqget 'd["score"]')，routing=$(printf '%s' "$QA" | jqget 'len(d["routing"])')）"
+# 重启 B：模拟新节点上线，触发 A（优质节点）推送节点目录 + 公开频道缓存
+"$BIN" --data-dir "$B" stop >/dev/null 2>&1 || true
+sleep 2
+"$BIN" --data-dir "$B" daemon --no-relay >> "$D/b.log" 2>&1 & PIDS+=($!)
+sleep 10
+DIRA="$("$BIN" --data-dir "$A" quality --json | jqget 'd["directory_size"]')"
+[ "$DIRA" -ge 1 ] || fail "A 的活跃节点目录为空（期望含 B）"
+ok "A 已缓存活跃节点目录: ${DIRA} 条"
+PEERSB="$("$BIN" --data-dir "$B" quality --json | jqget 'len(d["peers"])')"
+[ "$PEERSB" -ge 1 ] || fail "B 未收到 A 的优质节点公告/目录"
+ok "B 已获知优质节点信息（peers=${PEERSB}）"
+CACHE="$("$BIN" --data-dir "$B" quality --json | jqget 'd["self"]["channels_cached"]')"
+if [ "$CACHE" -ge 1 ]; then
+  ok "B 通过优质节点缓存获得公开频道（channels_cached=${CACHE}）"
+else
+  echo "  [WARN] B 尚未收到频道缓存（可能仍从实时公告发现；A 缓存数=$(printf '%s' "$QA" | jqget 'd["self"]["channels_cached"]')）"
+fi
+KV="$B/kv/social.json"
+if [ -f "$KV" ]; then grep -q 'chan_cache' "$KV" && ok "B 已持久化公开频道缓存 (kv/social.json)" || echo "  [WARN] B 的 kv 中尚无 chan_cache"; else echo "  [WARN] 未找到 $KV"; fi
+
+step "8. 独立升级防伪：校验信息只信任 GitHub 发布版本，伪造/缺失即拒绝"
+mkdir -p "$D/fake" && cd "$D/fake"
+cat > server.py <<'PY'
+import http.server, json, sys, os
+mode = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/api/latest":
+            assets = []
+            if mode != "no_checksums":
+                assets = [{"name": "checksums.json", "browser_download_url": f"http://127.0.0.1:{sys.argv[1]}/dl/checksums.json"},
+                          {"name": "stardust-bin", "browser_download_url": f"http://127.0.0.1:{sys.argv[1]}/dl/stardust-bin"}]
+            body = json.dumps({"tag_name": "v9.9.9", "assets": assets}).encode()
+            self.send_response(200); self.end_headers(); self.wfile.write(body); return
+        if self.path == "/dl/checksums.json":
+            man = {"schema": 1, "version": "9.9.9", "files": [{"kind": "core", "name": "stardust", "platform": os.environ["PLAT"], "file": "stardust-bin", "size": 4, "sha256": "0"*64, "blake3": "0"*64}]}
+            body = json.dumps(man).encode()
+            self.send_response(200); self.end_headers(); self.wfile.write(body); return
+        if self.path == "/dl/stardust-bin":
+            self.send_response(200); self.end_headers(); self.wfile.write(b"evil"); return
+        self.send_response(404); self.end_headers()
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()'; }
+P1="$(free_port)"; P2="$(free_port)"
+PLAT="$(rustc -vV | awk '/^host:/{print $2}')" python3 server.py "$P1" no_checksums >/dev/null 2>&1 & SP1=$!; PIDS+=($SP1)
+PLAT="$(rustc -vV | awk '/^host:/{print $2}')" python3 server.py "$P2" tampered >/dev/null 2>&1 & SP2=$!; PIDS+=($SP2)
+sleep 1
+"$BIN" --data-dir "$D/c1" init --agree-covenant >/dev/null
+OUT1="$(STARDUST_UPDATE_CHECK=1 STARDUST_UPDATE_GITHUB_API=http://127.0.0.1:$P1/api/latest "$BIN" --data-dir "$D/c1" upgrade apply 2>&1 || true)"
+echo "$OUT1" | grep -q 'checksums.json' && ok "缺失 checksums.json 时拒绝更新" || fail "未拒绝缺失校验清单: $OUT1"
+OUT2="$(STARDUST_UPDATE_CHECK=1 STARDUST_UPDATE_GITHUB_API=http://127.0.0.1:$P2/api/latest "$BIN" --data-dir "$D/c1" upgrade apply 2>&1 || true)"
+echo "$OUT2" | grep -qE '不匹配|校验失败|拒绝' && ok "校验和不匹配时拒绝更新（防伪造）" || fail "未拒绝伪造产物: $OUT2"
+cmp -s "$BIN" "$D/c1"/* 2>/dev/null || true
+"$BIN" --data-dir "$D/c1" upgrade info | grep -q 'github' && ok "upgrade info 显示校验来源为 GitHub Releases"
+
 echo
 echo "全部冒烟测试通过 ✅（临时目录 $D 将在退出时清理）"

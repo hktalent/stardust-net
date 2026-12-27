@@ -55,9 +55,33 @@ enum Cmd {
         /// 引导节点票据（node id 或 node ticket），可重复
         #[arg(long = "peer")]
         peers: Vec<String>,
+        /// 接管模式：等待旧守护进程（升级前）退出后再启动
+        #[arg(long, value_name = "PID")]
+        takeover: Option<u32>,
     },
     /// 停止守护进程
     Stop,
+    /// 优质节点：查看综合评分、路由表与活跃节点目录；可修改优质节点配置
+    #[command(alias = "q")]
+    Quality {
+        /// 输出原始 JSON
+        #[arg(long)]
+        json: bool,
+        /// 设置成为优质节点的最低综合分（0~1000）
+        #[arg(long)]
+        min_score: Option<u32>,
+        /// 强制本节点为优质节点（true/false）
+        #[arg(long)]
+        force_quality: Option<bool>,
+        /// 启用/停用优质节点与缓存推送（true/false）
+        #[arg(long)]
+        enabled: Option<bool>,
+    },
+    /// 主程序独立升级（校验信息取自 GitHub 发布版本 checksums.json；可选 Ed25519 签名）
+    Upgrade {
+        #[command(subcommand)]
+        sub: UpgradeCmd,
+    },
     /// 查看守护进程与网络状态
     Status {
         #[arg(long)]
@@ -103,6 +127,31 @@ enum Cmd {
     /// 启动本地 Web 控制台（桌面界面：策略/参数/子模块加载与运行；默认自动打开系统浏览器）
     #[command(external_subcommand)]
     Ext(Vec<String>),
+}
+
+#[derive(Subcommand, Debug)]
+enum UpgradeCmd {
+    /// 检查主程序是否有新版本（校验信息来自 GitHub 发布版本）
+    Check,
+    /// 下载、校验并原子替换当前主程序（守护进程在运行时自动重启接管）
+    Apply,
+    /// 查看当前版本与本机缓存的最近发布信息
+    Info,
+    /// （发布者用）用 Ed25519 私钥对 checksums.json 签名，生成 checksums.json.sig；`--pubkey` 只打印对应公钥
+    Sign {
+        /// checksums.json 路径（或 `--pubkey` 时的私钥文件）
+        #[arg(default_value = "checksums.json")]
+        manifest: PathBuf,
+        /// Ed25519 私钥种子文件（32/64 字节 hex），或 `env:变量名`
+        #[arg(long)]
+        key: Option<String>,
+        /// 输出文件（默认与清单同目录的 checksums.json.sig）
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// 只推导并打印公钥（hex），不签名
+        #[arg(long)]
+        pubkey: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -216,7 +265,10 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
             println!("\n下一步：stardust social whoami  （自动拉起守护进程）");
             Ok(0)
         }
-        Cmd::Daemon { no_relay, plugins, peers } => {
+        Cmd::Daemon { no_relay, plugins, peers, takeover } => {
+            if let Some(pid) = takeover {
+                stardust_core::upgrade::wait_for_pid_exit(pid, std::time::Duration::from_secs(20));
+            }
             let mut cfg = NodeConfig::load(&paths.config());
             if no_relay {
                 cfg.use_relay = false;
@@ -358,6 +410,119 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
                 print_resp(resp)
             }
         },
+        Cmd::Quality { json: as_json, min_score, force_quality, enabled } => {
+            if min_score.is_some() || force_quality.is_some() || enabled.is_some() {
+                ipc::ensure_daemon(&paths).await?;
+                let mut req = json!({"id": 1, "cmd": "quality_set"});
+                if let Some(n) = min_score {
+                    req["min_score"] = json!(n);
+                }
+                if let Some(b) = force_quality {
+                    req["force_quality"] = json!(b);
+                }
+                if let Some(b) = enabled {
+                    req["enabled"] = json!(b);
+                }
+                let resp = ipc::request(&paths, req).await?;
+                print_resp(resp)?;
+            }
+            if !ipc::daemon_alive(&paths).await {
+                eprintln!("守护进程未运行（运行任意子程序命令会自动拉起，或手动 stardust daemon）");
+                return Ok(1);
+            }
+            let resp = ipc::request(&paths, json!({"id": 1, "cmd": "quality_status"})).await?;
+            let out = resp.get("output").cloned().unwrap_or(Value::Null);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(0);
+            }
+            print_quality(&out);
+            Ok(0)
+        }
+        Cmd::Upgrade { sub } => match sub {
+            UpgradeCmd::Info => {
+                let q: Value = std::fs::read_to_string(paths.quality_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+                println!("{}", serde_json::to_string_pretty(&json!({
+                    "current": env!("CARGO_PKG_VERSION"),
+                    "platform": stardust_core::plugin_update::platform(),
+                    "latest_release": q.get("latest_release").cloned().unwrap_or(Value::Null),
+                    "update_enabled": stardust_core::upgrade::enabled(),
+                    "trust_source": {
+                        "github_api": stardust_core::upgrade::trust_source().github_api,
+                        "trust_url": stardust_core::upgrade::trust_source().trust_url,
+                        "pubkey_pinned": !stardust_core::upgrade::trust_source().pubkey_hex.is_empty(),
+                    }
+                }))?);
+                Ok(0)
+            }
+            UpgradeCmd::Check => {
+                ipc::ensure_daemon(&paths).await?;
+                let resp = ipc::request(&paths, json!({"id": 1, "cmd": "upgrade_check"})).await?;
+                print_resp(resp)
+            }
+            UpgradeCmd::Sign { manifest, key, out, pubkey } => {
+                let key_spec = key.unwrap_or_else(|| "env:STARDUST_RELEASE_KEY".to_string());
+                let seed = if let Some(var) = key_spec.strip_prefix("env:") {
+                    std::env::var(var).map_err(|_| anyhow::anyhow!("环境变量 {var} 未设置（私钥种子 hex）"))?
+                } else {
+                    std::fs::read_to_string(&key_spec).map_err(|e| anyhow::anyhow!("读取私钥文件失败 {key_spec}: {e}"))?
+                };
+                if pubkey {
+                    match stardust_core::upgrade::pubkey_from_seed(&seed) {
+                        Ok(pk) => {
+                            println!("{pk}");
+                            Ok(0)
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            Ok(1)
+                        }
+                    }
+                } else {
+                    let data = match std::fs::read(&manifest) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            eprintln!("读取清单失败 {}: {e}", manifest.display());
+                            return Ok(1);
+                        }
+                    };
+                    // 清单必须能被解析，避免对坏文件签名
+                    if let Err(e) = stardust_core::upgrade::parse_manifest(&data) {
+                        eprintln!("清单无效，拒绝签名: {e}");
+                        return Ok(1);
+                    }
+                    match stardust_core::upgrade::sign_manifest(&seed, &data) {
+                        Ok(sig) => {
+                            let out_path = out.unwrap_or_else(|| manifest.with_file_name("checksums.json.sig"));
+                            std::fs::write(&out_path, format!("{sig}\n"))?;
+                            println!("已写入签名: {} ({} 字符)", out_path.display(), sig.len());
+                            Ok(0)
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            Ok(1)
+                        }
+                    }
+                }
+            }
+            UpgradeCmd::Apply => {
+                if ipc::daemon_alive(&paths).await {
+                    let resp = ipc::request(&paths, json!({"id": 1, "cmd": "upgrade_apply"})).await?;
+                    print_resp(resp)
+                } else {
+                    match stardust_core::upgrade::apply_core_update_offline().await {
+                        Ok(v) => {
+                            print_output(&v);
+                            Ok(0)
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            Ok(1)
+                        }
+                    }
+                }
+            }
+        },
         Cmd::Web { listen, no_open, token } => {
             stardust_core::web::run_web(paths, listen, !no_open, token).await?;
             Ok(0)
@@ -413,6 +578,7 @@ fn print_resp(resp: Value) -> anyhow::Result<i32> {
 fn print_status(out: &Value) {
     let s = |k: &str| out.get(k).and_then(Value::as_str).unwrap_or("-").to_string();
     println!("节点 ID   : {}", s("node_id"));
+    println!("主程序版本: {}   优质节点: {}（评分 {} / 门槛 {}）", s("version"), if out["quality"]["is_quality"].as_bool() == Some(true) { "是" } else { "否" }, out["quality"]["score"], out["quality"]["min_score"]);
     println!("数据目录  : {}", s("data_dir"));
     println!("运行时长  : {} 秒", out.get("uptime_s").and_then(Value::as_u64).unwrap_or(0));
     println!("网络模式  : {}", if out.get("use_relay").and_then(Value::as_bool) == Some(true) { "公共 relay + 地址发现 (N0)" } else { "无 relay / 仅直连" });
@@ -434,4 +600,24 @@ fn print_status(out: &Value) {
         println!("节点票据  : {ticket}");
         println!("  （其他节点可用 `stardust peer add <节点票据>` 引导加入）");
     }
+}
+
+fn print_quality(out: &Value) {
+    let me = out.get("node_id").and_then(Value::as_str).unwrap_or("-");
+    println!("本节点    : {me}");
+    println!("优质节点  : {}（评分 {} / 门槛 {}，强制: {}）", if out["is_quality"].as_bool() == Some(true) { "是" } else { "否" }, out["score"], out["min_score"], if out["force_quality"].as_bool() == Some(true) { "是" } else { "否" });
+    let q = &out["self"];
+    println!("指标      : 资历 {} 秒，会话 {} 秒，空闲存储 {:.1} GB / {:.1} GB，下载吞吐 {} kbps，缓存频道 {}，信任分 {}", q["uptime_s"], q["session_s"], q["free_bytes"].as_u64().unwrap_or(0) as f64 / 1e9, q["total_bytes"].as_u64().unwrap_or(0) as f64 / 1e9, q["bw_kbps"], q["channels_cached"], out["trust"]);
+    if let Some(r) = out.get("latest_release").filter(|r| !r.is_null()) {
+        println!("最新版本  : {} {}（{}，{}）", r["version"].as_str().unwrap_or("-"), r["platform"].as_str().unwrap_or("-"), r["tag"].as_str().unwrap_or("-"), r["sha256"].as_str().map(|s| format!("{}…", &s[..12.min(s.len())])).unwrap_or_default());
+    }
+    let routes: Vec<&str> = out["routing"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    println!("优质路由表: {} 个{}", routes.len(), if routes.is_empty() { String::new() } else { format!("（{}）", routes.iter().map(|r| r.chars().take(12).collect::<String>()).collect::<Vec<_>>().join(", ")) });
+    if let Some(ps) = out["peers"].as_array() {
+        println!("对等节点质量（{} 个）:", ps.len());
+        for p in ps.iter().take(15) {
+            println!("  - {} 分={} 优质={} rtt={}ms 版本={} 资历={}s 空闲={:.1}GB 吞吐={}kbps", p["node_id"].as_str().map(|s| s.chars().take(16).collect::<String>()).unwrap_or_default(), p["score"], if p["quality"].as_bool() == Some(true) { "是" } else { "否" }, p["rtt_ms"].as_u64().map(|v| v.to_string()).unwrap_or_else(|| "-".into()), p["version"].as_str().unwrap_or("-"), p["uptime_s"].as_u64().unwrap_or(0), p["free_bytes"].as_u64().unwrap_or(0) as f64 / 1e9, p["bw_kbps"].as_u64().unwrap_or(0));
+        }
+    }
+    println!("目录缓存  : {} 条", out["directory_size"]);
 }

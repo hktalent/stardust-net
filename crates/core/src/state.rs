@@ -10,7 +10,7 @@ use iroh_blobs::api::downloader::Downloader;
 use iroh_blobs::store::fs::FsStore;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 已知对等节点。
@@ -49,6 +49,14 @@ pub struct Shared {
     pub events_tx: tokio::sync::broadcast::Sender<(String, Value)>,
     pub started_ms: u64,
     pub use_relay: bool,
+    /// 主程序版本（`CARGO_PKG_VERSION`），用于质量公告与版本推送。
+    pub version: String,
+    /// 最近实测下载吞吐（kbps EWMA），0 表示未知。
+    pub bw_kbps: AtomicU64,
+    /// 优质节点评分、节点目录、最新版本缓存。
+    pub quality: Mutex<crate::quality::QualityState>,
+    /// 当前已加载的子程序名（供质量公告展示）。
+    pub loaded_plugins: Mutex<Vec<String>>,
 }
 
 impl Shared {
@@ -145,13 +153,39 @@ impl Shared {
     }
 
     /// 在线（近 120 秒内见过）的对等节点 ID，用作 gossip bootstrap 与 blob 提供方。
+    /// 路由顺序：优质节点（按质量分从高到低）优先，其余按最近活跃时间排序。
     pub fn known_peer_ids(&self) -> Vec<EndpointId> {
         let now = now_ms();
+        let scores: HashMap<String, (bool, u32)> = {
+            let q = self.quality.lock().unwrap();
+            q.peers.iter().map(|(id, p)| (id.clone(), (p.quality, p.score))).collect()
+        };
         let map = self.peers.lock().unwrap();
-        map.iter()
+        let mut list: Vec<(String, bool, u32, u64)> = map
+            .iter()
             .filter(|(_, p)| now.saturating_sub(p.last_seen_ms) < 120_000)
-            .filter_map(|(id, _)| id.parse::<EndpointId>().ok())
-            .collect()
+            .map(|(id, p)| {
+                let (q, sc) = scores.get(id).copied().unwrap_or((false, 0));
+                (id.clone(), q, sc, p.last_seen_ms)
+            })
+            .collect();
+        drop(map);
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| b.3.cmp(&a.3)));
+        list.into_iter().filter_map(|(id, _, _, _)| id.parse::<EndpointId>().ok()).collect()
+    }
+
+    /// 记录一次实测下载吞吐（kbps），EWMA 平滑后用于质量自述。
+    pub fn record_bw_kbps(&self, kbps: u64) {
+        if kbps == 0 {
+            return;
+        }
+        let prev = self.bw_kbps.load(Ordering::Relaxed);
+        let next = if prev == 0 { kbps } else { (prev * 3 + kbps) / 4 };
+        self.bw_kbps.store(next, Ordering::Relaxed);
+    }
+
+    pub fn loaded_plugin_names(&self) -> Vec<String> {
+        self.loaded_plugins.lock().unwrap().clone()
     }
 
     pub fn kv_get(&self, plugin: &str, key: &str) -> Value {
@@ -419,6 +453,25 @@ pub fn host_call(ctx: &HostCtx, req: &Value) -> Value {
                 ok(json!({"found": found.is_some(), "peer": found}))
             }
             None => ok(json!({"found": false, "peer": null})),
+        },
+        "quality_self" => {
+            let Some(s) = ctx.shared() else {
+                return ok(json!({"enabled": false, "is_quality": false, "score": 0, "min_score": 0}));
+            };
+            let cfg = crate::config::NodeConfig::load(&s.paths.config());
+            let q = crate::quality::self_quote(s, s.loaded_plugin_names());
+            let trust = crate::quality::trust_of(s, &s.node_id());
+            let score = crate::quality::score_quote(&q, Some(0), trust);
+            ok(json!({
+                "enabled": cfg.quality.enabled,
+                "is_quality": crate::quality::is_quality(score, &cfg.quality),
+                "score": score,
+                "min_score": cfg.quality.min_score,
+            }))
+        }
+        "quality_peers" => match ctx.shared() {
+            Some(s) => ok(json!(crate::quality::directory_entries(s, 64))),
+            None => ok(json!([])),
         },
         "sha256" | "blake3" => {
             let data = req.get("data").and_then(Value::as_str).unwrap_or("");
