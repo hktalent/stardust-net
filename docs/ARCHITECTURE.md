@@ -104,8 +104,9 @@
 | `plugins.rs` | 插件宿主线程、动态库加载（libloading）、安装/清单、查找 |
 | `ipc.rs` | 本地 IPC（unix socket；Windows 本地 TCP 端口）、`ensure_daemon` 自动拉起、订阅推送、`serve_conn` |
 | `runtime.rs` | `run_daemon`：端点构建（N0 / Minimal+禁 relay）、Router（gossip/blobs/app ALPN）、发现主题、gossip 事件循环、每秒 tick、节点表落盘、信号与优雅退出、`dispatch_ipc` 全部命令 |
-| `web.rs` | 本地 Web 控制台：仅回环 HTTP/1.1 服务（手写，无新 crate）、令牌校验、`POST /api/rpc` 转发守护进程 IPC、`GET /api/events` 把 `ipc::subscribe` 转 SSE、`GET /` 返回内嵌页面、`open` 调系统浏览器 |
-| `web_ui.html` | 控制台单页界面（暗色，纯 HTML/CSS/JS，零外部依赖，经 `include_str!` 编入二进制）：仪表盘 / 社交 / 转发 / 同步 / 去重 / 策略库 / 节点参数；SSE 实时事件 |
+| `web.rs` | 本地 Web 控制台：仅回环 HTTP/1.1 服务（手写，无新 crate）、令牌校验、`POST /api/rpc` 转发守护进程 IPC、`GET /api/events` 把 `ipc::subscribe` 转 SSE、`GET /` 返回内嵌页面、`GET /footer.js` 返回公共页脚脚本、`open` 调系统浏览器 |
+| `web_ui.html` | 控制台单页界面（暗色，纯 HTML/CSS/JS，零外部依赖，经 `include_str!` 编入二进制）：仪表盘 / 社交 / 转发 / 同步 / 去重 / 策略库 / 节点参数；SSE 实时事件；**双语 zh/en**，默认按 `navigator.languages` 选择系统语言，顶栏按钮切换并写入 `localStorage.sd_lang` |
+| `web_footer.js` | **生成物**（勿手改）：由 `site-links/sync.py` 从 `site-links/links.json` 的 `targets.stardust-net` 生成，`web.rs` 通过 `include_str!` 内嵌并经 `GET /footer.js` 提供；页面底部 `footer.app-footer` 由该脚本渲染，`position: fixed` 始终可见，`syncChrome()` 量测高度写回 `--footer-h`，`app` 高度与 toast 据此留位 |
 
 ### 4.1 控制台相关 IPC 命令（`runtime.rs::dispatch_ipc`）
 

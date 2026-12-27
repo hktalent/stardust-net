@@ -9,13 +9,13 @@
   --bg:#0b0e17; --bg2:#10141f; --panel:#141927; --panel2:#1a2032; --line:#232b40;
   --text:#e7ecf7; --muted:#8b96b0; --dim:#5d6780;
   --violet:#7c6cff; --cyan:#35d0e0; --green:#3ddc97; --amber:#ffb454; --red:#ff5d6c;
-  --radius:14px; --shadow:0 10px 30px rgba(0,0,0,.35);
+  --radius:14px; --shadow:0 10px 30px rgba(0,0,0,.35); --footer-h:40px;
   font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue","Microsoft YaHei",sans-serif;
 }
 *{box-sizing:border-box}
 html,body{height:100%}
 body{margin:0;background:radial-gradient(1200px 600px at 80% -10%,#1b2140 0%,var(--bg) 55%,#070910 100%);color:var(--text);font-size:14px;line-height:1.5}
-.app{display:grid;grid-template-columns:236px 1fr;height:100vh;overflow:hidden}
+.app{display:grid;grid-template-columns:236px 1fr;height:100vh;height:calc(100vh - var(--footer-h,40px));overflow:hidden}
 /* sidebar */
 .side{background:linear-gradient(180deg,#101524 0%,#0b0f1a 100%);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:18px 12px 12px}
 .brand{display:flex;align-items:center;gap:10px;padding:4px 8px 18px}
@@ -92,7 +92,7 @@ tr:last-child td{border-bottom:none}
 .pcard .name{font-weight:600;font-size:14px}
 .pcard .desc{font-size:12px;color:var(--muted);margin:3px 0 8px;min-height:32px}
 /* social */
-.social{display:grid;grid-template-columns:320px minmax(0,1fr);gap:16px;height:calc(100vh - 140px);min-height:520px}
+.social{display:grid;grid-template-columns:320px minmax(0,1fr);gap:16px;height:calc(100% - 40px);min-height:520px}
 .social .col{display:flex;flex-direction:column;gap:14px;min-height:0;overflow:auto}
 .chat{display:flex;flex-direction:column;min-height:0;padding:0;overflow:hidden}
 .chat-head{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -113,7 +113,7 @@ tr:last-child td{border-bottom:none}
 .log .ev{display:flex;gap:8px;padding:3px 6px;border-radius:6px;background:rgba(255,255,255,.025)}
 .log .ev .t{color:var(--dim);flex:none}
 .log .ev .tp{color:var(--cyan);flex:none}
-.toast-wrap{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:8px;z-index:99}
+.toast-wrap{position:fixed;right:18px;bottom:calc(var(--footer-h,40px) + 16px);display:flex;flex-direction:column;gap:8px;z-index:99}
 .toast{padding:10px 14px;border-radius:10px;background:#1c2338;border:1px solid var(--line);box-shadow:var(--shadow);font-size:13px;max-width:420px;animation:fade .2s ease}
 .toast.err{border-color:rgba(255,93,108,.5);color:#ffb3ba}
 .toast.ok{border-color:rgba(61,220,151,.45);color:#aef2d3}
@@ -121,6 +121,20 @@ tr:last-child td{border-bottom:none}
 .kv{display:grid;grid-template-columns:120px 1fr;gap:6px 12px;font-size:13px}
 .kv .k{color:var(--muted)}
 .hidden{display:none!important}
+/* shared site-links footer: always visible, fixed to the bottom */
+footer.app-footer{position:fixed;left:0;right:0;bottom:0;z-index:80;display:flex;align-items:center;gap:12px;padding:0 16px;min-height:40px;flex-wrap:wrap;
+  background:rgba(9,12,20,.94);backdrop-filter:blur(10px);border-top:1px solid var(--line);box-shadow:0 -6px 18px rgba(0,0,0,.35);font-size:12px;color:var(--muted)}
+footer.app-footer .foot-links{display:flex;flex-wrap:wrap;align-items:center;gap:2px 2px;flex:1;min-width:0;padding:6px 0}
+footer.app-footer .foot-extras{display:flex;align-items:center;gap:4px;padding:6px 0}
+footer.app-footer a{color:var(--muted);text-decoration:none;padding:2px 7px;border-radius:6px;white-space:nowrap;transition:.15s}
+footer.app-footer a:hover{color:#fff;background:rgba(124,108,255,.22)}
+footer.app-footer .foot-extras a{color:#b7a8ff}
+/* about fallback modal (used by the shared footer) */
+.mask{position:fixed;inset:0;background:rgba(0,0,0,.55);display:grid;place-items:center;z-index:120}
+.detail-panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px;max-width:560px;width:min(92vw,560px);box-shadow:var(--shadow)}
+.detail-head{display:flex;align-items:center;justify-content:space-between;font-weight:600;margin-bottom:8px}
+.detail-head .fb-close{background:none;border:none;font-size:18px;padding:2px 8px}
+.users-body p{margin:6px 0;color:var(--muted);font-size:13px}
 @media (max-width:1100px){.g4{grid-template-columns:repeat(2,1fr)}.g3{grid-template-columns:1fr 1fr}.social{grid-template-columns:1fr;height:auto}.chat{height:520px}}
 </style>
 </head>
@@ -129,18 +143,18 @@ tr:last-child td{border-bottom:none}
   <aside class="side">
     <div class="brand">
       <div class="logo"></div>
-      <div><b>星尘之网</b><span>Stardust Net · 去中心化 P2P</span></div>
+      <div><b data-i="brand.name">星尘之网</b><span data-i="brand.sub">Stardust Net · 去中心化 P2P</span></div>
     </div>
     <nav id="nav">
-      <div class="nav-item active" data-view="dash"><div class="ic">◈</div>仪表盘</div>
-      <div class="nav-sep">子模块</div>
-      <div class="nav-item" data-view="social"><div class="ic">💬</div>高匿名社交</div>
-      <div class="nav-item" data-view="tunnel"><div class="ic">⇄</div>本地服务转发</div>
-      <div class="nav-item" data-view="sync"><div class="ic">⟳</div>工作成果同步</div>
-      <div class="nav-item" data-view="dedup"><div class="ic">✦</div>重复文件清理</div>
-      <div class="nav-sep">主程序</div>
-      <div class="nav-item" data-view="policy"><div class="ic">🛡</div>策略库</div>
-      <div class="nav-item" data-view="config"><div class="ic">⚙</div>节点参数</div>
+      <div class="nav-item active" data-view="dash"><div class="ic">◈</div><span data-i="nav.dash">仪表盘</span></div>
+      <div class="nav-sep" data-i="nav.sec.modules">子模块</div>
+      <div class="nav-item" data-view="social"><div class="ic">💬</div><span data-i="nav.social">高匿名社交</span></div>
+      <div class="nav-item" data-view="tunnel"><div class="ic">⇄</div><span data-i="nav.tunnel">本地服务转发</span></div>
+      <div class="nav-item" data-view="sync"><div class="ic">⟳</div><span data-i="nav.sync">工作成果同步</span></div>
+      <div class="nav-item" data-view="dedup"><div class="ic">✦</div><span data-i="nav.dedup">重复文件清理</span></div>
+      <div class="nav-sep" data-i="nav.sec.core">主程序</div>
+      <div class="nav-item" data-view="policy"><div class="ic">🛡</div><span data-i="nav.policy">策略库</span></div>
+      <div class="nav-item" data-view="config"><div class="ic">⚙</div><span data-i="nav.config">节点参数</span></div>
     </nav>
     <div class="side-foot">
       <div><span class="dot" id="side-dot"></span><span id="side-state">守护进程：检查中…</span></div>
@@ -149,109 +163,120 @@ tr:last-child td{border-bottom:none}
   </aside>
 
   <div class="main">
-    <div class="topbar">
+    <header class="topbar">
       <h1 id="page-title">仪表盘</h1>
-      <span class="chip" id="chip-peers">在线节点 <b>–</b></span>
-      <span class="chip" id="chip-relay">网络模式 <b>–</b></span>
-      <span class="chip" id="chip-plugins">已加载模块 <b>–</b></span>
-      <button class="sm ghost" onclick="refreshAll()" title="刷新">刷新</button>
-    </div>
+      <span class="chip" id="chip-peers"></span>
+      <span class="chip" id="chip-relay"></span>
+      <span class="chip" id="chip-plugins"></span>
+      <button class="sm ghost" id="lang-btn" onclick="toggleLang()" title="Switch language">EN</button>
+      <button class="sm ghost" onclick="refreshAll()" id="btn-refresh">刷新</button>
+    </header>
 
     <div class="content">
-      <!-- ============ 仪表盘 ============ -->
+      <!-- ============ Dashboard ============ -->
       <section class="view active" id="view-dash">
         <div class="grid g4" style="margin-bottom:16px">
-          <div class="card metric"><div class="k">节点 ID</div><div class="v mono" id="m-node" style="font-size:12px;font-weight:500;margin-top:6px">–</div></div>
-          <div class="card metric"><div class="k">在线节点 / 已知</div><div class="v" id="m-peers">–</div></div>
-          <div class="card metric"><div class="k">已加载子模块</div><div class="v" id="m-plugins">–</div></div>
-          <div class="card metric"><div class="k">转发监听 / 应用流</div><div class="v" id="m-streams">–</div></div>
+          <div class="card metric"><div class="k" data-i="dash.nodeId">节点 ID</div><div class="v mono" id="m-node" style="font-size:12px;font-weight:500;margin-top:6px">–</div></div>
+          <div class="card metric"><div class="k" data-i="dash.peersMetric">在线节点 / 已知</div><div class="v" id="m-peers">–</div></div>
+          <div class="card metric"><div class="k" data-i="dash.loaded">已加载子模块</div><div class="v" id="m-plugins">–</div></div>
+          <div class="card metric"><div class="k" data-i="dash.streams">转发监听 / 应用流</div><div class="v" id="m-streams">–</div></div>
         </div>
 
         <div class="card" style="margin-bottom:16px">
-          <h3>节点票据 <span class="sub">把这串票据发给对方，或让对方在「添加对等节点」中粘贴</span></h3>
+          <h3><span data-i="dash.ticket">节点票据</span> <span class="sub" data-i="dash.ticketSub">把这串票据发给对方，或让对方在「添加对等节点」中粘贴</span></h3>
           <div class="row">
             <div class="mono" id="node-ticket" style="flex:1;color:#bfc8de">–</div>
-            <button class="sm" onclick="copyText(state.status.ticket,'票据已复制')">复制</button>
+            <button class="sm" id="btn-copy-ticket" onclick="copyText(state.status&&state.status.ticket, t('toast.ticketCopied'))">复制</button>
           </div>
         </div>
 
         <div class="card" style="margin-bottom:16px">
-          <h3>子模块 <span class="sub">勾选即加载并持久化到 config.json；取消勾选即卸载并退订其所有主题</span></h3>
+          <h3><span data-i="dash.modules">子模块</span> <span class="sub" data-i="dash.modulesSub">勾选即加载并持久化到 config.json；卸载即退订其所有主题</span></h3>
           <div class="grid g4" id="plugin-cards"></div>
         </div>
 
         <div class="grid g2" style="margin-bottom:16px">
           <div class="card">
-            <h3>对等节点 <span class="sub">引导加入后经 gossip 发现主题互相认识</span></h3>
+            <h3><span data-i="dash.peers">对等节点</span> <span class="sub" data-i="dash.peersSub">添加票据后经 gossip 发现主题互相认识</span></h3>
             <div class="row" style="margin-bottom:10px">
-              <input type="text" id="peer-ticket" placeholder="粘贴对方的节点票据（endpoint…）或节点 ID" style="flex:1">
-              <button class="primary" onclick="addPeer()">添加对等节点</button>
+              <input type="text" id="peer-ticket" data-i-ph="dash.peerPh" placeholder="粘贴对方的节点票据（endpoint…）或节点 ID" style="flex:1">
+              <button class="primary" id="btn-add-peer" onclick="addPeer()">添加对等节点</button>
             </div>
             <div id="peers-table"></div>
           </div>
           <div class="card">
-            <h3>实时事件 <span class="sub">来自所有子模块的推送（SSE）</span></h3>
-            <div class="log" id="event-log"><div class="empty">暂无事件</div></div>
+            <h3><span data-i="ev.title">实时事件</span> <span class="sub" data-i="ev.sub">来自所有子模块的推送（SSE）</span></h3>
+            <div class="log" id="event-log"><div class="empty" data-i="ev.empty">暂无事件</div></div>
           </div>
         </div>
       </section>
 
-      <!-- ============ 社交 ============ -->
+      <!-- ============ Social ============ -->
       <section class="view" id="view-social">
         <div class="social">
           <div class="col">
             <div class="card">
-              <h3>个人资料 <span class="sub">无需注册 · 随机身份</span></h3>
+              <h3><span data-i="social.profile">个人资料</span> <span class="sub" data-i="social.profileSub">无需注册 · 随机身份</span></h3>
               <div class="grid" style="gap:10px">
-                <label class="f"><span>昵称</span><input type="text" id="pf-nick" maxlength="24"></label>
-                <label class="f"><span>性别</span>
-                    <select id="pf-gender"><option value="n">保密</option><option value="m">男</option><option value="f">女</option><option value="o">其他</option></select>
-                  </label>
-                <label class="f"><span>头像文件（本机路径）</span><input type="text" id="pf-avatar" placeholder="/Users/you/Pictures/avatar.png"></label>
-                <label class="f"><span>接收文件保存目录（留空 = 数据目录/data/social/received）</span><input type="text" id="pf-dl" placeholder="~/Downloads/StardustNet"></label>
+                <label class="f"><span data-i="social.nick">昵称</span><input type="text" id="pf-nick" maxlength="24"></label>
+                <label class="f"><span data-i="social.gender">性别</span>
+                  <select id="pf-gender">
+                    <option value="n" data-i="gender.n">保密</option>
+                    <option value="m" data-i="gender.m">男</option>
+                    <option value="f" data-i="gender.f">女</option>
+                    <option value="o" data-i="gender.o">其他</option>
+                  </select>
+                </label>
+                <label class="f"><span data-i="social.avatar">头像文件（本机路径）</span><input type="text" id="pf-avatar" placeholder="/Users/you/Pictures/avatar.png"></label>
+                <label class="f"><span data-i="social.dl">接收文件保存目录（留空 = 数据目录/data/social/received）</span><input type="text" id="pf-dl" placeholder="~/Downloads/StardustNet"></label>
                 <div class="row">
-                  <button class="primary" onclick="saveProfile()">保存资料</button>
-                  <button class="ghost sm" onclick="loadSocial()">刷新</button>
+                  <button class="primary" id="btn-save-profile" onclick="saveProfile()">保存资料</button>
+                  <button class="ghost sm" onclick="loadSocial()" data-i="btn.refresh">刷新</button>
                 </div>
               </div>
             </div>
 
             <div class="card">
-              <h3>发现规则 <span class="sub">匹配昵称 / 频道名 / 简介</span></h3>
+              <h3><span data-i="social.rules">发现规则</span> <span class="sub" data-i="social.rulesSub">匹配昵称 / 频道名 / 简介</span></h3>
               <div class="row">
-                <input type="text" id="pf-rule" placeholder="例如：星尘 或 alice" style="flex:1">
-                <button class="sm" onclick="setRule()">设为规则</button>
-                <button class="sm ghost" onclick="setRule(true)">清空</button>
+                <input type="text" id="pf-rule" data-i-ph="social.rulePh" placeholder="例如：星尘 或 alice" style="flex:1">
+                <button class="sm" onclick="setRule()" data-i="social.setRule">设为规则</button>
+                <button class="sm ghost" onclick="setRule(true)" data-i="social.clear">清空</button>
               </div>
               <div class="hint" id="rule-hint" style="margin-top:6px"></div>
             </div>
 
             <div class="card">
-              <h3>频道 <span class="sub" id="ch-count"></span></h3>
+              <h3><span data-i="social.channels">频道</span> <span class="sub" id="ch-count"></span></h3>
               <div class="chlist" id="channel-list"></div>
               <hr style="border:none;border-top:1px solid var(--line);margin:12px 0">
               <div class="grid" style="gap:8px">
                 <div class="row">
-                  <input type="text" id="new-ch-name" placeholder="公开频道名（中文/字母/数字/-/_）" style="flex:1">
-                  <select id="new-ch-recv" style="width:auto"><option value="image,video,file">全部</option><option value="image,file">不含视频</option><option value="image">仅图片</option><option value="none">不接收附件</option></select>
+                  <input type="text" id="new-ch-name" data-i-ph="social.newChPh" placeholder="公开频道名" style="flex:1">
+                  <select id="new-ch-recv" style="width:auto">
+                    <option value="image,video,file" data-i="social.recvAll">全部</option>
+                    <option value="image,file" data-i="social.recvNoVideo">不含视频</option>
+                    <option value="image" data-i="social.recvImage">仅图片</option>
+                    <option value="none" data-i="social.recvNone">不接收附件</option>
+                  </select>
                 </div>
                 <div class="row">
-                  <input type="text" id="new-ch-desc" placeholder="简介（可选）" style="flex:1">
-                  <button class="primary sm" onclick="createChannel(false)">创建公开</button>
-                  <button class="sm" onclick="createChannel(true)">创建匿名</button>
+                  <input type="text" id="new-ch-desc" data-i-ph="social.descPh" placeholder="简介（可选）" style="flex:1">
+                  <button class="primary sm" onclick="createChannel(false)" data-i="social.createPublic">创建公开</button>
+                  <button class="sm" onclick="createChannel(true)" data-i="social.createAnon">创建匿名</button>
                 </div>
                 <div class="row">
-                  <input type="text" id="anon-token" placeholder="匿名频道令牌（创建可留空；加入必填）" style="flex:1">
-                  <input type="text" id="anon-name" placeholder="本地标签" style="width:110px">
-                  <button class="sm" onclick="joinAnon()">加入匿名</button>
+                  <input type="text" id="anon-token" data-i-ph="social.anonTokenPh" placeholder="匿名频道令牌" style="flex:1">
+                  <input type="text" id="anon-name" data-i-ph="social.anonLabelPh" placeholder="本地标签" style="width:110px">
+                  <button class="sm" onclick="joinAnon()" data-i="social.joinAnon">加入匿名</button>
                 </div>
-                <div class="hint">公开频道会广播给所有在线节点；匿名频道只凭令牌加入。频道里只剩自己在线且无其他成员时，约 1 分钟后会自动删除并停止广播（成员上线即恢复）。</div>
+                <div class="hint" data-i="social.chanHint"></div>
               </div>
             </div>
 
             <div class="card">
-              <h3>发现公开频道 <span class="sub">仅公开频道可被检索</span></h3>
-              <div class="row" style="margin-bottom:8px"><button class="sm primary" onclick="discoverChannels()">检索附近公开频道</button></div>
+              <h3><span data-i="social.discover">发现公开频道</span> <span class="sub" data-i="social.discoverSub">仅公开频道可被检索</span></h3>
+              <div class="row" style="margin-bottom:8px"><button class="sm primary" onclick="discoverChannels()" data-i="social.discoverBtn">检索附近公开频道</button></div>
               <div id="discover-list"></div>
             </div>
           </div>
@@ -259,22 +284,22 @@ tr:last-child td{border-bottom:none}
           <div class="col">
             <div class="card chat">
               <div class="chat-head">
-                <b id="chat-title">未选择频道</b>
+                <b id="chat-title" data-i="social.chat.none">未选择频道</b>
                 <span id="chat-badges"></span>
                 <span class="spacer"></span>
                 <span class="sm muted" id="chat-members"></span>
-                <button class="sm ghost" onclick="loadMessages()">刷新消息</button>
+                <button class="sm ghost" onclick="loadMessages()" data-i="social.chat.refresh">刷新消息</button>
               </div>
-              <div class="msgs" id="msgs"><div class="empty">从左侧选择一个频道，或先创建 / 加入频道</div></div>
+              <div class="msgs" id="msgs"><div class="empty" data-i="social.chat.pick">从左侧选择一个频道，或先创建 / 加入频道</div></div>
               <div class="chat-input">
                 <div class="row">
-                  <input type="text" id="msg-text" placeholder="输入消息，回车发送" style="flex:1" onkeydown="if(event.key==='Enter')sendText()">
-                  <button class="primary" onclick="sendText()">发送</button>
+                  <input type="text" id="msg-text" data-i-ph="social.chat.textPh" placeholder="输入消息，回车发送" style="flex:1" onkeydown="if(event.key==='Enter')sendText()">
+                  <button class="primary" onclick="sendText()" data-i="social.send">发送</button>
                 </div>
                 <div class="row">
-                  <input type="text" id="msg-file" placeholder="本机文件路径，例如 /Users/you/Pictures/a.png（图片/视频/任意文件）" style="flex:1">
-                  <input type="text" id="msg-file-text" placeholder="附言（可选）" style="width:150px">
-                  <button onclick="sendFile()">发送文件</button>
+                  <input type="text" id="msg-file" data-i-ph="social.filePh" placeholder="本机文件路径" style="flex:1">
+                  <input type="text" id="msg-file-text" data-i-ph="social.fileNote" placeholder="附言（可选）" style="width:150px">
+                  <button onclick="sendFile()" data-i="social.sendFile">发送文件</button>
                 </div>
               </div>
             </div>
@@ -282,38 +307,41 @@ tr:last-child td{border-bottom:none}
         </div>
       </section>
 
-      <!-- ============ 服务转发 ============ -->
+      <!-- ============ Tunnel ============ -->
       <section class="view" id="view-tunnel">
         <div class="grid g2" style="margin-bottom:16px">
           <div class="card">
-            <h3>暴露本地服务 <span class="sub">把内网服务映射为 自定义字符.唯一数字（txxx://…）</span></h3>
+            <h3><span data-i="tunnel.expose">暴露本地服务</span> <span class="sub" data-i="tunnel.exposeSub">把内网服务映射为 自定义字符.唯一数字（txxx://…）</span></h3>
             <div class="grid" style="gap:10px">
-              <label class="f"><span>目标地址 host:port（内网 IP/端口，如 172.26.90.66:8879）</span><input type="text" id="tn-target" placeholder="127.0.0.1:8080"></label>
+              <label class="f"><span data-i="tunnel.target">目标地址 host:port</span><input type="text" id="tn-target" placeholder="127.0.0.1:8080"></label>
               <div class="row">
-                <label class="f" style="flex:1"><span>自定义字符（小写字母数字，1~20 位）</span><input type="text" id="tn-name" placeholder="xnxbbhsf"></label>
-                <label class="f" style="width:130px"><span>类型</span>
-                  <select id="tn-kind"><option value="">按端口自动</option><option value="web">web</option><option value="ssh">ssh</option><option value="rdp">rdp</option><option value="db">db</option><option value="tcp">tcp</option></select>
+                <label class="f" style="flex:1"><span data-i="tunnel.name">自定义字符</span><input type="text" id="tn-name" placeholder="xnxbbhsf"></label>
+                <label class="f" style="width:130px"><span data-i="tunnel.kind">类型</span>
+                  <select id="tn-kind">
+                    <option value="" data-i="tunnel.kindAuto">按端口自动</option>
+                    <option value="web">web</option><option value="ssh">ssh</option><option value="rdp">rdp</option><option value="db">db</option><option value="tcp">tcp</option>
+                  </select>
                 </label>
               </div>
-              <label class="f"><span>标题（展示给其他人）</span><input type="text" id="tn-title" placeholder="例如：A 的内网 Web"></label>
+              <label class="f"><span data-i="tunnel.title">标题（展示给其他人）</span><input type="text" id="tn-title" data-i-ph="tunnel.titlePh" placeholder="例如：A 的内网 Web"></label>
               <div class="row">
-                <label class="check"><input type="checkbox" id="tn-private">不广播（仅知道完整服务名 + 节点 ID 的人可访问）</label>
+                <label class="check"><input type="checkbox" id="tn-private"><span data-i="tunnel.private">不广播（仅知道完整服务名 + 节点 ID 的人可访问）</span></label>
                 <span class="spacer"></span>
-                <button class="primary" onclick="exposeService()">暴露服务</button>
+                <button class="primary" onclick="exposeService()" data-i="tunnel.exposeBtn">暴露服务</button>
               </div>
               <div class="hint" id="tn-result"></div>
             </div>
           </div>
           <div class="card">
-            <h3>通过 P2P 访问服务 <span class="sub">本机建立本地转发端口 → 经加密 QUIC 隧道直达对方内网</span></h3>
+            <h3><span data-i="tunnel.open">通过 P2P 访问服务</span> <span class="sub" data-i="tunnel.openSub">本机建立本地转发端口 → 经加密 QUIC 隧道直达对方内网</span></h3>
             <div class="grid" style="gap:10px">
               <div class="row">
-                <input type="text" id="tn-open-name" placeholder="服务名（如 xnxbbhsf.482913）或 txxx://xnxbbhsf.482913" style="flex:1">
-                <button class="primary" onclick="openService()">打开转发</button>
+                <input type="text" id="tn-open-name" data-i-ph="tunnel.openNamePh" placeholder="服务名或 txxx://服务名" style="flex:1">
+                <button class="primary" onclick="openService()" data-i="tunnel.openBtn">打开转发</button>
               </div>
               <div class="row">
-                <label class="f" style="flex:1"><span>对方节点 ID（仅私有服务需要）</span><input type="text" id="tn-open-peer" placeholder="留空表示使用发现到的公开服务"></label>
-                <label class="f" style="width:190px"><span>本地监听地址</span><input type="text" id="tn-open-listen" value="127.0.0.1:0"></label>
+                <label class="f" style="flex:1"><span data-i="tunnel.peerOpt">对方节点 ID（仅私有服务需要）</span><input type="text" id="tn-open-peer" data-i-ph="tunnel.peerPh" placeholder="留空表示使用发现到的公开服务"></label>
+                <label class="f" style="width:190px"><span data-i="tunnel.listen">本地监听地址</span><input type="text" id="tn-open-listen" value="127.0.0.1:0"></label>
               </div>
               <div class="hint" id="tn-open-result"></div>
             </div>
@@ -321,151 +349,155 @@ tr:last-child td{border-bottom:none}
         </div>
 
         <div class="card" style="margin-bottom:16px">
-          <h3>本机暴露的服务 <span class="sub">下线后其他节点 45 秒内自动移除</span></h3>
+          <h3><span data-i="tunnel.own">本机暴露的服务</span> <span class="sub" data-i="tunnel.ownSub">下线后其他节点 45 秒内自动移除</span></h3>
           <div id="tn-own"></div>
         </div>
         <div class="card" style="margin-bottom:16px">
-          <h3>发现的公开服务 <span class="sub">来自其他在线节点</span> <span class="spacer"></span><button class="sm ghost" onclick="refreshTunnel()">刷新</button></h3>
+          <h3><span data-i="tunnel.remote">发现的公开服务</span> <span class="sub" data-i="tunnel.remoteSub">来自其他在线节点</span> <span class="spacer"></span><button class="sm ghost" onclick="refreshTunnel()" data-i="btn.refresh">刷新</button></h3>
           <div id="tn-remote"></div>
         </div>
         <div class="card">
-          <h3>活动中的本地转发</h3>
+          <h3 data-i="tunnel.bridges">活动中的本地转发</h3>
           <div id="tn-bridges"></div>
         </div>
       </section>
 
-      <!-- ============ 同步 ============ -->
+      <!-- ============ Sync ============ -->
       <section class="view" id="view-sync">
         <div class="grid g2" style="margin-bottom:16px">
           <div class="card">
-            <h3>添加同步目录 <span class="sub">同一 id + 同一密码的设备互相同步（密码不落盘，仅派生加密频道）</span></h3>
+            <h3><span data-i="sync.add">添加同步目录</span> <span class="sub" data-i="sync.addSub">同一 id + 同一密码的设备互相同步（密码不落盘）</span></h3>
             <div class="grid" style="gap:10px">
-              <label class="f"><span>本地目录路径</span><input type="text" id="sy-path" placeholder="/Users/you/work/project"></label>
+              <label class="f"><span data-i="sync.path">本地目录路径</span><input type="text" id="sy-path" placeholder="/Users/you/work/project"></label>
               <div class="row">
-                <label class="f" style="flex:1"><span>目录 ID（其他设备需一致）</span><input type="text" id="sy-id" placeholder="work"></label>
-                <label class="f" style="flex:1"><span>同步密码（≥6 位，其他设备需一致）</span><input type="password" id="sy-secret" placeholder="共享密码"></label>
+                <label class="f" style="flex:1"><span data-i="sync.id">目录 ID（其他设备需一致）</span><input type="text" id="sy-id" placeholder="work"></label>
+                <label class="f" style="flex:1"><span data-i="sync.secret">同步密码（≥6 位，其他设备需一致）</span><input type="password" id="sy-secret"></label>
               </div>
-              <label class="f"><span>额外忽略规则（逗号分隔，如 *.log,cache/）</span><input type="text" id="sy-ignore" placeholder=""></label>
-              <div class="row"><button class="primary" onclick="addFolder()">添加并开始同步</button><span class="hint">添加后立即扫描并广播索引；对端在线时自动拉取文件。</span></div>
+              <label class="f"><span data-i="sync.ignore">额外忽略规则（逗号分隔，如 *.log,cache/）</span><input type="text" id="sy-ignore"></label>
+              <div class="row"><button class="primary" onclick="addFolder()" data-i="sync.addBtn">添加并开始同步</button><span class="hint" data-i="sync.addHint">添加后立即扫描并广播索引；对端在线时自动拉取文件。</span></div>
             </div>
           </div>
           <div class="card">
-            <h3>同步事件 <span class="sub">下载完成 / 删除 / 对端上线 / 失败</span></h3>
-            <div class="log" id="sync-log"><div class="empty">暂无事件</div></div>
+            <h3><span data-i="sync.events">同步事件</span> <span class="sub" data-i="sync.eventsSub">下载完成 / 删除 / 对端上线 / 失败</span></h3>
+            <div class="log" id="sync-log"><div class="empty" data-i="ev.empty">暂无事件</div></div>
           </div>
         </div>
         <div class="card">
-          <h3>同步目录 <span class="sub" id="sync-summary"></span><span class="spacer"></span><button class="sm ghost" onclick="refreshSync()">刷新</button></h3>
+          <h3><span data-i="sync.folders">同步目录</span> <span class="sub" id="sync-summary"></span><span class="spacer"></span><button class="sm ghost" onclick="refreshSync()" data-i="btn.refresh">刷新</button></h3>
           <div id="sync-list"></div>
         </div>
       </section>
 
-      <!-- ============ 去重 ============ -->
+      <!-- ============ Dedup ============ -->
       <section class="view" id="view-dedup">
         <div class="grid g2" style="margin-bottom:16px">
           <div class="card">
-            <h3>重复 / 空 / 临时文件清理 <span class="sub">相同内容只保留一个真身，其余硬链接到真身；空文件与临时文件移入回收站</span></h3>
+            <h3><span data-i="dedup.title">重复 / 空 / 临时文件清理</span> <span class="sub" data-i="dedup.sub">相同内容只留一个真身，其余硬链接；空文件与临时文件进回收站</span></h3>
             <div class="grid" style="gap:10px">
-              <label class="f"><span>要清理的目录（每行一个，绝对路径）</span><textarea id="dd-dirs" rows="3" placeholder="/Users/you/Downloads&#10;/Users/you/work"></textarea></label>
+              <label class="f"><span data-i="dedup.dirs">要清理的目录（每行一个，绝对路径）</span><textarea id="dd-dirs" rows="3"></textarea></label>
               <div class="row">
-                <label class="f" style="flex:1"><span>保留策略</span>
-                  <select id="dd-keep"><option value="oldest">保留最旧的（默认）</option><option value="newest">保留最新的</option><option value="path">保留路径最短的</option></select>
+                <label class="f" style="flex:1"><span data-i="dedup.keep">保留策略</span>
+                  <select id="dd-keep">
+                    <option value="oldest" data-i="dedup.keepOldest">保留最旧的（默认）</option>
+                    <option value="newest" data-i="dedup.keepNewest">保留最新的</option>
+                    <option value="path" data-i="dedup.keepPath">保留路径最短的</option>
+                  </select>
                 </label>
-                <label class="f" style="flex:1"><span>回收站目录（留空 = 数据目录/data/dedup/trash）</span><input type="text" id="dd-trash" placeholder=""></label>
+                <label class="f" style="flex:1"><span data-i="dedup.trash">回收站目录（留空 = 默认）</span><input type="text" id="dd-trash"></label>
               </div>
               <div class="row">
-                <button onclick="dedupScan(false)">预演扫描（不改动文件）</button>
-                <button class="primary" onclick="dedupScan(true)">执行清理</button>
+                <button onclick="dedupScan(false)" data-i="dedup.dry">预演扫描（不改动文件）</button>
+                <button class="primary" onclick="dedupScan(true)" data-i="dedup.apply">执行清理</button>
               </div>
-              <div class="hint">执行清理为不可逆操作（回收站中的文件需手动恢复）；建议先预演确认清单。</div>
+              <div class="hint" data-i="dedup.hint"></div>
             </div>
           </div>
           <div class="card">
-            <h3>扫描结果 <span class="sub" id="dd-summary"></span></h3>
-            <div id="dd-result"><div class="empty">尚未扫描</div></div>
+            <h3><span data-i="dedup.result">扫描结果</span> <span class="sub" id="dd-summary"></span></h3>
+            <div id="dd-result"><div class="empty" data-i="dedup.notYet">尚未扫描</div></div>
           </div>
         </div>
       </section>
 
-      <!-- ============ 策略库 ============ -->
+      <!-- ============ Policy ============ -->
       <section class="view" id="view-policy">
         <div class="grid g2" style="margin-bottom:16px">
           <div class="card">
-            <h3>基础策略 <span class="sub">保存后立即生效（policy.json）</span></h3>
+            <h3><span data-i="policy.basic">基础策略</span> <span class="sub" data-i="policy.basicSub">保存后立即生效（policy.json）</span></h3>
             <div class="grid" style="gap:10px">
               <div>
-                <div class="sm muted" style="margin-bottom:6px">允许加载的子程序白名单（不在白名单的模块拒绝加载）</div>
+                <div class="sm muted" style="margin-bottom:6px" data-i="policy.wl">允许加载的子程序白名单</div>
                 <div class="row" id="pol-whitelist"></div>
               </div>
               <div class="row">
-                <label class="check"><input type="checkbox" id="pol-dist">允许 P2P 子程序分发</label>
-                <label class="check"><input type="checkbox" id="pol-streams">接受入站应用流（本地服务转发）</label>
+                <label class="check"><input type="checkbox" id="pol-dist"><span data-i="policy.dist">允许 P2P 子程序分发</span></label>
+                <label class="check"><input type="checkbox" id="pol-streams"><span data-i="policy.streams">接受入站应用流（本地服务转发）</span></label>
               </div>
               <div class="grid g3" style="gap:10px">
-                <label class="f"><span>分发最低信任分</span><input type="number" id="pol-minTrust"></label>
-                <label class="f"><span>封禁阈值（低于则拒）</span><input type="number" id="pol-ban"></label>
-                <label class="f"><span>初始信任分</span><input type="number" id="pol-init"></label>
+                <label class="f"><span data-i="policy.minTrust">分发最低信任分</span><input type="number" id="pol-minTrust"></label>
+                <label class="f"><span data-i="policy.ban">封禁阈值（低于则拒）</span><input type="number" id="pol-ban"></label>
+                <label class="f"><span data-i="policy.init">初始信任分</span><input type="number" id="pol-init"></label>
               </div>
-              <div class="row"><button class="primary" onclick="savePolicy()">保存基础策略</button></div>
+              <div class="row"><button class="primary" onclick="savePolicy()" data-i="policy.save">保存基础策略</button></div>
             </div>
           </div>
           <div class="card">
-            <h3>资源限额 <span class="sub">单位：字节 / 个数</span></h3>
+            <h3><span data-i="policy.limits">资源限额</span> <span class="sub" data-i="policy.limitsSub">单位：字节 / 个数</span></h3>
             <div class="grid g2" style="gap:10px">
-              <label class="f"><span>单 blob 上限（默认 8 GiB = 8589934592）</span><input type="number" id="lim-max_blob_bytes"></label>
-              <label class="f"><span>gossip 单消息上限（默认 1 MiB = 1048576）</span><input type="number" id="lim-max_gossip_bytes"></label>
-              <label class="f"><span>单附件上限（默认 2 GiB）</span><input type="number" id="lim-max_attachment_bytes"></label>
-              <label class="f"><span>同步单文件上限（默认 8 GiB）</span><input type="number" id="lim-max_sync_file_bytes"></label>
-              <label class="f"><span>每对端并发应用流（默认 64）</span><input type="number" id="lim-max_streams_per_peer"></label>
-              <label class="f"><span>每对端每分钟打开流数（默认 240）</span><input type="number" id="lim-max_stream_opens_per_min"></label>
+              <label class="f"><span data-i="lim.max_blob_bytes">单 blob 上限（默认 8 GiB）</span><input type="number" id="lim-max_blob_bytes"></label>
+              <label class="f"><span data-i="lim.max_gossip_bytes">gossip 单消息上限（默认 1 MiB）</span><input type="number" id="lim-max_gossip_bytes"></label>
+              <label class="f"><span data-i="lim.max_attachment_bytes">单附件上限（默认 2 GiB）</span><input type="number" id="lim-max_attachment_bytes"></label>
+              <label class="f"><span data-i="lim.max_sync_file_bytes">同步单文件上限（默认 8 GiB）</span><input type="number" id="lim-max_sync_file_bytes"></label>
+              <label class="f"><span data-i="lim.max_streams_per_peer">每对端并发应用流（默认 64）</span><input type="number" id="lim-max_streams_per_peer"></label>
+              <label class="f"><span data-i="lim.max_stream_opens_per_min">每对端每分钟打开流数（默认 240）</span><input type="number" id="lim-max_stream_opens_per_min"></label>
             </div>
-            <div class="row" style="margin-top:12px"><button class="primary" onclick="saveLimits()">保存限额</button></div>
+            <div class="row" style="margin-top:12px"><button class="primary" onclick="saveLimits()" data-i="policy.saveLimits">保存限额</button></div>
           </div>
         </div>
 
         <div class="grid g2">
           <div class="card">
-            <h3>信任分账本 <span class="sub">奖惩记录（正数奖励，负数惩罚）</span></h3>
+            <h3><span data-i="policy.trust">信任分账本</span> <span class="sub" data-i="policy.trustSub">奖惩记录（正数奖励，负数惩罚）</span></h3>
             <div class="row" style="margin-bottom:10px">
-              <input type="text" id="tr-peer" placeholder="节点 ID" style="flex:1">
+              <input type="text" id="tr-peer" data-i-ph="policy.peerPh" placeholder="节点 ID" style="flex:1">
               <input type="number" id="tr-delta" value="10" style="width:90px">
-              <input type="text" id="tr-reason" placeholder="原因" value="人工调整" style="width:130px">
-              <button class="primary sm" onclick="trustAdjust()">调整</button>
+              <input type="text" id="tr-reason" value="人工调整" style="width:130px">
+              <button class="primary sm" onclick="trustAdjust()" data-i="policy.adjust">调整</button>
             </div>
             <div id="trust-table"></div>
           </div>
           <div class="card">
-            <h3>封禁管理 <span class="sub">封禁后拒绝该节点全部请求</span></h3>
+            <h3><span data-i="policy.blocked">封禁管理</span> <span class="sub" data-i="policy.blockedSub">封禁后拒绝该节点全部请求</span></h3>
             <div class="row" style="margin-bottom:10px">
-              <input type="text" id="blk-peer" placeholder="节点 ID" style="flex:1">
-              <button class="danger sm" onclick="blockPeer()">封禁</button>
+              <input type="text" id="blk-peer" data-i-ph="policy.peerPh" placeholder="节点 ID" style="flex:1">
+              <button class="danger sm" onclick="blockPeer()" data-i="policy.block">封禁</button>
             </div>
             <div id="blocked-list"></div>
           </div>
         </div>
       </section>
 
-      <!-- ============ 节点参数 ============ -->
+      <!-- ============ Node settings ============ -->
       <section class="view" id="view-config">
         <div class="grid g2" style="margin-bottom:16px">
           <div class="card">
-            <h3>节点参数 <span class="sub">config.json</span></h3>
+            <h3><span data-i="cfg.title">节点参数</span> <span class="sub">config.json</span></h3>
             <div class="grid" style="gap:10px">
-              <label class="check"><input type="checkbox" id="cfg-relay">使用公共 relay 与地址发现（N0）；关闭后仅直连，需手动 peer add 票据</label>
-              <label class="f"><span>ALPN 前缀</span><input type="text" id="cfg-alpn" placeholder="/stardust/1"></label>
-              <label class="f"><span>引导节点列表（每行一个票据或节点 ID）</span><textarea id="cfg-peers" rows="4"></textarea></label>
-              <label class="f"><span>下次启动自动加载的子程序（逗号分隔）</span><input type="text" id="cfg-enabled" placeholder="social,tunnel,sync,dedup"></label>
-              <div class="row"><button class="primary" onclick="saveConfig()">保存参数</button><span class="hint" id="cfg-note"></span></div>
+              <label class="check"><input type="checkbox" id="cfg-relay"><span data-i="cfg.relay">使用公共 relay 与地址发现（N0）</span></label>
+              <label class="f"><span data-i="cfg.alpn">ALPN 前缀</span><input type="text" id="cfg-alpn" placeholder="/stardust/1"></label>
+              <label class="f"><span data-i="cfg.peers">引导节点列表（每行一个票据或节点 ID）</span><textarea id="cfg-peers" rows="4"></textarea></label>
+              <label class="f"><span data-i="cfg.enabled">下次启动自动加载的子程序（逗号分隔）</span><input type="text" id="cfg-enabled" placeholder="social,tunnel,sync,dedup"></label>
+              <div class="row"><button class="primary" onclick="saveConfig()" data-i="cfg.save">保存参数</button><span class="hint" id="cfg-note"></span></div>
             </div>
           </div>
           <div class="card">
-            <h3>运行信息</h3>
+            <h3 data-i="cfg.runtime">运行信息</h3>
             <div class="kv" id="cfg-info"></div>
             <hr style="border:none;border-top:1px solid var(--line);margin:14px 0">
-            <h3 style="color:#ff9aa4">危险操作</h3>
+            <h3 style="color:#ff9aa4" data-i="cfg.danger">危险操作</h3>
             <div class="row">
-              <button class="danger" onclick="stopDaemon()">停止守护进程</button>
-              <span class="hint">停止后所有子模块下线；再执行任意子程序命令或重启控制台会自动重新拉起。</span>
+              <button class="danger" onclick="stopDaemon()" data-i="cfg.stop">停止守护进程</button>
+              <span class="hint" data-i="cfg.stopHint">停止后所有子模块下线；再执行任意子程序命令或重启控制台会自动重新拉起。</span>
             </div>
           </div>
         </div>
@@ -473,15 +505,287 @@ tr:last-child td{border-bottom:none}
     </div>
   </div>
 </div>
+<footer class="app-footer"></footer>
 <div class="toast-wrap" id="toasts"></div>
-
+<script src="/footer.js"></script>
 <script>
 "use strict";
+/* ==================== i18n ==================== */
+const I18N = {
+zh: {
+  "doc.title":"星尘之网 · 控制台", "brand.name":"星尘之网", "brand.sub":"Stardust Net · 去中心化 P2P",
+  "nav.dash":"仪表盘", "nav.sec.modules":"子模块", "nav.social":"高匿名社交", "nav.tunnel":"本地服务转发", "nav.sync":"工作成果同步",
+  "nav.dedup":"重复文件清理", "nav.sec.core":"主程序", "nav.policy":"策略库", "nav.config":"节点参数",
+  "side.checking":"守护进程：检查中…", "side.running":"守护进程：运行中", "side.stopped":"守护进程：未运行",
+  "top.peers":"在线节点", "top.relay":"网络模式", "relay.on":"公共 relay", "relay.off":"仅直连", "top.plugins":"已加载模块", "top.none":"无",
+  "btn.refresh":"刷新", "btn.copy":"复制",
+  "dash.nodeId":"节点 ID", "dash.peersMetric":"在线节点 / 已知", "dash.loaded":"已加载子模块", "dash.streams":"转发监听 / 应用流",
+  "dash.ticket":"节点票据", "dash.ticketSub":"把这串票据发给对方，或让对方在「添加对等节点」中粘贴",
+  "dash.modules":"子模块", "dash.modulesSub":"勾选即加载并持久化到 config.json；卸载即退订其所有主题",
+  "dash.peers":"对等节点", "dash.peersSub":"添加票据后经 gossip 发现主题互相认识",
+  "dash.peerPh":"粘贴对方的节点票据（endpoint…）或节点 ID", "dash.addPeer":"添加对等节点",
+  "peers.node":"节点", "peers.status":"状态", "peers.seen":"最近活跃", "peers.online":"在线", "peers.offline":"离线",
+  "peers.empty":"尚无对等节点。把本节点票据发给对方，或在上面粘贴对方的票据。",
+  "ev.title":"实时事件", "ev.sub":"来自所有子模块的推送（SSE）", "ev.empty":"暂无事件",
+  "plugin.load":"加载", "plugin.unload":"卸载", "plugin.running":"运行中", "plugin.stopped":"已停止", "plugin.notInstalled":"未安装",
+  "plugin.blocked":"白名单禁用", "plugin.localOnly":"仅本地", "plugin.wlHint":"不在策略白名单：请在「策略库」勾选后保存",
+  "plugin.social.desc":"高匿名社交：公开/匿名频道聊天，图片、视频、文件 P2P 传输，发现规则、头像。",
+  "plugin.tunnel.desc":"本地服务转发：把内网 Web/SSH/桌面/数据库映射为 txxx://名.数字，任何对等节点可访问。",
+  "plugin.sync.desc":"工作成果同步：类 Syncthing 的多设备目录同步，密码派生加密频道，冲突保留副本。",
+  "plugin.dedup.desc":"重复文件清理：相同文件只留一个真身，其余硬链接；空文件与临时文件进回收站（本地执行）。",
+  "plugin.third.desc":"第三方子模块",
+  "toast.ticketCopied":"票据已复制", "toast.copied":"已复制", "toast.nothingCopy":"没有可复制的内容", "toast.copyFail":"复制失败",
+  "toast.unauthorized":"访问令牌无效：请用控制台启动时打印的完整地址打开", "toast.connectFail":"无法连接控制台服务", "toast.fail":"操作失败",
+  "toast.daemonDown":"守护进程未运行", "toast.pluginLoaded":"子模块 {name} 已加载", "toast.pluginUnloaded":"子模块 {name} 已卸载",
+  "toast.needTicket":"请先粘贴节点票据", "toast.peerAdded":"已添加对等节点 {id}", "toast.stopConfirm":"确定停止守护进程？所有子模块将下线。",
+  "toast.stopSent":"已发送停止指令", "toast.refreshed":"已刷新",
+  "plugin.note.restart":"已保存；部分参数重启守护进程后生效（stardust stop 后再执行任意命令）", "plugin.note.saved":"已保存",
+  "ev.fileReceived":"收到文件 {name}：{path}", "ev.fileFailed":"文件接收失败 {name}: {error}", "ev.uploadFailed":"发送失败 {error}",
+  "ev.channelAutoDeleted":"频道 {name} 因所有成员下线已自动删除", "ev.att": "[附件]",
+  "social.profile":"个人资料", "social.profileSub":"无需注册 · 随机身份", "social.nick":"昵称", "social.gender":"性别",
+  "gender.n":"保密", "gender.m":"男", "gender.f":"女", "gender.o":"其他",
+  "social.avatar":"头像文件（本机路径）", "social.dl":"接收文件保存目录（留空 = 数据目录/data/social/received）", "social.saveProfile":"保存资料",
+  "social.profileSaved":"个人资料已保存", "social.rules":"发现规则", "social.rulesSub":"匹配昵称 / 频道名 / 简介",
+  "social.rulePh":"例如：星尘 或 alice", "social.setRule":"设为规则", "social.clear":"清空",
+  "social.rulesNone":"未设置规则：发现列表显示全部公开频道", "social.rulesCur":"当前规则：", "social.rulesSaved":"发现规则已保存", "social.rulesCleared":"已清空发现规则",
+  "social.channels":"频道", "social.joinedN":"已加入 {n} 个", "social.noChannels":"还没有频道，下面创建一个或加入一个",
+  "social.onlineN":"在线成员 {n} · {names}", "social.noOther":"暂无其他成员",
+  "social.chat.pick":"从左侧选择一个频道，或先创建 / 加入频道", "social.chat.none":"未选择频道", "social.chat.refresh":"刷新消息",
+  "social.chat.empty":"暂无消息，说点什么吧", "social.chat.textPh":"输入消息，回车发送", "social.send":"发送",
+  "social.filePh":"本机文件路径，例如 /Users/you/Pictures/a.png（图片/视频/任意文件）", "social.fileNote":"附言（可选）", "social.sendFile":"发送文件",
+  "social.recvTag":"接收: {x}", "social.recvNone":"无", "social.chat.online":"在线 {names}", "social.onlyMe":"（仅自己）",
+  "social.public":"公开", "social.anon":"匿名", "social.mine":"我创建的",
+  "social.newChPh":"公开频道名", "social.recvAll":"全部", "social.recvNoVideo":"不含视频", "social.recvImage":"仅图片", "social.recvNoneOpt":"不接收附件",
+  "social.descPh":"简介（可选）", "social.descCol":"简介", "social.createPublic":"创建公开", "social.createAnon":"创建匿名",
+  "social.anonTokenPh":"匿名频道令牌（创建可留空；加入必填）", "social.anonLabelPh":"本地标签", "social.joinAnon":"加入匿名",
+  "social.chanHint":"公开频道会广播给所有在线节点；匿名频道只凭令牌加入。频道里只剩自己且无其他成员时，约 1 分钟后会自动删除并停止广播（成员上线即恢复）。",
+  "social.anonCreated":"匿名频道已创建：{ch}，令牌 {tok}（请通过可信渠道分享）", "social.needName":"请输入公开频道名",
+  "social.publicCreated":"公开频道 {name} 已创建并开始广播", "social.needToken":"加入匿名频道需要令牌", "social.joinedAnon":"已加入匿名频道 {name}",
+  "social.joinedPublic":"已加入频道 {name}", "social.pickChannelFirst":"请先选择频道", "social.needFilePath":"请填写本机文件路径",
+  "social.uploading":"正在上传 {file}（{size}，{kind}）…",
+  "social.discover":"发现公开频道", "social.discoverSub":"仅公开频道可被检索", "social.discoverBtn":"检索附近公开频道",
+  "social.discoverEmpty":"未发现公开频道（需要对方在线且已创建公开频道）", "social.creator":"创建者", "social.members":"在线",
+  "social.join":"加入", "social.alreadyIn":"已加入",
+  "social.channelGone":"频道已不存在（可能所有成员下线自动删除）", "social.sendFail":"发送失败",
+  "tunnel.expose":"暴露本地服务", "tunnel.exposeSub":"把内网服务映射为 自定义字符.唯一数字（txxx://…）",
+  "tunnel.target":"目标地址 host:port（内网 IP/端口，如 172.26.90.66:8879）", "tunnel.name":"自定义字符（小写字母数字，1~20 位）",
+  "tunnel.kind":"类型", "tunnel.kindAuto":"按端口自动", "tunnel.title":"标题（展示给其他人）", "tunnel.titlePh":"例如：A 的内网 Web",
+  "tunnel.private":"不广播（仅知道完整服务名 + 节点 ID 的人可访问）", "tunnel.exposeBtn":"暴露服务",
+  "tunnel.open":"通过 P2P 访问服务", "tunnel.openSub":"本机建立本地转发端口 → 经加密 QUIC 隧道直达对方内网",
+  "tunnel.openNamePh":"服务名（如 xnxbbhsf.482913）或 txxx://xnxbbhsf.482913", "tunnel.openBtn":"打开转发",
+  "tunnel.peerOpt":"对方节点 ID（仅私有服务需要）", "tunnel.peerPh":"留空表示使用发现到的公开服务", "tunnel.listen":"本地监听地址",
+  "tunnel.own":"本机暴露的服务", "tunnel.ownSub":"下线后其他节点 45 秒内自动移除", "tunnel.remote":"发现的公开服务", "tunnel.remoteSub":"来自其他在线节点",
+  "tunnel.bridges":"活动中的本地转发", "tunnel.ownEmpty":"本机还没有暴露任何服务", "tunnel.remoteEmpty":"暂未发现其他节点暴露的服务",
+  "tunnel.bridgesEmpty":"没有活动的本地转发",
+  "tunnel.col.name":"服务名", "tunnel.col.title":"标题", "tunnel.col.kind":"类型", "tunnel.col.target":"目标", "tunnel.col.state":"状态", "tunnel.col.peer":"提供节点",
+  "tunnel.pubTag":"公开广播", "tunnel.privTag":"私有·不广播", "tunnel.openLocal":"本机访问", "tunnel.unexposeBtn":"取消暴露",
+  "tunnel.exposedPrefix":"已暴露：", "tunnel.exposedSuffix":"其他节点可执行 {cmd} 或在本页「发现的公开服务」中点打开。",
+  "tunnel.exposedToast":"服务已暴露：{name}", "tunnel.unexposed":"已取消暴露 {name}", "tunnel.needTarget":"请填写目标 host:port", "tunnel.needService":"请填写服务名",
+  "tunnel.openTitle":"已建立本地转发：{service} → 对方节点 {peer}", "tunnel.openUrl":"本地地址：", "tunnel.openOpened":"（已尝试用系统浏览器打开）",
+  "tunnel.openHint":"Web 服务直接点上面地址；SSH/数据库等用对应客户端连接本地监听地址即可。", "tunnel.bridgeReady":"本地转发已建立：{url}",
+  "tunnel.bridgeClosed":"已关闭转发", "tunnel.closeBtn":"关闭", "tunnel.ownHint":"该服务由本机暴露（{kind}），无需经 P2P 转发：{url}",
+  "tunnel.ownHint2":"其他节点可通过「发现的公开服务」或 {cmd} 建立到本机的转发。", "tunnel.ownToast":"这是本机暴露的服务，直接访问 {url}",
+  "sync.add":"添加同步目录", "sync.addSub":"同一 id + 同一密码的设备互相同步（密码不落盘，仅派生加密频道）",
+  "sync.path":"本地目录路径", "sync.id":"目录 ID（其他设备需一致）", "sync.secret":"同步密码（≥6 位，其他设备需一致）",
+  "sync.ignore":"额外忽略规则（逗号分隔，如 *.log,cache/）", "sync.addBtn":"添加并开始同步",
+  "sync.addHint":"添加后立即扫描并广播索引；对端在线时自动拉取文件。", "sync.events":"同步事件", "sync.eventsSub":"下载完成 / 删除 / 对端上线 / 失败",
+  "sync.folders":"同步目录", "sync.empty":"还没有同步目录。在上方添加：同一 id + 同一密码的设备会自动同步。",
+  "sync.col.folder":"目录", "sync.col.path":"本地路径", "sync.col.state":"状态", "sync.col.files":"文件 / 大小", "sync.col.peers":"在线设备", "sync.col.actions":"操作",
+  "sync.syncing":"同步中", "sync.paused":"已暂停", "sync.downloading":"下载中 {n}", "sync.deletedN":"已删除 {n}", "sync.noPeers":"无",
+  "sync.now":"立即同步", "sync.pause":"暂停", "sync.resume":"恢复", "sync.remove":"移除",
+  "sync.added":"已添加同步目录 {id}（{path}）", "sync.needAll":"目录路径、目录 ID、同步密码都要填写", "sync.removed":"已移除 {id}",
+  "sync.removeConfirm":"移除同步目录 {id}？（本地文件保留）", "sync.resumed":"已恢复 {id}", "sync.pausedToast":"已暂停 {id}",
+  "sync.triggered":"已触发扫描与广播", "sync.filesN":"{n} 个", "sync.interval":"每 {n} 秒自动扫描", "sync.count":"{n} 个目录",
+  "dedup.title":"重复 / 空 / 临时文件清理", "dedup.sub":"相同内容只保留一个真身，其余硬链接到真身；空文件与临时文件移入回收站",
+  "dedup.dirs":"要清理的目录（每行一个，绝对路径）", "dedup.keep":"保留策略", "dedup.keepOldest":"保留最旧的（默认）",
+  "dedup.keepNewest":"保留最新的", "dedup.keepPath":"保留路径最短的", "dedup.trash":"回收站目录（留空 = 数据目录/data/dedup/trash）",
+  "dedup.dry":"预演扫描（不改动文件）", "dedup.apply":"执行清理",
+  "dedup.hint":"执行清理为不可逆操作（回收站中的文件需手动恢复）；建议先预演确认清单。", "dedup.scanning":"正在扫描…", "dedup.applying":"正在执行清理…",
+  "dedup.result":"扫描结果", "dedup.notYet":"尚未扫描", "dedup.needDir":"请填写至少一个目录",
+  "dedup.sumDry":"共 {n} 项操作建议（预演，未改动文件），可释放 {size}", "dedup.sumApply":"已执行 {n} 项，失败 {f} 项，释放 {size}",
+  "dedup.col.action":"动作", "dedup.col.result":"结果", "dedup.col.note":"说明", "dedup.linkTag":"硬链接到真身", "dedup.trashTag":"移入回收站",
+  "dedup.ok":"成功", "dedup.fail":"失败", "dedup.none":"没有需要处理的文件 🎉", "dedup.dryDone":"预演完成", "dedup.applyDone":"清理完成",
+  "policy.basic":"基础策略", "policy.basicSub":"保存后立即生效（policy.json）", "policy.wl":"允许加载的子程序白名单（不在白名单的模块拒绝加载）",
+  "policy.dist":"允许 P2P 子程序分发", "policy.streams":"接受入站应用流（本地服务转发）", "policy.minTrust":"分发最低信任分",
+  "policy.ban":"封禁阈值（低于则拒）", "policy.init":"初始信任分", "policy.save":"保存基础策略", "policy.limits":"资源限额", "policy.limitsSub":"单位：字节 / 个数",
+  "lim.max_blob_bytes":"单 blob 上限（默认 8 GiB = 8589934592）", "lim.max_gossip_bytes":"gossip 单消息上限（默认 1 MiB = 1048576）",
+  "lim.max_attachment_bytes":"单附件上限（默认 2 GiB）", "lim.max_sync_file_bytes":"同步单文件上限（默认 8 GiB）",
+  "lim.max_streams_per_peer":"每对端并发应用流（默认 64）", "lim.max_stream_opens_per_min":"每对端每分钟打开流数（默认 240）",
+  "policy.saveLimits":"保存限额", "policy.trust":"信任分账本", "policy.trustSub":"奖惩记录（正数奖励，负数惩罚）", "policy.peerPh":"节点 ID",
+  "policy.adjust":"调整", "policy.blocked":"封禁管理", "policy.blockedSub":"封禁后拒绝该节点全部请求", "policy.block":"封禁", "policy.unblock":"解除",
+  "policy.trustEmpty":"暂无奖惩记录", "policy.blockedEmpty":"没有被封禁的节点", "policy.col.peer":"节点", "policy.col.score":"信任分",
+  "policy.col.last":"最近奖惩", "policy.col.blocked":"已封禁节点", "policy.needId":"需要节点 ID 与非零分值", "policy.needPeer":"请填写节点 ID",
+  "policy.saved":"基础策略已保存并生效", "policy.limitsSaved":"资源限额已保存并生效", "policy.wlMin":"白名单至少保留一个子模块",
+  "policy.adjusted":"信任分已调整", "policy.blockedToast":"已封禁", "policy.unblockedToast":"已解除封禁",
+  "cfg.title":"节点参数", "cfg.relay":"使用公共 relay 与地址发现（N0）；关闭后仅直连，需手动 peer add 票据",
+  "cfg.alpn":"ALPN 前缀", "cfg.peers":"引导节点列表（每行一个票据或节点 ID）", "cfg.enabled":"下次启动自动加载的子程序（逗号分隔）",
+  "cfg.save":"保存参数", "cfg.runtime":"运行信息", "cfg.info.node":"节点 ID", "cfg.info.dir":"数据目录", "cfg.info.file":"配置文件",
+  "cfg.info.alpn":"实际 ALPN", "cfg.info.uptime":"运行时长", "cfg.info.uptimeV":"{n} 秒", "cfg.info.mode":"网络模式",
+  "cfg.info.modeRelay":"公共 relay + 地址发现", "cfg.info.modeDirect":"仅直连（无 relay）", "cfg.info.plugins":"已加载子模块",
+  "cfg.danger":"危险操作", "cfg.stop":"停止守护进程", "cfg.stopHint":"停止后所有子模块下线；再执行任意子程序命令或重启控制台会自动重新拉起。",
+  "cfg.saved":"节点参数已保存", "cfg.savedRestart":"已保存；部分参数重启守护进程后生效", "cfg.note":"已保存",
+  "reason.default":"人工调整", "lang.switch":"切换语言"
+},
+en: {
+  "doc.title":"Stardust Net · Console", "brand.name":"Stardust Net", "brand.sub":"Decentralized P2P network",
+  "nav.dash":"Dashboard", "nav.sec.modules":"MODULES", "nav.social":"Anonymous Social", "nav.tunnel":"Service Tunnel", "nav.sync":"Work Sync",
+  "nav.dedup":"Duplicate Cleanup", "nav.sec.core":"CORE", "nav.policy":"Policy", "nav.config":"Node Settings",
+  "side.checking":"Daemon: checking…", "side.running":"Daemon: running", "side.stopped":"Daemon: not running",
+  "top.peers":"Online peers", "top.relay":"Network", "relay.on":"Public relay", "relay.off":"Direct only", "top.plugins":"Loaded modules", "top.none":"none",
+  "btn.refresh":"Refresh", "btn.copy":"Copy",
+  "dash.nodeId":"Node ID", "dash.peersMetric":"Online / known peers", "dash.loaded":"Loaded submodules", "dash.streams":"Bridges / open streams",
+  "dash.ticket":"Node ticket", "dash.ticketSub":"Share this ticket with a peer, or paste theirs under “Add peer”",
+  "dash.modules":"Submodules", "dash.modulesSub":"Loading persists to config.json; unloading leaves all its topics",
+  "dash.peers":"Peers", "dash.peersSub":"Peers meet through the gossip discovery topic after adding a ticket",
+  "dash.peerPh":"Paste a peer ticket (endpoint…) or node ID", "dash.addPeer":"Add peer",
+  "peers.node":"Node", "peers.status":"Status", "peers.seen":"Last seen", "peers.online":"Online", "peers.offline":"Offline",
+  "peers.empty":"No peers yet. Share your ticket or paste a peer's ticket above.",
+  "ev.title":"Live events", "ev.sub":"Pushes from all submodules (SSE)", "ev.empty":"No events yet",
+  "plugin.load":"Load", "plugin.unload":"Unload", "plugin.running":"Running", "plugin.stopped":"Stopped", "plugin.notInstalled":"Not installed",
+  "plugin.blocked":"Blocked by whitelist", "plugin.localOnly":"Local only", "plugin.wlHint":"Not in the policy whitelist: enable it under Policy and save",
+  "plugin.social.desc":"Anonymous social: public/anonymous channels, P2P text, image, video and file transfer, discovery rules, avatars.",
+  "plugin.tunnel.desc":"Service tunnel: map LAN web/SSH/RDP/database services to txxx://name.number, reachable by any peer.",
+  "plugin.sync.desc":"Work sync: Syncthing-style multi-device folder sync, encrypted topic derived from a password, conflicts kept as copies.",
+  "plugin.dedup.desc":"Duplicate cleanup: keep one real copy and hard-link the rest; empty and temp files go to trash (runs locally).",
+  "plugin.third.desc":"Third-party submodule",
+  "toast.ticketCopied":"Ticket copied", "toast.copied":"Copied", "toast.nothingCopy":"Nothing to copy", "toast.copyFail":"Copy failed",
+  "toast.unauthorized":"Invalid token: open the full URL printed when the console started", "toast.connectFail":"Cannot reach console service", "toast.fail":"Operation failed",
+  "toast.daemonDown":"Daemon is not running", "toast.pluginLoaded":"Submodule {name} loaded", "toast.pluginUnloaded":"Submodule {name} unloaded",
+  "toast.needTicket":"Paste a peer ticket first", "toast.peerAdded":"Added peer {id}", "toast.stopConfirm":"Stop the daemon? All submodules will go offline.",
+  "toast.stopSent":"Stop signal sent", "toast.refreshed":"Refreshed",
+  "plugin.note.restart":"Saved; some settings take effect after restarting the daemon (stardust stop, then run any command)", "plugin.note.saved":"Saved",
+  "ev.fileReceived":"File received {name}: {path}", "ev.fileFailed":"File receive failed {name}: {error}", "ev.uploadFailed":"Send failed {error}",
+  "ev.channelAutoDeleted":"Channel {name} was removed because all members went offline", "ev.att":"[attachment]",
+  "social.profile":"Profile", "social.profileSub":"No sign-up · random identity", "social.nick":"Nickname", "social.gender":"Gender",
+  "gender.n":"Undisclosed", "gender.m":"Male", "gender.f":"Female", "gender.o":"Other",
+  "social.avatar":"Avatar file (local path)", "social.dl":"Download folder for received files (empty = <data>/data/social/received)", "social.saveProfile":"Save profile",
+  "social.profileSaved":"Profile saved", "social.rules":"Discovery rules", "social.rulesSub":"Match nickname / channel / description",
+  "social.rulePh":"e.g. stardust or alice", "social.setRule":"Set rule", "social.clear":"Clear",
+  "social.rulesNone":"No rules: all public channels are listed", "social.rulesCur":"Current rules: ", "social.rulesSaved":"Discovery rules saved", "social.rulesCleared":"Discovery rules cleared",
+  "social.channels":"Channels", "social.joinedN":"{n} joined", "social.noChannels":"No channels yet — create or join one below",
+  "social.onlineN":"{n} online · {names}", "social.noOther":"no one else yet",
+  "social.chat.pick":"Pick a channel on the left, or create / join one", "social.chat.none":"No channel selected", "social.chat.refresh":"Refresh",
+  "social.chat.empty":"No messages yet — say hello", "social.chat.textPh":"Type a message, press Enter to send", "social.send":"Send",
+  "social.filePh":"Local file path, e.g. /Users/you/Pictures/a.png (image / video / any file)", "social.fileNote":"Note (optional)", "social.sendFile":"Send file",
+  "social.recvTag":"Receive: {x}", "social.recvNone":"none", "social.chat.online":"Online {names}", "social.onlyMe":"(only you)",
+  "social.public":"Public", "social.anon":"Anonymous", "social.mine":"Created by me",
+  "social.newChPh":"Public channel name", "social.recvAll":"Everything", "social.recvNoVideo":"No video", "social.recvImage":"Images only", "social.recvNoneOpt":"No attachments",
+  "social.descPh":"Description (optional)", "social.descCol":"Description", "social.createPublic":"Create public", "social.createAnon":"Create anonymous",
+  "social.anonTokenPh":"Anonymous channel token (blank when creating; required to join)", "social.anonLabelPh":"Local label", "social.joinAnon":"Join anonymous",
+  "social.chanHint":"Public channels are broadcast to all online nodes; anonymous ones are joined by token only. A channel whose only online member is you is auto-removed after ~1 minute and stops broadcasting (it comes back when a member is online).",
+  "social.anonCreated":"Anonymous channel created: {ch}, token {tok} (share over a trusted channel)", "social.needName":"Enter a public channel name",
+  "social.publicCreated":"Public channel {name} created and broadcasting", "social.needToken":"A token is required to join an anonymous channel", "social.joinedAnon":"Joined anonymous channel {name}",
+  "social.joinedPublic":"Joined channel {name}", "social.pickChannelFirst":"Pick a channel first", "social.needFilePath":"Enter a local file path",
+  "social.uploading":"Uploading {file} ({size}, {kind})…",
+  "social.discover":"Discover public channels", "social.discoverSub":"Only public channels are discoverable", "social.discoverBtn":"Search public channels",
+  "social.discoverEmpty":"No public channels found (a peer must be online with a public channel)", "social.creator":"Owner", "social.members":"Online",
+  "social.join":"Join", "social.alreadyIn":"Joined",
+  "social.channelGone":"Channel no longer exists (auto-removed when all members went offline)", "social.sendFail":"Send failed",
+  "tunnel.expose":"Expose a local service", "tunnel.exposeSub":"Map a LAN service to name.number (txxx://…)",
+  "tunnel.target":"Target host:port (LAN IP/port, e.g. 172.26.90.66:8879)", "tunnel.name":"Custom label (lowercase letters/digits, 1–20)",
+  "tunnel.kind":"Type", "tunnel.kindAuto":"Auto by port", "tunnel.title":"Title (shown to others)", "tunnel.titlePh":"e.g. Alice's intranet web",
+  "tunnel.private":"Don't broadcast (only peers who know the full service name + node ID can open it)", "tunnel.exposeBtn":"Expose",
+  "tunnel.open":"Access a service over P2P", "tunnel.openSub":"Local port forward → encrypted QUIC tunnel into the peer's LAN",
+  "tunnel.openNamePh":"Service name (e.g. xnxbbhsf.482913) or txxx://xnxbbhsf.482913", "tunnel.openBtn":"Open tunnel",
+  "tunnel.peerOpt":"Peer node ID (private services only)", "tunnel.peerPh":"Leave empty to use a discovered public service", "tunnel.listen":"Local listen address",
+  "tunnel.own":"Services exposed by this node", "tunnel.ownSub":"Removed from peers within 45s after going offline", "tunnel.remote":"Discovered public services", "tunnel.remoteSub":"From other online nodes",
+  "tunnel.bridges":"Active local forwards", "tunnel.ownEmpty":"No services exposed yet", "tunnel.remoteEmpty":"No services discovered from other peers yet",
+  "tunnel.bridgesEmpty":"No active local forwards",
+  "tunnel.col.name":"Service", "tunnel.col.title":"Title", "tunnel.col.kind":"Type", "tunnel.col.target":"Target", "tunnel.col.state":"State", "tunnel.col.peer":"Peer",
+  "tunnel.pubTag":"Public", "tunnel.privTag":"Private", "tunnel.openLocal":"Open locally", "tunnel.unexposeBtn":"Stop exposing",
+  "tunnel.exposedPrefix":"Exposed: ", "tunnel.exposedSuffix":"Other peers can run {cmd} or click it under “Discovered public services”.",
+  "tunnel.exposedToast":"Service exposed: {name}", "tunnel.unexposed":"Stopped exposing {name}", "tunnel.needTarget":"Enter target host:port", "tunnel.needService":"Enter a service name",
+  "tunnel.openTitle":"Local forward ready: {service} → peer {peer}", "tunnel.openUrl":"Local URL: ", "tunnel.openOpened":" (opened in system browser)",
+  "tunnel.openHint":"For web services click the URL above; for SSH/databases point your client at the local listen address.", "tunnel.bridgeReady":"Local forward ready: {url}",
+  "tunnel.bridgeClosed":"Forward closed", "tunnel.closeBtn":"Close", "tunnel.ownHint":"This service is exposed by this node ({kind}); no P2P forward needed: {url}",
+  "tunnel.ownHint2":"Other peers can open it from “Discovered public services” or via {cmd}.", "tunnel.ownToast":"Exposed locally — open {url} directly",
+  "sync.add":"Add a sync folder", "sync.addSub":"Devices with the same folder ID + password sync with each other (password is never stored; it only derives the encrypted topic)",
+  "sync.path":"Local folder path", "sync.id":"Folder ID (must match on other devices)", "sync.secret":"Sync password (≥6 chars, must match)",
+  "sync.ignore":"Extra ignore patterns (comma separated, e.g. *.log,cache/)", "sync.addBtn":"Add and start syncing",
+  "sync.addHint":"Scans and broadcasts the index immediately; files are fetched as soon as a peer is online.", "sync.events":"Sync events", "sync.eventsSub":"Downloaded / deleted / peer online / failed",
+  "sync.folders":"Sync folders", "sync.empty":"No sync folders yet. Add one above: devices with the same ID + password sync automatically.",
+  "sync.col.folder":"Folder", "sync.col.path":"Local path", "sync.col.state":"State", "sync.col.files":"Files / size", "sync.col.peers":"Online devices", "sync.col.actions":"Actions",
+  "sync.syncing":"Syncing", "sync.paused":"Paused", "sync.downloading":"downloading {n}", "sync.deletedN":"{n} deleted", "sync.noPeers":"none",
+  "sync.now":"Sync now", "sync.pause":"Pause", "sync.resume":"Resume", "sync.remove":"Remove",
+  "sync.added":"Added sync folder {id} ({path})", "sync.needAll":"Folder path, folder ID and password are required", "sync.removed":"Removed {id}",
+  "sync.removeConfirm":"Remove sync folder {id}? (local files are kept)", "sync.resumed":"Resumed {id}", "sync.pausedToast":"Paused {id}",
+  "sync.triggered":"Scan and broadcast triggered", "sync.filesN":"{n} files", "sync.interval":"auto-scan every {n}s", "sync.count":"{n} folders",
+  "dedup.title":"Duplicate / empty / temp file cleanup", "dedup.sub":"Identical files keep one real copy and the rest become hard links; empty and temp files go to trash",
+  "dedup.dirs":"Folders to clean (one absolute path per line)", "dedup.keep":"Keep policy", "dedup.keepOldest":"Keep oldest (default)",
+  "dedup.keepNewest":"Keep newest", "dedup.keepPath":"Keep shortest path", "dedup.trash":"Trash folder (empty = <data>/data/dedup/trash)",
+  "dedup.dry":"Dry run (no changes)", "dedup.apply":"Apply cleanup",
+  "dedup.hint":"Cleanup moves files to trash and is not auto-undoable; run a dry run first to confirm the list.", "dedup.scanning":"Scanning…", "dedup.applying":"Applying…",
+  "dedup.result":"Results", "dedup.notYet":"Not scanned yet", "dedup.needDir":"Enter at least one folder",
+  "dedup.sumDry":"{n} suggestions (dry run, nothing changed), {size} could be freed", "dedup.sumApply":"{n} applied, {f} failed, {size} freed",
+  "dedup.col.action":"Action", "dedup.col.result":"Result", "dedup.col.note":"Detail", "dedup.linkTag":"Hard-link to original", "dedup.trashTag":"Move to trash",
+  "dedup.ok":"OK", "dedup.fail":"Failed", "dedup.none":"Nothing to clean 🎉", "dedup.dryDone":"Dry run finished", "dedup.applyDone":"Cleanup finished",
+  "policy.basic":"Basic policy", "policy.basicSub":"Applied immediately (policy.json)", "policy.wl":"Submodules allowed to load (others are rejected)",
+  "policy.dist":"Allow P2P submodule distribution", "policy.streams":"Accept inbound application streams (service tunnel)", "policy.minTrust":"Min trust for distribution",
+  "policy.ban":"Ban threshold (below is denied)", "policy.init":"Initial trust", "policy.save":"Save basic policy", "policy.limits":"Resource limits", "policy.limitsSub":"Units: bytes / count",
+  "lim.max_blob_bytes":"Max blob size (default 8 GiB = 8589934592)", "lim.max_gossip_bytes":"Max gossip message (default 1 MiB = 1048576)",
+  "lim.max_attachment_bytes":"Max attachment (default 2 GiB)", "lim.max_sync_file_bytes":"Max sync file (default 8 GiB)",
+  "lim.max_streams_per_peer":"Concurrent streams per peer (default 64)", "lim.max_stream_opens_per_min":"Stream opens per peer per minute (default 240)",
+  "policy.saveLimits":"Save limits", "policy.trust":"Trust ledger", "policy.trustSub":"Rewards and penalties (positive rewards, negative penalizes)", "policy.peerPh":"Node ID",
+  "policy.adjust":"Adjust", "policy.blocked":"Blocklist", "policy.blockedSub":"Blocked peers are denied every request", "policy.block":"Block", "policy.unblock":"Unblock",
+  "policy.trustEmpty":"No trust records yet", "policy.blockedEmpty":"No blocked peers", "policy.col.peer":"Peer", "policy.col.score":"Score",
+  "policy.col.last":"Last change", "policy.col.blocked":"Blocked peer", "policy.needId":"Node ID and a non-zero delta are required", "policy.needPeer":"Enter a node ID",
+  "policy.saved":"Basic policy saved and applied", "policy.limitsSaved":"Limits saved and applied", "policy.wlMin":"Keep at least one submodule in the whitelist",
+  "policy.adjusted":"Trust score adjusted", "policy.blockedToast":"Blocked", "policy.unblockedToast":"Unblocked",
+  "cfg.title":"Node settings", "cfg.relay":"Use public relay and address discovery (N0); when off, direct connections only and tickets must be added manually",
+  "cfg.alpn":"ALPN prefix", "cfg.peers":"Bootstrap peers (one ticket or node ID per line)", "cfg.enabled":"Submodules auto-loaded on next start (comma separated)",
+  "cfg.save":"Save settings", "cfg.runtime":"Runtime info", "cfg.info.node":"Node ID", "cfg.info.dir":"Data directory", "cfg.info.file":"Config file",
+  "cfg.info.alpn":"Effective ALPN", "cfg.info.uptime":"Uptime", "cfg.info.uptimeV":"{n} s", "cfg.info.mode":"Network mode",
+  "cfg.info.modeRelay":"Public relay + address discovery", "cfg.info.modeDirect":"Direct only (no relay)", "cfg.info.plugins":"Loaded submodules",
+  "cfg.danger":"Danger zone", "cfg.stop":"Stop daemon", "cfg.stopHint":"All submodules go offline; any subcommand or restarting the console brings the daemon back.",
+  "cfg.saved":"Node settings saved", "cfg.savedRestart":"Saved; some settings take effect after restarting the daemon", "cfg.note":"Saved",
+  "reason.default":"Manual adjustment", "lang.switch":"Switch language"
+}
+};
+const SUPPORTED = ['zh','en'];
+function detectLang(){
+  const saved = localStorage.getItem('sd_lang');
+  if (saved && SUPPORTED.includes(saved)) return saved;
+  const list = (navigator.languages && navigator.languages.length) ? navigator.languages : [navigator.language || 'en'];
+  for (const l of list) { if (String(l).toLowerCase().startsWith('zh')) return 'zh'; if (String(l).toLowerCase().startsWith('en')) return 'en'; }
+  return 'en';
+}
+const state = { lang: detectLang(), status:null, plugins:[], peers:[], view:'dash',
+  social:{channels:[], discovered:[], sel:null, messages:[], profile:null}, tunnel:{own:[], remote:[], bridges:{}},
+  sync:{folders:[], status:[]}, policy:null, config:null, events:[], syncLog:[] };
+
+function t(k, vars){
+  let s = (I18N[state.lang] && I18N[state.lang][k]);
+  if (s == null) s = I18N.zh[k];
+  if (s == null) s = k;
+  if (vars) for (const a of Object.keys(vars)) s = s.split('{'+a+'}').join(String(vars[a]));
+  return s;
+}
+function applyI18n(){
+  document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+  document.title = t('doc.title');
+  document.querySelectorAll('[data-i]').forEach(el => { el.textContent = t(el.getAttribute('data-i')); });
+  document.querySelectorAll('[data-i-ph]').forEach(el => { el.placeholder = t(el.getAttribute('data-i-ph')); });
+  document.querySelectorAll('[data-i-title]').forEach(el => { el.title = t(el.getAttribute('data-i-title')); });
+  const lb = $('lang-btn'); if (lb) { lb.textContent = state.lang === 'zh' ? 'EN' : '中文'; lb.title = t('lang.switch'); }
+  $('page-title').textContent = t('nav.' + state.view);
+  $('btn-refresh').textContent = t('btn.refresh');
+  $('btn-copy-ticket').textContent = t('btn.copy');
+  $('btn-add-peer').textContent = t('dash.addPeer');
+  $('btn-save-profile').textContent = t('social.saveProfile');
+  const tr = $('tr-reason'); if (tr && (tr.value === '人工调整' || tr.value === 'Manual adjustment' || !tr.value)) tr.value = t('reason.default');
+  if (!state.status) $('side-state').textContent = t('side.checking');
+}
+function toggleLang(){
+  state.lang = state.lang === 'zh' ? 'en' : 'zh';
+  localStorage.setItem('sd_lang', state.lang);
+  applyI18n();
+  renderTop(); renderEvents(); renderSyncLog(); renderMessages(); renderChatHead(); renderChannels(); renderDiscover(); renderPeers(); renderPlugins();
+  loadView(state.view);
+}
+window.toggleLang = toggleLang;
 /* ---------------- 基础设施 ---------------- */
 const TOKEN = new URLSearchParams(location.search).get('token') || localStorage.getItem('sd_token') || '';
 if (TOKEN) localStorage.setItem('sd_token', TOKEN);
-const state = { status:null, plugins:[], peers:[], view:'dash', social:{channels:[], discovered:[], sel:null, messages:[], profile:null}, tunnel:{own:[], remote:[], bridges:{}}, sync:{folders:[], status:[]}, policy:null, config:null, events:[] };
-
 const $ = id => document.getElementById(id);
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const q = s => encodeURIComponent(String(s==null?'':s));
@@ -497,34 +801,30 @@ async function rpc(req){
   req.id = Math.floor(Math.random()*1e9);
   try{
     const r = await fetch('/api/rpc', {method:'POST', headers:{'Content-Type':'application/json','X-Stardust-Token':TOKEN}, body: JSON.stringify(req)});
-    if (r.status === 401) { toast('访问令牌无效：请用控制台启动时打印的完整地址打开', 'err'); return {ok:false,error:'unauthorized'}; }
+    if (r.status === 401) { toast(t('toast.unauthorized'), 'err'); return {ok:false,error:'unauthorized'}; }
     return await r.json();
-  }catch(e){ return {ok:false, error:'无法连接控制台服务: '+e.message}; }
+  }catch(e){ return {ok:false, error:t('toast.connectFail')+': '+e.message}; }
 }
-// invoke daemon ipc: returns output or throws
 async function ipc(req){
   const r = await rpc(req);
-  if(!r.ok) throw new Error(r.error || '操作失败');
+  if(!r.ok) throw new Error(r.error || t('toast.fail'));
   return r.output;
 }
 async function call(plugin, ...args){ return ipc({cmd:'call', plugin, args}); }
 async function copyText(text, okMsg){
-  if(!text){ toast('没有可复制的内容', 'err'); return; }
-  try{ await navigator.clipboard.writeText(text); toast(okMsg||'已复制','ok'); }
-  catch(e){ toast('复制失败: '+e.message,'err'); }
+  if(!text){ toast(t('toast.nothingCopy'), 'err'); return; }
+  try{ await navigator.clipboard.writeText(text); toast(okMsg||t('toast.copied'),'ok'); }
+  catch(e){ toast(t('toast.copyFail')+': '+e.message,'err'); }
 }
 window.copyText = copyText;
 
 /* ---------------- 导航 ---------------- */
-const titles = {dash:'仪表盘', social:'高匿名社交', tunnel:'本地服务转发', sync:'工作成果同步', dedup:'重复文件清理', policy:'策略库', config:'节点参数'};
-document.querySelectorAll('#nav .nav-item').forEach(el => {
-  el.addEventListener('click', () => nav(el.dataset.view));
-});
+document.querySelectorAll('#nav .nav-item').forEach(el => { el.addEventListener('click', () => nav(el.dataset.view)); });
 function nav(v){
   state.view = v;
   document.querySelectorAll('#nav .nav-item').forEach(e => e.classList.toggle('active', e.dataset.view === v));
   document.querySelectorAll('.view').forEach(e => e.classList.toggle('active', e.id === 'view-' + v));
-  $('page-title').textContent = titles[v] || v;
+  $('page-title').textContent = t('nav.' + v);
   loadView(v);
 }
 async function loadView(v){
@@ -533,6 +833,7 @@ async function loadView(v){
     else if(v==='social') await loadSocial();
     else if(v==='tunnel') await refreshTunnel();
     else if(v==='sync') await refreshSync();
+    else if(v==='dedup'){ /* nothing to preload */ }
     else if(v==='policy') await loadPolicy();
     else if(v==='config') await loadConfig();
   }catch(e){ toast(e.message, 'err'); }
@@ -541,16 +842,16 @@ async function loadView(v){
 /* ---------------- 顶栏 / 仪表盘 ---------------- */
 function renderTop(){
   const s = state.status; if(!s) return;
-  $('chip-peers').innerHTML = `在线节点 <b>${s.peers_online}/${s.peers_total}</b>`;
-  $('chip-relay').innerHTML = `网络模式 <b>${s.use_relay ? '公共 relay' : '仅直连'}</b>`;
+  $('chip-peers').innerHTML = `${t('top.peers')} <b>${s.peers_online}/${s.peers_total}</b>`;
+  $('chip-relay').innerHTML = `${t('top.relay')} <b>${s.use_relay ? t('relay.on') : t('relay.off')}</b>`;
   const names = (s.plugins||[]).map(p=>p.name);
-  $('chip-plugins').innerHTML = `已加载模块 <b>${names.length ? names.join(', ') : '无'}</b>`;
-  $('side-state').textContent = '守护进程：运行中';
+  $('chip-plugins').innerHTML = `${t('top.plugins')} <b>${names.length ? names.join(', ') : t('top.none')}</b>`;
+  $('side-state').textContent = t('side.running');
   $('side-dot').classList.remove('off');
-  $('side-node').textContent = '节点 ' + short(s.node_id);
+  $('side-node').textContent = (state.lang==='zh'?'节点 ':'node ') + short(s.node_id);
   $('m-node').textContent = s.node_id;
   $('m-peers').textContent = `${s.peers_online} / ${s.peers_total}`;
-  $('m-plugins').textContent = names.length + ' 个';
+  $('m-plugins').textContent = state.lang==='zh' ? `${names.length} 个` : String(names.length);
   $('m-streams').textContent = `${s.bridges} / ${s.open_streams}`;
   $('node-ticket').textContent = s.ticket || '–';
 }
@@ -559,48 +860,52 @@ async function refreshStatus(){
     const s = await ipc({cmd:'status'});
     state.status = s; renderTop();
   }catch(e){
-    $('side-state').textContent = '守护进程：未运行';
+    $('side-state').textContent = t('side.stopped');
     $('side-dot').classList.add('off');
-    toast('守护进程未运行：' + e.message, 'err');
+    toast(t('toast.daemonDown')+': ' + e.message, 'err');
   }
 }
 const pluginMeta = {
-  social:{icon:'💬', color:'#7c6cff', desc:'高匿名社交：公开/匿名频道聊天，图片、视频、文件 P2P 传输，发现规则、头像。'},
-  tunnel:{icon:'⇄', color:'#35d0e0', desc:'本地服务转发：把内网 Web/SSH/桌面/数据库映射为 txxx://名.数字，任何对等节点可访问。'},
-  sync:{icon:'⟳', color:'#3ddc97', desc:'工作成果同步：类 Syncthing 的多设备目录同步，密码派生加密频道，冲突保留副本。'},
-  dedup:{icon:'✦', color:'#ffb454', desc:'重复文件清理：相同文件只留一个真身，其余硬链接；空文件与临时文件进回收站（本地执行）。'}
+  social:{icon:'💬', color:'#7c6cff'},
+  tunnel:{icon:'⇄', color:'#35d0e0'},
+  sync:{icon:'⟳', color:'#3ddc97'},
+  dedup:{icon:'✦', color:'#ffb454'}
 };
-async function refreshPlugins(){
-  const out = await ipc({cmd:'plugin_list'});
-  state.plugins = out.plugins || [];
+function renderPlugins(){
   const box = $('plugin-cards');
   box.innerHTML = state.plugins.map(p => {
-    const meta = pluginMeta[p.name] || {icon:'🧩', color:'#8b96b0', desc:'第三方子模块'};
+    const meta = pluginMeta[p.name] || {icon:'🧩', color:'#8b96b0'};
+    const desc = pluginMeta[p.name] ? t('plugin.' + p.name + '.desc') : t('plugin.third.desc');
     let badge = '';
-    if (p.loaded) badge = '<span class="badge g">运行中</span>';
-    else if (!p.installed) badge = '<span class="badge r">未安装</span>';
-    else if (!p.in_whitelist) badge = '<span class="badge a">白名单禁用</span>';
-    else badge = '<span class="badge">已停止</span>';
+    if (p.loaded) badge = `<span class="badge g">${t('plugin.running')}</span>`;
+    else if (!p.installed) badge = `<span class="badge r">${t('plugin.notInstalled')}</span>`;
+    else if (!p.in_whitelist) badge = `<span class="badge a">${t('plugin.blocked')}</span>`;
+    else badge = `<span class="badge">${t('plugin.stopped')}</span>`;
     const btn = p.loaded
-      ? `<button class="sm danger" onclick="togglePlugin('${q(p.name)}', false)">卸载</button>`
-      : `<button class="sm primary" onclick="togglePlugin('${q(p.name)}', true)" ${p.installed?'':'disabled'}>加载</button>`;
-    const extra = p.loaded ? '' : (p.in_whitelist ? '' : '<div class="hint" style="margin-top:6px">不在策略白名单：请在「策略库」勾选后保存</div>');
+      ? `<button class="sm danger" onclick="togglePlugin('${q(p.name)}', false)">${t('plugin.unload')}</button>`
+      : `<button class="sm primary" onclick="togglePlugin('${q(p.name)}', true)" ${p.installed?'':'disabled'}>${t('plugin.load')}</button>`;
+    const extra = p.loaded ? '' : (p.in_whitelist ? '' : `<div class="hint" style="margin-top:6px">${t('plugin.wlHint')}</div>`);
     return `<div class="pcard">
       <div class="pic" style="background:${meta.color}22;border:1px solid ${meta.color}55">${meta.icon}</div>
       <div style="flex:1;min-width:0">
-        <div class="row between"><span class="name">${esc(p.name)}</span>${badge}</div>
-        <div class="desc">${esc(meta.desc)}</div>
-        <div class="row">${btn}${p.local_only?'<span class="badge">仅本地</span>':''}</div>
+        <div class="row between" style="justify-content:space-between"><span class="name">${esc(p.name)}</span>${badge}</div>
+        <div class="desc">${esc(desc)}</div>
+        <div class="row">${btn}${p.local_only?`<span class="badge">${t('plugin.localOnly')}</span>`:''}</div>
         ${extra}
       </div>
     </div>`;
   }).join('');
 }
+async function refreshPlugins(){
+  const out = await ipc({cmd:'plugin_list'});
+  state.plugins = out.plugins || [];
+  renderPlugins();
+}
 window.togglePlugin = async (name, load) => {
   name = decodeURIComponent(name);
   try{
-    if(load){ await ipc({cmd:'plugin_load', name}); toast(`子模块 ${name} 已加载`, 'ok'); }
-    else { await ipc({cmd:'plugin_unload', name}); toast(`子模块 ${name} 已卸载`, 'ok'); }
+    if(load){ await ipc({cmd:'plugin_load', name}); toast(t('toast.pluginLoaded',{name}), 'ok'); }
+    else { await ipc({cmd:'plugin_unload', name}); toast(t('toast.pluginUnloaded',{name}), 'ok'); }
     if(state.social.sel && name==='social' && !load) state.social.sel = null;
     await refreshStatus(); await refreshPlugins(); await loadView(state.view);
   }catch(e){ toast(e.message, 'err'); }
@@ -608,61 +913,66 @@ window.togglePlugin = async (name, load) => {
 async function loadPeers(){
   const peers = await ipc({cmd:'peers'});
   state.peers = peers || [];
-  $('peers-table').innerHTML = state.peers.length ? `<table><thead><tr><th>节点</th><th>状态</th><th>最近活跃</th></tr></thead><tbody>${
-    state.peers.map(p => `<tr><td class="mono" title="${esc(p.node_id)}">${esc(short(p.node_id))}</td><td>${p.online?'<span class="badge g">在线</span>':'<span class="badge">离线</span>'}</td><td class="sm muted">${fmtTs(p.last_seen_ms)}</td></tr>`).join('')
-  }</tbody></table>` : '<div class="empty">尚无对等节点。把本节点票据发给对方，或在上面粘贴对方的票据。</div>';
+  renderPeers();
+}
+function renderPeers(){
+  $('peers-table').innerHTML = state.peers.length ? `<table><thead><tr><th>${t('peers.node')}</th><th>${t('peers.status')}</th><th>${t('peers.seen')}</th></tr></thead><tbody>${
+    state.peers.map(p => `<tr><td class="mono" title="${esc(p.node_id)}">${esc(short(p.node_id))}</td><td>${p.online?`<span class="badge g">${t('peers.online')}</span>`:`<span class="badge">${t('peers.offline')}</span>`}</td><td class="sm muted">${fmtTs(p.last_seen_ms)}</td></tr>`).join('')
+  }</tbody></table>` : `<div class="empty">${t('peers.empty')}</div>`;
 }
 window.addPeer = async () => {
   const ticket = $('peer-ticket').value.trim();
-  if(!ticket){ toast('请先粘贴节点票据', 'err'); return; }
+  if(!ticket){ toast(t('toast.needTicket'), 'err'); return; }
   try{
     const out = await ipc({cmd:'add_peer', ticket});
     $('peer-ticket').value='';
-    toast('已添加对等节点 ' + short(out.node_id), 'ok');
+    toast(t('toast.peerAdded',{id: short(out.node_id)}), 'ok');
     await refreshStatus(); await loadPeers();
   }catch(e){ toast(e.message, 'err'); }
 };
 window.stopDaemon = async () => {
-  if(!confirm('确定停止守护进程？所有子模块将下线。')) return;
-  try{ await rpc({cmd:'stop'}); toast('已发送停止指令'); setTimeout(()=>refreshStatus(), 800); }catch(e){ toast(e.message, 'err'); }
+  if(!confirm(t('toast.stopConfirm'))) return;
+  try{ await rpc({cmd:'stop'}); toast(t('toast.stopSent')); setTimeout(()=>refreshStatus(), 800); }catch(e){ toast(e.message, 'err'); }
 };
 
 /* ---------------- 实时事件（SSE） ---------------- */
+function eventText(e){
+  const p = e.payload || {};
+  if (e.topic.startsWith('social/message')) return `${p.nickname||p.nick||''}: ${p.text||t('ev.att')}`;
+  if (e.topic.startsWith('social/file')) return `${p.name||''}: ${p.path||p.error||''}`;
+  if (e.topic.startsWith('sync/event')) return `${p.action||''} ${p.path||''}${p.error?(' '+p.error):''}${p.peer?(' '+short(p.peer)):''}`;
+  if (e.topic.startsWith('tunnel/')) return p.service || p.name || JSON.stringify(p);
+  return JSON.stringify(p);
+}
+function renderEvents(){
+  const log = $('event-log'); if(!log) return;
+  log.innerHTML = state.events.length ? state.events.map(e => `<div class="ev"><span class="t">${e.time}</span><span class="tp">[${esc(e.topic)}]</span><span>${esc(eventText(e))}</span></div>`).join('') : `<div class="empty">${t('ev.empty')}</div>`;
+}
+function renderSyncLog(){
+  const logEl = $('sync-log'); if(!logEl) return;
+  logEl.innerHTML = state.syncLog.length ? state.syncLog.map(e => `<div class="ev"><span class="t">${e.time}</span><span>${esc(e.text)}</span></div>`).join('') : `<div class="empty">${t('ev.empty')}</div>`;
+}
 function pushEvent(topic, payload){
-  const t = new Date(); const p = n => String(n).padStart(2,'0');
-  const time = `${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())}`;
-  state.events.unshift({time, topic, payload});
-  state.events = state.events.slice(0, 200);
-  const log = $('event-log');
-  if(log){ log.innerHTML = state.events.map(e => {
-    let text;
-    if(e.payload && e.payload.text) text = `${e.payload.nickname||e.payload.nick||''}: ${e.payload.text}`;
-    else if(e.payload && e.payload.file) text = `文件 ${e.payload.file}: ${e.payload.path||e.payload.error||''}`;
-    else if(e.payload && e.payload.action) text = `${e.payload.action} ${e.payload.path||''}`;
-    else text = JSON.stringify(e.payload);
-    return `<div class="ev"><span class="t">${e.time}</span><span class="tp">[${esc(e.topic)}]</span><span>${esc(text)}</span></div>`;
-  }).join('') || '<div class="empty">暂无事件</div>'; }
-  // 当前视图相关刷新
+  const d = new Date(); const p = n => String(n).padStart(2,'0');
+  const time = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  const ev = {time, topic, payload}; state.events.unshift(ev); state.events = state.events.slice(0, 200);
+  renderEvents();
+  const P = payload || {};
   if(topic.startsWith('social/message')){
-    const ch = payload && payload.channel;
-    if(state.view==='social'){
-      if(ch === state.social.sel && !(payload.mine)) loadMessages(); else if(ch) toast(`[${ch}] ${payload.nickname||''}: ${payload.text||'[附件]'}`, 'ok');
-    } else toast(`[${ch}] ${payload.nickname||''}: ${payload.text||'[附件]'}`, 'ok');
-  } else if(topic.startsWith('social/channels')){ if(state.view==='social') loadChannels(); else if(payload && payload.auto_deleted) toast(`频道 ${payload.auto_deleted} 因所有成员下线已自动删除`, 'ok'); }
+    const ch = P.channel;
+    if(state.view==='social'){ if(ch === state.social.sel && !(P.mine)) loadMessages(); else if(ch && !P.mine) toast(`[${ch}] ${P.nickname||''}: ${P.text||t('ev.att')}`, 'ok'); }
+    else if(!P.mine) toast(`[${ch}] ${P.nickname||''}: ${P.text||t('ev.att')}`, 'ok');
+  } else if(topic.startsWith('social/channels')){ if(state.view==='social') loadChannels(); else if(P.auto_deleted) toast(t('ev.channelAutoDeleted',{name:P.auto_deleted}), 'ok'); }
   else if(topic.startsWith('social/discover')){ if(state.view==='social') discoverChannels(true); }
   else if(topic.startsWith('social/members')){ if(state.view==='social') loadChannels(); }
   else if(topic.startsWith('social/file')){
-    if(payload && payload.ok) toast(`收到文件 ${payload.name}：${payload.path}`, 'ok'); else if(payload) toast(`文件接收失败 ${payload.name}: ${payload.error}`, 'err');
+    if(P.ok) toast(t('ev.fileReceived',{name:P.name, path:P.path}), 'ok'); else if(P.name) toast(t('ev.fileFailed',{name:P.name, error:P.error||''}), 'err');
     if(state.view==='social') loadMessages();
-  } else if(topic.startsWith('social/upload_failed')){ toast('发送失败 '+(payload&&payload.error||''), 'err'); }
+  } else if(topic.startsWith('social/upload_failed')){ toast(t('ev.uploadFailed',{error:P.error||''}), 'err'); }
   else if(topic.startsWith('tunnel/')){ if(state.view==='tunnel') refreshTunnel(); }
   else if(topic.startsWith('sync/event')){
-    const logEl = $('sync-log');
-    if(logEl){
-      const line = `<div class="ev"><span class="t">${time}</span><span>${esc((payload.action||'')+' '+(payload.path||'')+(payload.error?(' '+payload.error):'')+(payload.peer?(' '+short(payload.peer)):''))}</span></div>`;
-      if(logEl.querySelector('.empty')) logEl.innerHTML='';
-      logEl.insertAdjacentHTML('afterbegin', line);
-    }
+    state.syncLog.unshift({time, text: eventText(ev)}); state.syncLog = state.syncLog.slice(0, 200);
+    renderSyncLog();
     if(state.view==='sync') refreshSync();
   }
 }
@@ -670,7 +980,7 @@ function connectEvents(){
   if(!TOKEN) return;
   const es = new EventSource('/api/events?topics=social/,tunnel/,sync/,dedup/&token=' + encodeURIComponent(TOKEN));
   es.onmessage = ev => { try{ const m = JSON.parse(ev.data); pushEvent(m.topic, m.payload); }catch(e){} };
-  es.onerror = () => { /* EventSource 会自动重连 */ };
+  es.onerror = () => {};
 }
 
 /* ---------------- 社交 ---------------- */
@@ -681,16 +991,17 @@ async function loadSocial(){
   $('pf-gender').value = info.profile.gender || 'n';
   $('pf-avatar').value = info.profile.avatar || '';
   $('pf-dl').value = info.profile.download_dir || '';
-  $('rule-hint').textContent = (info.profile.discover_rules||[]).length ? '当前规则：' + info.profile.discover_rules.join('、') : '未设置规则：发现列表显示全部公开频道';
-  if(info.profile.discover_rules && info.profile.discover_rules.length) $('pf-rule').value = info.profile.discover_rules.join(',');
+  const rules = info.profile.discover_rules || [];
+  $('rule-hint').textContent = rules.length ? t('social.rulesCur') + rules.join(', ') : t('social.rulesNone');
+  if(rules.length) $('pf-rule').value = rules.join(',');
   await loadChannels();
-  if(state.social.sel) await loadMessages(); 
+  if(state.social.sel) await loadMessages(); else renderMessages();
 }
 window.saveProfile = async () => {
   const args = ['set','--nick',$('pf-nick').value.trim(),'--gender',$('pf-gender').value];
   const av = $('pf-avatar').value.trim(); if(av) args.push('--avatar', av);
   args.push('--download-dir', $('pf-dl').value.trim());
-  try{ await call('social','profile',...args); toast('个人资料已保存','ok'); await loadSocial(); }catch(e){ toast(e.message,'err'); }
+  try{ await call('social','profile',...args); toast(t('social.profileSaved'),'ok'); await loadSocial(); }catch(e){ toast(e.message,'err'); }
 };
 window.setRule = async (clear) => {
   try{
@@ -700,60 +1011,65 @@ window.setRule = async (clear) => {
       await call('social','profile','set','--clear-rules');
       for(const r of rules) await call('social','profile','set','--rule', r);
     }
-    toast(clear?'已清空发现规则':'发现规则已保存','ok'); await loadSocial();
+    toast(clear?t('social.rulesCleared'):t('social.rulesSaved'),'ok'); await loadSocial();
   }catch(e){ toast(e.message,'err'); }
 };
 async function loadChannels(){
   const out = await call('social','channels');
   state.social.channels = out.channels || [];
-  $('ch-count').textContent = state.social.channels.length ? `已加入 ${state.social.channels.length} 个` : '';
-  $('channel-list').innerHTML = state.social.channels.length ? state.social.channels.map(c => {
+  renderChannels();
+}
+function renderChannels(){
+  const chs = state.social.channels;
+  $('ch-count').textContent = chs.length ? t('social.joinedN',{n:chs.length}) : '';
+  $('channel-list').innerHTML = chs.length ? chs.map(c => {
     const sel = state.social.sel === c.name ? 'sel' : '';
-    const badges = (c.public ? '<span class="badge v">公开</span>' : '<span class="badge a">匿名</span>') + (c.creator ? '<span class="badge">我创建的</span>' : '');
+    const badges = (c.public ? `<span class="badge v">${t('social.public')}</span>` : `<span class="badge a">${t('social.anon')}</span>`) + (c.creator ? `<span class="badge">${t('social.mine')}</span>` : '');
+    const others = (c.members||[]).filter(m=>!m.self).map(m=>m.nickname);
     return `<div class="item ${sel}" onclick="selectChannel(decodeURIComponent('${q(c.name)}'))">
       <div style="flex:1;min-width:0"><div class="row" style="gap:6px"><b>${esc(c.name)}</b>${badges}</div>
-      <div class="sm muted" style="margin-top:2px">在线成员 ${c.members_online} · ${esc((c.members||[]).filter(m=>!m.self).map(m=>m.nickname).join(', ')||'暂无其他成员')}</div></div>
+      <div class="sm muted" style="margin-top:2px">${esc(t('social.onlineN',{n: c.members_online||0, names: others.join(', ') || t('social.noOther')}))}</div></div>
     </div>`;
-  }).join('') : '<div class="empty">还没有频道，下面创建一个或加入一个</div>';
+  }).join('') : `<div class="empty">${t('social.noChannels')}</div>`;
   renderChatHead();
 }
 window.selectChannel = async (name) => { state.social.sel = name; await loadChannels(); await loadMessages(); };
 async function loadMessages(){
   const sel = state.social.sel;
-  if(!sel){ return; }
+  if(!sel){ renderMessages(); return; }
   try{
     const out = await call('social','recv', sel, '--limit','100');
     state.social.messages = out.messages || [];
     renderMessages();
   }catch(e){
-    if(String(e.message).includes('未加入频道')){ state.social.sel = null; toast('频道已不存在（可能所有成员下线自动删除）','err'); await loadChannels(); }
+    if(String(e.message).includes('未加入频道') || /not.*join/i.test(String(e.message))){ state.social.sel = null; toast(t('social.channelGone'),'err'); await loadChannels(); }
     else toast(e.message,'err');
   }
 }
 window.loadMessages = loadMessages;
 function attHtml(a){
   let ico = a.kind === 'image' ? '🖼' : a.kind === 'video' ? '🎞' : '📎';
-  let name = esc(a.name); let sub = '';
+  let sub = '';
   if(a.kind==='image' && a.path) sub = `<img src="file://${encodeURI(a.path)}" alt="" style="max-width:220px;max-height:160px;border-radius:8px;display:block;margin-top:4px" onerror="this.style.display='none'">`;
-  return `<div class="att"><span>${ico}</span><div style="min-width:0"><div><b>${name}</b> <span class="dim">${fmtSize(a.size)}</span></div><div class="mono">${esc(a.path||'（下载中…）')}</div>${sub}</div></div>`;
+  return `<div class="att"><span>${ico}</span><div style="min-width:0"><div><b>${esc(a.name)}</b> <span class="dim">${fmtSize(a.size)}</span></div><div class="mono">${esc(a.path||'…')}</div>${sub}</div></div>`;
 }
 function renderMessages(){
-  const box = $('msgs');
-  if(!state.social.sel){ box.innerHTML = '<div class="empty">从左侧选择一个频道，或先创建 / 加入频道</div>'; return; }
+  const box = $('msgs'); if(!box) return;
+  if(!state.social.sel){ box.innerHTML = `<div class="empty">${t('social.chat.pick')}</div>`; return; }
   const msgs = state.social.messages;
   box.innerHTML = msgs.length ? msgs.map(m => `<div class="msg ${m.mine?'mine':''}">
       <div class="meta"><span>${esc(m.nickname||'')}</span><span>${fmtTs(m.ts_ms)}</span></div>
       ${m.text?`<div class="txt">${esc(m.text)}</div>`:''}
       ${(m.attachments||[]).map(attHtml).join('')}
-    </div>`).join('') : '<div class="empty">暂无消息，说点什么吧</div>';
+    </div>`).join('') : `<div class="empty">${t('social.chat.empty')}</div>`;
   box.scrollTop = box.scrollHeight;
 }
 function renderChatHead(){
   const c = state.social.channels.find(x => x.name === state.social.sel);
-  $('chat-title').textContent = c ? c.name : '未选择频道';
-  $('chat-badges').innerHTML = c ? ((c.public?'<span class="badge v">公开</span>':'<span class="badge a">匿名</span>') + ' <span class="badge">接收: ' + esc((c.receive||[]).join('/')||'无') + '</span>') : '';
+  $('chat-title').textContent = c ? c.name : t('social.chat.none');
+  $('chat-badges').innerHTML = c ? ((c.public?`<span class="badge v">${t('social.public')}</span>`:`<span class="badge a">${t('social.anon')}</span>`) + ' <span class="badge">' + t('social.recvTag',{x: (c.receive||[]).join('/')||t('social.recvNone')}) + '</span>') : '';
   const others = c ? (c.members||[]).filter(m=>!m.self).map(m=>m.nickname) : [];
-  $('chat-members').textContent = c ? ('在线 ' + (others.length ? others.join('、') : '（仅自己）')) : '';
+  $('chat-members').textContent = c ? t('social.chat.online',{names: others.length ? others.join(', ') : t('social.onlyMe')}) : '';
 }
 window.createChannel = async (anon) => {
   const name = $('new-ch-name').value.trim();
@@ -761,57 +1077,61 @@ window.createChannel = async (anon) => {
     if(anon){
       const args = ['create','--anon']; const tok = $('anon-token').value.trim(); if(tok) args.push('--token', tok);
       const r = await call('social','channel',...args);
-      toast(`匿名频道已创建：${r.channel}，令牌 ${r.token}（请通过可信渠道分享）`, 'ok');
+      toast(t('social.anonCreated',{ch:r.channel, tok:r.token}), 'ok');
       $('anon-token').value = r.token; state.social.sel = r.channel;
     } else {
-      if(!name){ toast('请输入公开频道名','err'); return; }
+      if(!name){ toast(t('social.needName'),'err'); return; }
       const args = ['create', name, '--receive', $('new-ch-recv').value, '--desc', $('new-ch-desc').value.trim()];
       await call('social','channel',...args);
-      toast(`公开频道 ${name} 已创建并开始广播`, 'ok'); state.social.sel = name; $('new-ch-name').value=''; $('new-ch-desc').value='';
+      toast(t('social.publicCreated',{name}), 'ok'); state.social.sel = name; $('new-ch-name').value=''; $('new-ch-desc').value='';
     }
     await loadChannels(); await loadMessages();
   }catch(e){ toast(e.message,'err'); }
 };
 window.joinAnon = async () => {
   const token = $('anon-token').value.trim(); const label = $('anon-name').value.trim();
-  if(!token){ toast('加入匿名频道需要令牌','err'); return; }
+  if(!token){ toast(t('social.needToken'),'err'); return; }
   try{
     const args = ['join','--token',token]; if(label) args.push('--name', label);
     const r = await call('social','channel',...args);
-    toast('已加入匿名频道 ' + r.joined, 'ok'); state.social.sel = r.joined; await loadChannels(); await loadMessages();
+    toast(t('social.joinedAnon',{name:r.joined}), 'ok'); state.social.sel = r.joined; await loadChannels(); await loadMessages();
   }catch(e){ toast(e.message,'err'); }
 };
 window.joinPublic = async (name) => {
-  try{ const r = await call('social','channel','join', name); toast('已加入频道 ' + r.joined, 'ok'); state.social.sel = r.joined; await loadChannels(); await loadMessages(); }
+  try{ const r = await call('social','channel','join', name); toast(t('social.joinedPublic',{name:r.joined}), 'ok'); state.social.sel = r.joined; await loadChannels(); await loadMessages(); }
   catch(e){ toast(e.message,'err'); }
 };
 window.discoverChannels = async (quiet) => {
   try{
     const out = await call('social','discover','--all');
     state.social.discovered = out.channels || [];
-    $('discover-list').innerHTML = state.social.discovered.length ? `<table><thead><tr><th>频道</th><th>创建者</th><th>简介</th><th>在线</th><th></th></tr></thead><tbody>${
-      state.social.discovered.map(d => {
-        const joined = state.social.channels.some(c=>c.name===d.name);
-        return `<tr><td><b>${esc(d.name)}</b></td><td>${esc(d.owner_nick)}</td><td class="sm muted">${esc(d.desc||'')}</td><td>${d.members}</td>
-        <td>${joined?'<span class="badge g">已加入</span>':`<button class="sm primary" onclick="joinPublic(decodeURIComponent('${q(d.name)}'))">加入</button>`}</td></tr>`;
-      }).join('')}</tbody></table>` : '<div class="empty">未发现公开频道（需要对方在线且已创建公开频道）</div>';
+    renderDiscover();
   }catch(e){ if(!quiet) toast(e.message,'err'); }
 };
+function renderDiscover(){
+  const ds = state.social.discovered;
+  $('discover-list').innerHTML = ds.length ? `<table><thead><tr><th>${t('social.channels')}</th><th>${t('social.creator')}</th><th>${t('social.descCol')}</th><th>${t('social.members')}</th><th></th></tr></thead><tbody>${
+    ds.map(d => {
+      const joined = state.social.channels.some(c=>c.name===d.name);
+      return `<tr><td><b>${esc(d.name)}</b></td><td>${esc(d.owner_nick)}</td><td class="sm muted">${esc(d.desc||'')}</td><td>${d.members}</td>
+      <td>${joined?`<span class="badge g">${t('social.alreadyIn')}</span>`:`<button class="sm primary" onclick="joinPublic(decodeURIComponent('${q(d.name)}'))">${t('social.join')}</button>`}</td></tr>`;
+    }).join('')}</tbody></table>` : `<div class="empty">${t('social.discoverEmpty')}</div>`;
+}
 window.sendText = async () => {
   const sel = state.social.sel; const text = $('msg-text').value.trim();
-  if(!sel){ toast('请先选择频道','err'); return; }
+  if(!sel){ toast(t('social.pickChannelFirst'),'err'); return; }
   if(!text){ return; }
   try{ await call('social','send', sel, text); $('msg-text').value=''; await loadMessages(); }
   catch(e){ toast(e.message,'err'); }
 };
 window.sendFile = async () => {
   const sel = state.social.sel; const path = $('msg-file').value.trim(); const text = $('msg-file-text').value.trim();
-  if(!sel){ toast('请先选择频道','err'); return; }
-  if(!path){ toast('请填写本机文件路径','err'); return; }
+  if(!sel){ toast(t('social.pickChannelFirst'),'err'); return; }
+  if(!path){ toast(t('social.needFilePath'),'err'); return; }
   try{
     const args = ['send-file', sel, path]; if(text) args.push('--text', text);
     const r = await call('social','send-file',...args);
-    toast(`正在上传 ${r.file}（${fmtSize(r.size)}，${r.kind}）…`, 'ok');
+    toast(t('social.uploading',{file:r.file, size:fmtSize(r.size), kind:r.kind}), 'ok');
     $('msg-file').value=''; $('msg-file-text').value='';
   }catch(e){ toast(e.message,'err'); }
 };
@@ -821,24 +1141,24 @@ async function refreshTunnel(){
   try{
     const out = await call('tunnel','services');
     state.tunnel = { own: out.own || [], remote: out.remote || [], bridges: out.bridges || {} };
-    $('tn-own').innerHTML = state.tunnel.own.length ? `<table><thead><tr><th>服务名</th><th>标题</th><th>类型</th><th>目标</th><th>状态</th><th></th></tr></thead><tbody>${
+    $('tn-own').innerHTML = state.tunnel.own.length ? `<table><thead><tr><th>${t('tunnel.col.name')}</th><th>${t('tunnel.col.title')}</th><th>${t('tunnel.col.kind')}</th><th>${t('tunnel.col.target')}</th><th>${t('tunnel.col.state')}</th><th></th></tr></thead><tbody>${
       state.tunnel.own.map(s => `<tr><td class="mono"><b>${esc(s.name)}</b><div class="dim">txxx://${esc(s.name)}</div></td><td>${esc(s.title)}</td><td><span class="badge">${esc(s.kind)}</span></td><td class="mono">${esc(s.target)}</td>
-      <td>${s.private?'<span class="badge a">私有·不广播</span>':'<span class="badge g">公开广播</span>'}</td>
-      <td><div class="row"><button class="sm" onclick="openServiceFrom(decodeURIComponent('${q(s.name)}'), '')">本机访问</button><button class="sm danger" onclick="unexpose(decodeURIComponent('${q(s.name)}'))">取消暴露</button></div></td></tr>`).join('')
-    }</tbody></table>` : '<div class="empty">本机还没有暴露任何服务</div>';
-    $('tn-remote').innerHTML = state.tunnel.remote.length ? `<table><thead><tr><th>服务名</th><th>标题</th><th>类型</th><th>提供节点</th><th></th></tr></thead><tbody>${
+      <td>${s.private?`<span class="badge a">${t('tunnel.privTag')}</span>`:`<span class="badge g">${t('tunnel.pubTag')}</span>`}</td>
+      <td><div class="row"><button class="sm" onclick="openServiceFrom(decodeURIComponent('${q(s.name)}'), '')">${t('tunnel.openLocal')}</button><button class="sm danger" onclick="unexpose(decodeURIComponent('${q(s.name)}'))">${t('tunnel.unexposeBtn')}</button></div></td></tr>`).join('')
+    }</tbody></table>` : `<div class="empty">${t('tunnel.ownEmpty')}</div>`;
+    $('tn-remote').innerHTML = state.tunnel.remote.length ? `<table><thead><tr><th>${t('tunnel.col.name')}</th><th>${t('tunnel.col.title')}</th><th>${t('tunnel.col.kind')}</th><th>${t('tunnel.col.peer')}</th><th></th></tr></thead><tbody>${
       state.tunnel.remote.map(s => `<tr><td class="mono"><b>${esc(s.name)}</b></td><td>${esc(s.title)}</td><td><span class="badge">${esc(s.kind)}</span></td><td class="mono" title="${esc(s.node_id)}">${esc(short(s.node_id))}</td>
-      <td><button class="sm primary" onclick="openServiceFrom(decodeURIComponent('${q(s.name)}'), '${esc(s.node_id)}')">打开</button></td></tr>`).join('')
-    }</tbody></table>` : '<div class="empty">暂未发现其他节点暴露的服务</div>';
+      <td><button class="sm primary" onclick="openServiceFrom(decodeURIComponent('${q(s.name)}'), '${esc(s.node_id)}')">${t('social.join')}</button></td></tr>`).join('')
+    }</tbody></table>` : `<div class="empty">${t('tunnel.remoteEmpty')}</div>`;
     const bridges = Object.entries(state.tunnel.bridges);
-    $('tn-bridges').innerHTML = bridges.length ? `<table><thead><tr><th>服务</th><th>本地转发地址</th><th>类型</th><th></th></tr></thead><tbody>${
+    $('tn-bridges').innerHTML = bridges.length ? `<table><thead><tr><th>${t('tunnel.col.name')}</th><th>${t('tunnel.openUrl')}</th><th>${t('tunnel.col.kind')}</th><th></th></tr></thead><tbody>${
       bridges.map(([id, b]) => `<tr><td><b>${esc(b.service)}</b></td><td class="mono"><a href="http://${esc(b.addr)}/" target="_blank" style="color:#8fe3ee">http://${esc(b.addr)}/</a></td><td><span class="badge">${esc(b.kind||'tcp')}</span></td>
-      <td><button class="sm danger" onclick="closeBridge(decodeURIComponent('${q(id)}'))">关闭</button></td></tr>`).join('')
-    }</tbody></table>` : '<div class="empty">没有活动的本地转发</div>';
+      <td><button class="sm danger" onclick="closeBridge(decodeURIComponent('${q(id)}'))">${t('tunnel.closeBtn')}</button></td></tr>`).join('')
+    }</tbody></table>` : `<div class="empty">${t('tunnel.bridgesEmpty')}</div>`;
   }catch(e){ toast(e.message,'err'); }
 }
 window.exposeService = async () => {
-  const target = $('tn-target').value.trim(); if(!target){ toast('请填写目标 host:port','err'); return; }
+  const target = $('tn-target').value.trim(); if(!target){ toast(t('tunnel.needTarget'),'err'); return; }
   const args = ['expose', target];
   const name = $('tn-name').value.trim(); if(name) args.push('--name', name);
   const title = $('tn-title').value.trim(); if(title) args.push('--title', title);
@@ -846,19 +1166,18 @@ window.exposeService = async () => {
   if($('tn-private').checked) args.push('--private');
   try{
     const r = await call('tunnel','expose',...args);
-    $('tn-result').innerHTML = `已暴露：<b class="mono">${esc(r.name)}</b> · <span class="mono">${esc(r.public_url)}</span> · 类型 <span class="badge">${esc(r.kind)}</span> · ${r.broadcast?'<span class="badge g">已广播</span>':'<span class="badge a">不广播</span>'}<br>其他节点可执行 <span class="mono">stardust tunnel open ${esc(r.public_url)}</span> 或在本页「发现的公开服务」中点打开。`;
-    toast('服务已暴露：' + r.name, 'ok');
+    $('tn-result').innerHTML = `${t('tunnel.exposedPrefix')}<b class="mono">${esc(r.name)}</b> · <span class="mono">${esc(r.public_url)}</span> · ${t('tunnel.col.kind')} <span class="badge">${esc(r.kind)}</span> · ${r.broadcast?`<span class="badge g">${t('tunnel.pubTag')}</span>`:`<span class="badge a">${t('tunnel.privTag')}</span>`}<br>${t('tunnel.exposedSuffix',{cmd:'stardust tunnel open '+r.public_url})}`;
+    toast(t('tunnel.exposedToast',{name:r.name}), 'ok');
     await refreshTunnel();
   }catch(e){ toast(e.message,'err'); }
 };
-window.unexpose = async (name) => { try{ await call('tunnel','unexpose', name); toast('已取消暴露 '+name,'ok'); await refreshTunnel(); }catch(e){ toast(e.message,'err'); } };
+window.unexpose = async (name) => { try{ await call('tunnel','unexpose', name); toast(t('tunnel.unexposed',{name}),'ok'); await refreshTunnel(); }catch(e){ toast(e.message,'err'); } };
 async function doOpen(name, peer){
-  // iroh 不支持连接自己：本机暴露的服务直接给出原始目标地址
   const mine = state.tunnel.own.find(s => s.name === name);
   if (mine && (!peer || (state.status && peer === state.status.node_id))) {
     const url = mine.kind === 'web' ? `http://${mine.target}/` : mine.target;
-    $('tn-open-result').innerHTML = `该服务由<b>本机</b>暴露（${esc(mine.kind)}），无需经 P2P 转发：<span class="mono">${esc(url)}</span><br><span class="hint">其他节点可通过「发现的公开服务」或 <span class="mono">stardust tunnel open txxx://${esc(mine.name)} --peer &lt;本机节点ID&gt;</span> 建立到本机的转发。</span>`;
-    toast('这是本机暴露的服务，直接访问 ' + url, 'ok');
+    $('tn-open-result').innerHTML = `${t('tunnel.ownHint',{kind:esc(mine.kind), url:esc(url)})}<br><span class="hint">${t('tunnel.ownHint2',{cmd:`stardust tunnel open txxx://${esc(mine.name)} --peer &lt;ID&gt;`})}</span>`;
+    toast(t('tunnel.ownToast',{url}), 'ok');
     return;
   }
   const args = ['open', name];
@@ -866,16 +1185,16 @@ async function doOpen(name, peer){
   const listen = $('tn-open-listen').value.trim(); if(listen) args.push('--listen', listen);
   const r = await call('tunnel','open',...args);
   const url = r.local_url || ('http://' + r.listen + '/');
-  $('tn-open-result').innerHTML = `已建立本地转发：<b>${esc(r.service)}</b> → 对方节点 <span class="mono">${esc(short(r.peer))}</span><br>本地地址：<a href="${esc(url)}" target="_blank" style="color:#8fe3ee">${esc(url)}</a> ${r.opened_in_browser?'（已尝试用系统浏览器打开）':''}<br><span class="hint">Web 服务直接点上面地址；SSH/数据库等用对应客户端连接本地监听地址即可。</span>`;
-  toast('本地转发已建立：' + url, 'ok');
+  $('tn-open-result').innerHTML = `${t('tunnel.openTitle',{service:esc(r.service), peer:esc(short(r.peer))})}<br>${t('tunnel.openUrl')}<a href="${esc(url)}" target="_blank" style="color:#8fe3ee">${esc(url)}</a>${r.opened_in_browser?t('tunnel.openOpened'):''}<br><span class="hint">${t('tunnel.openHint')}</span>`;
+  toast(t('tunnel.bridgeReady',{url}), 'ok');
   await refreshTunnel();
 }
 window.openService = async () => {
-  const name = $('tn-open-name').value.trim(); if(!name){ toast('请填写服务名','err'); return; }
+  const name = $('tn-open-name').value.trim(); if(!name){ toast(t('tunnel.needService'),'err'); return; }
   try{ await doOpen(name.replace(/^txxx:\/\//i,''), $('tn-open-peer').value.trim()); }catch(e){ toast(e.message,'err'); }
 };
 window.openServiceFrom = async (name, peer) => { try{ await doOpen(name, peer); }catch(e){ toast(e.message,'err'); } };
-window.closeBridge = async (id) => { try{ await call('tunnel','close', id); toast('已关闭转发','ok'); await refreshTunnel(); }catch(e){ toast(e.message,'err'); } };
+window.closeBridge = async (id) => { try{ await call('tunnel','close', id); toast(t('tunnel.bridgeClosed'),'ok'); await refreshTunnel(); }catch(e){ toast(e.message,'err'); } };
 
 /* ---------------- 同步 ---------------- */
 async function refreshSync(){
@@ -883,58 +1202,58 @@ async function refreshSync(){
     const [list, st] = await Promise.all([call('sync','list'), call('sync','status')]);
     state.sync.folders = list.folders || [];
     const stMap = {}; (st.folders||[]).forEach(f => stMap[f.id] = f);
-    $('sync-summary').textContent = state.sync.folders.length ? `${state.sync.folders.length} 个目录 · 每 ${st.scan_interval_s} 秒自动扫描` : '';
-    $('sync-list').innerHTML = state.sync.folders.length ? `<table><thead><tr><th>目录</th><th>本地路径</th><th>状态</th><th>文件 / 大小</th><th>在线设备</th><th>操作</th></tr></thead><tbody>${
+    $('sync-summary').textContent = state.sync.folders.length ? `${t('sync.count',{n:state.sync.folders.length})} · ${t('sync.interval',{n:st.scan_interval_s})}` : '';
+    $('sync-list').innerHTML = state.sync.folders.length ? `<table><thead><tr><th>${t('sync.col.folder')}</th><th>${t('sync.col.path')}</th><th>${t('sync.col.state')}</th><th>${t('sync.col.files')}</th><th>${t('sync.col.peers')}</th><th>${t('sync.col.actions')}</th></tr></thead><tbody>${
       state.sync.folders.map(f => {
         const s = stMap[f.id] || {};
-        const peers = (s.peers_online||[]).map(p => `<span class="badge g" title="${esc(p)}">${esc(short(p))}</span>`).join(' ') || '<span class="dim">无</span>';
+        const peers = (s.peers_online||[]).map(p => `<span class="badge g" title="${esc(p)}">${esc(short(p))}</span>`).join(' ') || `<span class="dim">${t('sync.noPeers')}</span>`;
         return `<tr><td><b>${esc(f.id)}</b><div class="mono dim">${esc(f.topic.slice(0,16))}…</div></td><td class="mono">${esc(f.path)}</td>
-        <td>${f.enabled?'<span class="badge g">同步中</span>':'<span class="badge a">已暂停</span>'}${s.waiting_downloads?`<span class="badge a">下载中 ${s.waiting_downloads}</span>`:''}</td>
-        <td>${s.files??'–'} 个 / ${fmtSize(s.bytes||0)}${s.tombstones?`<div class="sm dim">已删除 ${s.tombstones}</div>`:''}</td><td>${peers}</td>
-        <td><div class="row"><button class="sm" onclick="syncNow(decodeURIComponent('${q(f.id)}'))">立即同步</button>
-        <button class="sm" onclick="toggleFolder(decodeURIComponent('${q(f.id)}'), ${f.enabled?'false':'true'})">${f.enabled?'暂停':'恢复'}</button>
-        <button class="sm danger" onclick="removeFolder(decodeURIComponent('${q(f.id)}'))">移除</button></div></td></tr>`;
+        <td>${f.enabled?`<span class="badge g">${t('sync.syncing')}</span>`:`<span class="badge a">${t('sync.paused')}</span>`}${s.waiting_downloads?`<span class="badge a">${t('sync.downloading',{n:s.waiting_downloads})}</span>`:''}</td>
+        <td>${t('sync.filesN',{n: s.files??'–'})} / ${fmtSize(s.bytes||0)}${s.tombstones?`<div class="sm dim">${t('sync.deletedN',{n:s.tombstones})}</div>`:''}</td><td>${peers}</td>
+        <td><div class="row"><button class="sm" onclick="syncNow(decodeURIComponent('${q(f.id)}'))">${t('sync.now')}</button>
+        <button class="sm" onclick="toggleFolder(decodeURIComponent('${q(f.id)}'), ${f.enabled?'false':'true'})">${f.enabled?t('sync.pause'):t('sync.resume')}</button>
+        <button class="sm danger" onclick="removeFolder(decodeURIComponent('${q(f.id)}'))">${t('sync.remove')}</button></div></td></tr>`;
       }).join('')
-    }</tbody></table>` : '<div class="empty">还没有同步目录。在上方添加：同一 id + 同一密码的设备会自动同步。</div>';
+    }</tbody></table>` : `<div class="empty">${t('sync.empty')}</div>`;
   }catch(e){ toast(e.message,'err'); }
 }
 window.addFolder = async () => {
   const path = $('sy-path').value.trim(); const id = $('sy-id').value.trim(); const secret = $('sy-secret').value;
-  if(!path || !id || !secret){ toast('目录路径、目录 ID、同步密码都要填写','err'); return; }
+  if(!path || !id || !secret){ toast(t('sync.needAll'),'err'); return; }
   const args = ['add', path, '--id', id, '--secret', secret];
   const ign = $('sy-ignore').value.trim(); if(ign) args.push('--ignore', ign);
   try{
     const r = await call('sync','add',...args);
-    toast(`已添加同步目录 ${r.id}（${r.path}）`, 'ok');
+    toast(t('sync.added',{id:r.id, path:r.path}), 'ok');
     $('sy-secret').value=''; $('sy-path').value=''; $('sy-ignore').value='';
     await refreshSync();
   }catch(e){ toast(e.message,'err'); }
 };
-window.removeFolder = async (id) => { if(!confirm(`移除同步目录 ${id}？（本地文件保留）`)) return; try{ await call('sync','remove', id); toast('已移除 '+id,'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
-window.toggleFolder = async (id, enable) => { try{ await call('sync', enable?'resume':'pause', id); toast((enable?'已恢复 ':'已暂停 ')+id,'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
-window.syncNow = async (id) => { try{ await call('sync','now', id || ''); toast('已触发扫描与广播','ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
+window.removeFolder = async (id) => { if(!confirm(t('sync.removeConfirm',{id}))) return; try{ await call('sync','remove', id); toast(t('sync.removed',{id}),'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
+window.toggleFolder = async (id, enable) => { try{ await call('sync', enable?'resume':'pause', id); toast(enable?t('sync.resumed',{id}):t('sync.pausedToast',{id}),'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
+window.syncNow = async (id) => { try{ await call('sync','now', id || ''); toast(t('sync.triggered'),'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
 
 /* ---------------- 去重 ---------------- */
 window.dedupScan = async (apply) => {
   const dirs = $('dd-dirs').value.split('\n').map(s=>s.trim()).filter(Boolean);
-  if(!dirs.length){ toast('请填写至少一个目录','err'); return; }
+  if(!dirs.length){ toast(t('dedup.needDir'),'err'); return; }
   const args = ['scan', ...dirs, '--keep', $('dd-keep').value];
   if(apply) args.push('--apply'); else args.push('--dry-run');
   const trash = $('dd-trash').value.trim(); if(trash) args.push('--trash', trash);
-  const btnText = apply ? '正在执行清理…' : '正在扫描…';
   try{
-    $('dd-result').innerHTML = `<div class="empty">${btnText}</div>`;
+    $('dd-result').innerHTML = `<div class="empty">${apply?t('dedup.applying'):t('dedup.scanning')}</div>`;
     const out = await call('dedup',...args);
     const items = out.items || [];
-    const summary = apply ? `已执行 ${out.applied||0} 项，失败 ${out.failed||0} 项，释放 ${fmtSize(out.freed_bytes||0)}` : `共 ${items.length} 项操作建议（预演，未改动文件），可释放 ${fmtSize(out.freed_bytes||0)}`;
-    $('dd-summary').textContent = summary;
-    $('dd-result').innerHTML = items.length ? `<div style="max-height:52vh;overflow:auto"><table><thead><tr><th>动作</th><th>结果</th><th>说明</th></tr></thead><tbody>${
+    $('dd-summary').textContent = apply
+      ? t('dedup.sumApply',{n:out.applied||0, f:out.failed||0, size:fmtSize(out.freed_bytes||0)})
+      : t('dedup.sumDry',{n:items.length, size:fmtSize(out.freed_bytes||0)});
+    $('dd-result').innerHTML = items.length ? `<div style="max-height:52vh;overflow:auto"><table><thead><tr><th>${t('dedup.col.action')}</th><th>${t('dedup.col.result')}</th><th>${t('dedup.col.note')}</th></tr></thead><tbody>${
       items.map(it => {
-        let action = it.action && it.action.Link ? '<span class="badge v">硬链接到真身</span>' : '<span class="badge a">移入回收站</span>';
-        return `<tr><td>${action}</td><td>${it.ok?'<span class="badge g">成功</span>':'<span class="badge r">失败</span>'}</td><td class="mono">${esc(it.message||'')}</td></tr>`;
+        const action = it.action && it.action.Link ? `<span class="badge v">${t('dedup.linkTag')}</span>` : `<span class="badge a">${t('dedup.trashTag')}</span>`;
+        return `<tr><td>${action}</td><td>${it.ok?`<span class="badge g">${t('dedup.ok')}</span>`:`<span class="badge r">${t('dedup.fail')}</span>`}</td><td class="mono">${esc(it.message||'')}</td></tr>`;
       }).join('')
-    }</tbody></table></div>` : '<div class="empty">没有需要处理的文件 🎉</div>';
-    toast(apply ? '清理完成' : '预演完成', 'ok');
+    }</tbody></table></div>` : `<div class="empty">${t('dedup.none')}</div>`;
+    toast(apply ? t('dedup.applyDone') : t('dedup.dryDone'), 'ok');
   }catch(e){ $('dd-result').innerHTML = `<div class="empty">${esc(e.message)}</div>`; toast(e.message,'err'); }
 };
 
@@ -952,42 +1271,40 @@ async function loadPolicy(){
   $('pol-ban').value = p.ban_below;
   $('pol-init').value = p.initial_trust;
   for(const k of ['max_blob_bytes','max_gossip_bytes','max_attachment_bytes','max_sync_file_bytes','max_streams_per_peer','max_stream_opens_per_min']) $('lim-'+k).value = p.limits[k];
-  // 信任账本
-  const t = out.trust || {};
-  const keys = Object.keys(t);
-  $('trust-table').innerHTML = keys.length ? `<table><thead><tr><th>节点</th><th>信任分</th><th>最近奖惩</th></tr></thead><tbody>${
-    keys.map(k => { const r = t[k]; const last = (r.history||[]).slice(-1)[0]; return `<tr><td class="mono" title="${esc(k)}">${esc(short(k))}</td><td><b style="color:${r.score>=0?'var(--green)':'var(--red)'}">${r.score}</b></td><td class="sm muted">${last?esc(`${last.delta>0?'+':''}${last.delta} ${last.reason} (${fmtTs(last.ts_ms)})`):'–'}</td></tr>`; }).join('')
-  }</tbody></table>` : '<div class="empty">暂无奖惩记录</div>';
-  // 封禁
+  const tr = out.trust || {};
+  const keys = Object.keys(tr);
+  $('trust-table').innerHTML = keys.length ? `<table><thead><tr><th>${t('policy.col.peer')}</th><th>${t('policy.col.score')}</th><th>${t('policy.col.last')}</th></tr></thead><tbody>${
+    keys.map(k => { const r = tr[k]; const last = (r.history||[]).slice(-1)[0]; return `<tr><td class="mono" title="${esc(k)}">${esc(short(k))}</td><td><b style="color:${r.score>=0?'var(--green)':'var(--red)'}">${r.score}</b></td><td class="sm muted">${last?esc(`${last.delta>0?'+':''}${last.delta} ${last.reason} (${fmtTs(last.ts_ms)})`):'–'}</td></tr>`; }).join('')
+  }</tbody></table>` : `<div class="empty">${t('policy.trustEmpty')}</div>`;
   const bl = p.blocked_peers || [];
-  $('blocked-list').innerHTML = bl.length ? `<table><thead><tr><th>已封禁节点</th><th></th></tr></thead><tbody>${
-    bl.map(x => `<tr><td class="mono">${esc(x)}</td><td><button class="sm" onclick="unblockPeer(decodeURIComponent('${q(x)}'))">解除</button></td></tr>`).join('')
-  }</tbody></table>` : '<div class="empty">没有被封禁的节点</div>';
+  $('blocked-list').innerHTML = bl.length ? `<table><thead><tr><th>${t('policy.col.blocked')}</th><th></th></tr></thead><tbody>${
+    bl.map(x => `<tr><td class="mono">${esc(x)}</td><td><button class="sm" onclick="unblockPeer(decodeURIComponent('${q(x)}'))">${t('policy.unblock')}</button></td></tr>`).join('')
+  }</tbody></table>` : `<div class="empty">${t('policy.blockedEmpty')}</div>`;
 }
 window.savePolicy = async () => {
   const wl = Array.from(document.querySelectorAll('.pol-wl:checked')).map(e => e.value);
-  if(!wl.length){ toast('白名单至少保留一个子模块','err'); return; }
+  if(!wl.length){ toast(t('policy.wlMin'),'err'); return; }
   try{
     await ipc({cmd:'policy_set', allowed_plugins: wl, allow_plugin_distribution: $('pol-dist').checked, accept_inbound_streams: $('pol-streams').checked,
       min_trust_for_plugin_distribution: Number($('pol-minTrust').value), ban_below: Number($('pol-ban').value), initial_trust: Number($('pol-init').value)});
-    toast('基础策略已保存并生效','ok'); await loadPolicy(); await refreshPlugins(); await refreshStatus();
+    toast(t('policy.saved'),'ok'); await loadPolicy(); await refreshPlugins(); await refreshStatus();
   }catch(e){ toast(e.message,'err'); }
 };
 window.saveLimits = async () => {
   const limits = {};
   for(const k of ['max_blob_bytes','max_gossip_bytes','max_attachment_bytes','max_sync_file_bytes','max_streams_per_peer','max_stream_opens_per_min']) limits[k] = Number($('lim-'+k).value);
-  try{ await ipc({cmd:'policy_set', limits}); toast('资源限额已保存并生效','ok'); await loadPolicy(); }catch(e){ toast(e.message,'err'); }
+  try{ await ipc({cmd:'policy_set', limits}); toast(t('policy.limitsSaved'),'ok'); await loadPolicy(); }catch(e){ toast(e.message,'err'); }
 };
 window.trustAdjust = async () => {
-  const peer = $('tr-peer').value.trim(); const delta = Number($('tr-delta').value); const reason = $('tr-reason').value.trim() || '人工调整';
-  if(!peer || !delta){ toast('需要节点 ID 与非零分值','err'); return; }
-  try{ await ipc({cmd:'policy_trust', peer, delta, reason}); toast('信任分已调整','ok'); await loadPolicy(); }catch(e){ toast(e.message,'err'); }
+  const peer = $('tr-peer').value.trim(); const delta = Number($('tr-delta').value); const reason = $('tr-reason').value.trim() || t('reason.default');
+  if(!peer || !delta){ toast(t('policy.needId'),'err'); return; }
+  try{ await ipc({cmd:'policy_trust', peer, delta, reason}); toast(t('policy.adjusted'),'ok'); await loadPolicy(); }catch(e){ toast(e.message,'err'); }
 };
 window.blockPeer = async () => {
-  const peer = $('blk-peer').value.trim(); if(!peer){ toast('请填写节点 ID','err'); return; }
-  try{ await ipc({cmd:'policy_block', peer}); $('blk-peer').value=''; toast('已封禁','ok'); await loadPolicy(); }catch(e){ toast(e.message,'err'); }
+  const peer = $('blk-peer').value.trim(); if(!peer){ toast(t('policy.needPeer'),'err'); return; }
+  try{ await ipc({cmd:'policy_block', peer}); $('blk-peer').value=''; toast(t('policy.blockedToast'),'ok'); await loadPolicy(); }catch(e){ toast(e.message,'err'); }
 };
-window.unblockPeer = async (peer) => { try{ await ipc({cmd:'policy_unblock', peer}); toast('已解除封禁','ok'); await loadPolicy(); }catch(e){ toast(e.message,'err'); } };
+window.unblockPeer = async (peer) => { try{ await ipc({cmd:'policy_unblock', peer}); toast(t('policy.unblockedToast'),'ok'); await loadPolicy(); }catch(e){ toast(e.message,'err'); } };
 
 /* ---------------- 节点参数 ---------------- */
 async function loadConfig(){
@@ -1000,13 +1317,13 @@ async function loadConfig(){
   $('cfg-note').textContent = '';
   const s = state.status || {};
   $('cfg-info').innerHTML = `
-    <div class="k">节点 ID</div><div class="mono">${esc(s.node_id||'–')}</div>
-    <div class="k">数据目录</div><div class="mono">${esc(out.data_dir)}</div>
-    <div class="k">配置文件</div><div class="mono">${esc(out.config_path)}</div>
-    <div class="k">实际 ALPN</div><div class="mono">${esc(out.alpn)}</div>
-    <div class="k">运行时长</div><div>${s.uptime_s??'–'} 秒</div>
-    <div class="k">网络模式</div><div>${s.use_relay?'公共 relay + 地址发现':'仅直连（无 relay）'}</div>
-    <div class="k">已加载子模块</div><div>${esc((s.plugins||[]).map(p=>p.name).join(', ')||'无')}</div>`;
+    <div class="k">${t('cfg.info.node')}</div><div class="mono">${esc(s.node_id||'–')}</div>
+    <div class="k">${t('cfg.info.dir')}</div><div class="mono">${esc(out.data_dir)}</div>
+    <div class="k">${t('cfg.info.file')}</div><div class="mono">${esc(out.config_path)}</div>
+    <div class="k">${t('cfg.info.alpn')}</div><div class="mono">${esc(out.alpn)}</div>
+    <div class="k">${t('cfg.info.uptime')}</div><div>${t('cfg.info.uptimeV',{n:s.uptime_s??'–'})}</div>
+    <div class="k">${t('cfg.info.mode')}</div><div>${s.use_relay?t('cfg.info.modeRelay'):t('cfg.info.modeDirect')}</div>
+    <div class="k">${t('cfg.info.plugins')}</div><div>${esc((s.plugins||[]).map(p=>p.name).join(', ')||t('top.none'))}</div>`;
 }
 window.saveConfig = async () => {
   const body = {
@@ -1016,20 +1333,21 @@ window.saveConfig = async () => {
   };
   try{
     const out = await ipc(body);
-    $('cfg-note').textContent = out.note || '已保存';
-    toast(out.restart_required ? '已保存；部分参数重启守护进程后生效' : '节点参数已保存', 'ok');
+    $('cfg-note').textContent = out.note ? (out.restart_required ? t('plugin.note.restart') : t('cfg.note')) : t('cfg.note');
+    toast(out.restart_required ? t('cfg.savedRestart') : t('cfg.saved'), 'ok');
     await loadConfig();
   }catch(e){ toast(e.message,'err'); }
 };
 
 /* ---------------- 启动 ---------------- */
 async function refreshAll(){
-  try{ await refreshStatus(); await refreshPlugins(); if(state.view==='dash') await loadPeers(); else await loadView(state.view); toast('已刷新'); }catch(e){ toast(e.message,'err'); }
+  try{ await refreshStatus(); await refreshPlugins(); if(state.view==='dash') await loadPeers(); else await loadView(state.view); toast(t('toast.refreshed')); }catch(e){ toast(e.message,'err'); }
 }
 window.refreshAll = refreshAll;
 
 (function init(){
-  if(!TOKEN){ toast('缺少访问令牌：请用控制台启动时打印的完整地址（含 ?token=）打开', 'err'); }
+  applyI18n();
+  if(!TOKEN){ toast(t('toast.unauthorized'), 'err'); }
   refreshAll().catch(e => toast(e.message,'err'));
   connectEvents();
   setInterval(() => { if(!document.hidden) refreshStatus().catch(()=>{}); }, 5000);

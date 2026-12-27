@@ -17,6 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 const INDEX_HTML: &str = include_str!("web_ui.html");
+/// 公共页脚脚本：由 `site-links/sync.py` 从 `site-links/links.json` 生成（勿手改）。
+const FOOTER_JS: &str = include_str!("web_footer.js");
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -134,6 +136,9 @@ async fn handle_conn(stream: TcpStream, paths: Paths, token: String) -> std::io:
     match (method.as_str(), path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
             respond(&mut wr, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await
+        }
+        ("GET", "/footer.js") => {
+            respond(&mut wr, 200, "application/javascript; charset=utf-8", FOOTER_JS.as_bytes()).await
         }
         ("GET", "/favicon.ico") => respond(&mut wr, 204, "image/x-icon", b"").await,
         ("GET", "/api/health") => {
