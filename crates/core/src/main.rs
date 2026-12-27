@@ -76,6 +76,9 @@ enum Cmd {
         /// 启用/停用优质节点与缓存推送（true/false）
         #[arg(long)]
         enabled: Option<bool>,
+        /// 成为优质节点的最低信任分（默认 0，负信任分节点不能成为优质节点）
+        #[arg(long)]
+        min_trust: Option<i64>,
     },
     /// 主程序独立升级（校验信息取自 GitHub 发布版本 checksums.json；可选 Ed25519 签名）
     Upgrade {
@@ -410,8 +413,8 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
                 print_resp(resp)
             }
         },
-        Cmd::Quality { json: as_json, min_score, force_quality, enabled } => {
-            if min_score.is_some() || force_quality.is_some() || enabled.is_some() {
+        Cmd::Quality { json: as_json, min_score, force_quality, enabled, min_trust } => {
+            if min_score.is_some() || force_quality.is_some() || enabled.is_some() || min_trust.is_some() {
                 ipc::ensure_daemon(&paths).await?;
                 let mut req = json!({"id": 1, "cmd": "quality_set"});
                 if let Some(n) = min_score {
@@ -422,6 +425,9 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
                 }
                 if let Some(b) = enabled {
                     req["enabled"] = json!(b);
+                }
+                if let Some(n) = min_trust {
+                    req["min_trust"] = json!(n);
                 }
                 let resp = ipc::request(&paths, req).await?;
                 print_resp(resp)?;
@@ -605,7 +611,7 @@ fn print_status(out: &Value) {
 fn print_quality(out: &Value) {
     let me = out.get("node_id").and_then(Value::as_str).unwrap_or("-");
     println!("本节点    : {me}");
-    println!("优质节点  : {}（评分 {} / 门槛 {}，强制: {}）", if out["is_quality"].as_bool() == Some(true) { "是" } else { "否" }, out["score"], out["min_score"], if out["force_quality"].as_bool() == Some(true) { "是" } else { "否" });
+    println!("优质节点  : {}（评分 {} / 门槛 {}，信任门槛 {}，强制: {}）", if out["is_quality"].as_bool() == Some(true) { "是" } else { "否" }, out["score"], out["min_score"], out["min_trust"], if out["force_quality"].as_bool() == Some(true) { "是" } else { "否" });
     let q = &out["self"];
     println!("指标      : 资历 {} 秒，会话 {} 秒，空闲存储 {:.1} GB / {:.1} GB，下载吞吐 {} kbps，缓存频道 {}，信任分 {}", q["uptime_s"], q["session_s"], q["free_bytes"].as_u64().unwrap_or(0) as f64 / 1e9, q["total_bytes"].as_u64().unwrap_or(0) as f64 / 1e9, q["bw_kbps"], q["channels_cached"], out["trust"]);
     if let Some(r) = out.get("latest_release").filter(|r| !r.is_null()) {

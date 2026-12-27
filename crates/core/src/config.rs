@@ -141,6 +141,12 @@ pub struct QualityConfig {
     /// 强制把本节点标记为优质节点（局域网/演示/测试用）。
     #[serde(default)]
     pub force_quality: bool,
+    /// 成为优质节点的最低信任分（策略库奖惩账本，默认 0：负信任分节点不能成为优质节点）。
+    #[serde(default)]
+    pub min_trust: i32,
+    /// 成为优质节点所需的最短在线资历（秒，默认 3600 = 1 小时；新节点不能立刻充当优质节点）。
+    #[serde(default = "default_min_uptime")]
+    pub min_uptime_s: u64,
     /// 质量公告与节点目录广播间隔（秒）。
     #[serde(default = "default_quality_interval")]
     pub announce_interval_s: u64,
@@ -154,6 +160,9 @@ pub struct QualityConfig {
 
 fn default_quality_min_score() -> u32 {
     600
+}
+fn default_min_uptime() -> u64 {
+    3600
 }
 fn default_quality_interval() -> u64 {
     10
@@ -171,6 +180,8 @@ impl Default for QualityConfig {
             enabled: true,
             min_score: default_quality_min_score(),
             force_quality: false,
+            min_trust: 0,
+            min_uptime_s: default_min_uptime(),
             announce_interval_s: default_quality_interval(),
             max_directory_entries: default_directory_entries(),
             release_check_interval_s: default_release_interval(),

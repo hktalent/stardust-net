@@ -197,3 +197,14 @@ stardust --data-dir /tmp/sd-demo web --listen 127.0.0.1:9471 --no-open --token <
 | q08 | Re-entrant quality mutex in `status_view` froze IPC (regression) | compute routing before locking; `peers` / `status` / `quality_status` IPC verified | ✅ Fixed & verified |
 
 Reproduce: `STARDUST_UPDATE_CHECK=0 bash scripts/e2e_smoke.sh target/release/stardust`
+
+## Design-review follow-up (round 2)
+
+| ID | Gap found | Fix | Verification |
+| --- | --- | --- | --- |
+| d01 | A fresh node counted its own RTT as 0 ms (240 free points), so any new node cleared the 600 threshold | Self score now uses the "unknown RTT" baseline; added `min_uptime_s` (default 3600 s) seniority gate | `quality::tests::trust_floor_blocks_negative_trust_quality_claims` ✅ |
+| d02 | A node with negative trust could still claim quality status | Added `min_trust` (default 0); single `is_quality_with_trust(score, trust, uptime_s, cfg)`; adjustable via `--min-trust` CLI and `quality_set` | same ✅ |
+| d03 | `quality.json` directory grew without bound and kept stale entries | `prune_directory`: 10-minute TTL, keeps quality → score → recency, hard cap 128 / `max_dir×4`, run on insert and before save | `quality::tests::prune_directory_drops_stale_and_bounds_size` ✅ |
+| d04 | Any node could send a `dir` message and poison the directory | `dir` accepted only from a known quality peer or matching a local `dir_req` nonce (60 s); entries normalized (score/version/platform) | e2e step 7 directory push still passes ✅ |
+| d05 | A submodule update that fails to load left the submodule bricked | `plugin_load` backs up the library and manifest before updating and restores + reloads on failure (`rolled_back: true`) | `cargo check` + code-path review ✅ |
+| d06 | Console had no UI for quality node / directory / core upgrade | New "Quality & Upgrade" view (thresholds, directory table, peer quality table, release info, check/apply buttons), bilingual | Temp node: `/` HTML contains `view-net`; `quality_status`/`directory`/`release_info`/`quality_set(min_trust)` RPC all answered ✅ |

@@ -227,6 +227,14 @@ impl RuntimeHandle {
                 // 启动时不检查更新；只有用户点击「加载」时才并发查询 sdn / GitHub / P2P，
                 // 选择最新版本，校验（BLAKE3）后安装，再加载。更新失败自动回退本地版本。
                 let mut update = Value::Null;
+                // 回滚点：更新前备份当前动态库与 manifest.json；新版本安装后若无法加载，则恢复旧版本（防「更新变砖」）
+                let plugins_dir = self.shared.paths.plugins_dir();
+                let lib_dest = plugins_dir.join(plugins::lib_file_name(&name));
+                let lib_backup = plugins_dir.join(format!(".rollback-{}", plugins::lib_file_name(&name)));
+                let manifest_path = self.shared.paths.plugin_manifest();
+                let manifest_backup = plugins_dir.join(".rollback-manifest.json");
+                let had_lib = if lib_dest.exists() { std::fs::copy(&lib_dest, &lib_backup).is_ok() } else { false };
+                let had_manifest = if manifest_path.exists() { std::fs::copy(&manifest_path, &manifest_backup).is_ok() } else { false };
                 if cfg.plugin_update_on_load && crate::plugin_update::enabled() {
                     // 已加载的先卸载：释放旧动态库（Windows 需先卸载才能替换文件），随后统一加载
                     if self.plugins.has(&name).await {
@@ -235,8 +243,11 @@ impl RuntimeHandle {
                     }
                     update = crate::plugin_update::check_and_update(&self.shared, &self.hub, &self.plugins, &name).await;
                 }
+                let updated = update.get("updated").and_then(Value::as_bool) == Some(true);
                 match self.plugins.load(&name).await {
                     Ok(mut v) => {
+                        let _ = std::fs::remove_file(&lib_backup);
+                        let _ = std::fs::remove_file(&manifest_backup);
                         if let Some(obj) = v.as_object_mut() {
                             obj.insert("update".to_string(), update);
                         }
@@ -247,7 +258,36 @@ impl RuntimeHandle {
                         }
                         json!({"ok": true, "output": v})
                     }
-                    Err(e) => json!({"ok": false, "error": e, "update": update}),
+                    Err(e) => {
+                        // 更新后的新版本加载失败：回滚到旧动态库 + 旧 manifest 并重新加载
+                        if updated && had_lib {
+                            crate::log_line("warn", &format!("子程序 {name} 更新后加载失败（{e}），回滚到旧版本"));
+                            let restored = std::fs::copy(&lib_backup, &lib_dest).is_ok();
+                            if had_manifest {
+                                let _ = std::fs::copy(&manifest_backup, &manifest_path);
+                            }
+                            let _ = std::fs::remove_file(&lib_backup);
+                            let _ = std::fs::remove_file(&manifest_backup);
+                            if restored {
+                                if let Ok(mut v) = self.plugins.load(&name).await {
+                                    if let Some(obj) = v.as_object_mut() {
+                                        obj.insert("rolled_back".to_string(), json!(true));
+                                        obj.insert("rollback_reason".to_string(), json!(e));
+                                        obj.insert("update".to_string(), update);
+                                    }
+                                    if !cfg.enabled_plugins.contains(&name) {
+                                        cfg.enabled_plugins.push(name.clone());
+                                        let _ = cfg.save(&cfg_path);
+                                    }
+                                    return json!({"ok": true, "output": v, "rolled_back": true});
+                                }
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&lib_backup);
+                            let _ = std::fs::remove_file(&manifest_backup);
+                        }
+                        json!({"ok": false, "error": e, "update": update})
+                    }
                 }
             }
             "plugin_check_update" => {
@@ -543,6 +583,12 @@ impl RuntimeHandle {
                 }
                 if let Some(b) = req.get("force_quality").and_then(Value::as_bool) {
                     cfg.quality.force_quality = b;
+                }
+                if let Some(n) = req.get("min_trust").and_then(Value::as_i64) {
+                    cfg.quality.min_trust = (n as i32).clamp(-100, 100);
+                }
+                if let Some(n) = req.get("min_uptime_s").and_then(Value::as_u64) {
+                    cfg.quality.min_uptime_s = n.min(30 * 86400);
                 }
                 if let Some(n) = req.get("min_score").and_then(Value::as_u64) {
                     if n > 1000 {

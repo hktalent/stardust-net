@@ -274,7 +274,7 @@ stardust upgrade sign checksums.json --key <私钥文件> [--out checksums.json.
 
 ### 5.6 优质节点：评分、路由、目录与版本推送
 
-**定义**：每个节点按 5 项可测指标计算 0–1000 的综合分；`score >= min_score`（默认 600，见 `config.json → quality.min_score`）或开启 `force_quality` 即为**优质节点**。
+**定义**：每个节点按 5 项可测指标计算 0–1000 的综合分；需**同时满足** `score >= min_score`（默认 600）、`trust >= min_trust`（默认 0，被惩罚到负信任分的节点不能成为优质节点）、`uptime >= min_uptime_s`（默认 3600 秒，新上线节点不能立刻充当优质节点）才是**优质节点**；`force_quality` 可整体覆盖以上门槛（仅内网/演示/测试）。本节点自身的 RTT 不按 0 ms 计满分（自测无意义，否则新节点白拿 240 分），与对等节点一样按「未知」保底。门槛都在 `config.json → quality`，可在控制台「优质节点与升级」页修改，或用 `stardust quality --min-score/--min-trust`。
 
 | 指标 | 满分 | 测量方式 |
 | --- | --- | --- |
@@ -289,6 +289,12 @@ stardust upgrade sign checksums.json --key <私钥文件> [--out checksums.json.
 - **最新主程序版本**：缓存最新的主程序发布信息（版本/tag/sha256/blake3/下载地址），随目录一起推送，并在发现主题上 gossip `release` 更新。
 - **路由**：gossip bootstrap、blob 提供方与子程序分发查询通过 `Shared::known_peer_ids()` 优先选择优质节点（分数高者在前）；发现主题协议包括 `quality`（周期公告）、`ping`/`pong`（测 RTT）、`dir_req`/`dir`（拉取/推送目录）、`release`。
 - **公开频道缓存（social 子模块）**：优质节点持久化公开频道条目（15 分钟 TTL、最多 200 条）并推送给新上线节点；任何节点收到 `cache_req` 都会回自己的缓存，并回送对端没有的 `cache_diff` 做信息交换，因此即使原频道创建者下线，频道信息仍然可发现。
+
+**防滥用加固**
+- **目录防投毒**：只接受（a）已知优质节点的 `dir` 推送，或（b）携带本机 60 秒内发出的 `dir_req` nonce 的回复；`ticket.id` 与 `node_id` 不一致、ID 非法或分数越界的条目直接丢弃。
+- **持久化有界**：每次写入和保存前都裁剪目录 —— 超过 10 分钟的条目删除，其余按「优质优先 → 分数高 → 最近活跃」保留（硬上限 `max(max_directory_entries×4, 128)`），`quality.json` 不会无限增长。
+- **自述指标**：`quote` 中的在线时长/磁盘/吞吐为节点自述，评分时与本地实测 RTT、本地信任账本及上述确定性门槛结合；路由只是优先选择优质节点，策略判断永不采信对端自报的优质标记。
+- **控制台**：新增「优质节点与升级」页（`view-net`），展示综合分 / 信任分 / 资历 / 磁盘 / 缓存频道数，可修改门槛，列出活跃节点目录与对等节点质量表，显示缓存的发布版本，并提供「检查更新」「下载并升级主程序」按钮。
 
 **命令**
 ```bash
@@ -315,6 +321,7 @@ stardust quality --json                  # 原始快照（控制台使用）
 - **双重校验**：下载产物必须匹配清单中的 `blake3`；清单条目受信任后再以 `sha256` + `blake3` + 大小复核一次才安装。sdn/P2P 描述符自带的校验和**不**单独采信。
 - **可选 Ed25519 签名**：`scripts/release.sh --sign` 会生成 `checksums.json.sig`（对清单原始字节的十六进制签名）。一旦固定公钥（`crates/core/src/upgrade.rs` 的 `RELEASE_PUBKEY_HEX` 或环境变量 `STARDUST_UPDATE_PUBKEY`），签名无效即拒绝更新。
 - **失败策略**：清单缺失、版本不符、产物不在清单中、哈希不匹配、签名无效 ⇒ 一律拒绝更新，本地程序不被替换。
+- **子程序回滚**：更新子程序前先把当前动态库与 `manifest.json` 备份到一旁；若新版本加载失败，自动恢复旧动态库 + 旧 manifest 并重新加载（返回 `rolled_back: true`），坏版本不会把子程序「更新变砖」。
 - **环境变量覆盖**（镜像/测试用，回环 `http://` 仅允许 `127.0.0.1`）：`STARDUST_UPDATE_CHECK=0` 关闭检查；`STARDUST_UPDATE_GITHUB_API`、`STARDUST_UPDATE_TRUST_URL`、`STARDUST_UPDATE_PUBKEY`。
 - **发布流程**：`scripts/release.sh [--version X.Y.Z] [--docker-linux] [--sign --key key.hex] [--add kind:name:platform=/path]` 构建主程序与子程序、暂存到 `dist/vX.Y.Z/`、生成 `checksums.json`（及 `.sig`）并打印 `gh release create` 命令；将暂存目录内全部文件上传到 GitHub Release 即可。
 

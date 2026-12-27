@@ -274,7 +274,7 @@ stardust upgrade sign checksums.json --key <file> [--out checksums.json.sig]   #
 
 ### 5.7 Quality nodes: scoring, routing, directory & version push
 
-**Definition.** Any node computes a 0–1000 quality score from five measurable signals; a node is a *quality node* when `score >= min_score` (default 600, configurable in `config.json → quality.min_score`) or when `force_quality` is enabled.
+**Definition.** Any node computes a 0–1000 quality score from five measurable signals; a node is a *quality node* when **all** of the following hold: `score >= min_score` (default 600), `trust >= min_trust` (default 0 — a node punished to negative trust cannot claim quality status), and `uptime >= min_uptime_s` (default 3600 s — a freshly started node cannot act as a quality node immediately). `force_quality` overrides all thresholds for LAN/demo/testing. A node's own RTT is never counted as 0 ms (self-measurement is meaningless and would give new nodes 240 free points); it uses the same "unknown" baseline as peers. All thresholds live in `config.json → quality` and can be changed from the console's *Quality & Upgrade* page or with `stardust quality --min-score/--min-trust`.
 
 | Signal | Max | How it is measured |
 | --- | --- | --- |
@@ -289,6 +289,12 @@ stardust upgrade sign checksums.json --key <file> [--out checksums.json.sig]   #
 - **Latest host version:** caches the newest core release info and pushes it together with the directory; also gossips `release` updates on the discovery topic.
 - **Routing:** gossip bootstrap, blob providers and submodule distribution queries prefer quality nodes (highest score first) through `Shared::known_peer_ids()`; the discovery topic protocol is `quality` (periodic announcement), `ping`/`pong` (RTT), `dir_req`/`dir` (directory pull/push) and `release`.
 - **Public channel cache (social submodule):** a quality node persists public channel entries (15-minute TTL, up to 200) and pushes them to nodes that come online; any node answers a `cache_req` with its cache and replies with a `cache_diff` containing entries the requester does not have, so channel knowledge survives the original channel creator going offline.
+
+**Anti-abuse hardening**
+- **Directory poisoning guard:** a `dir` message is accepted only if it comes from a peer already known to be a quality node, or carries the nonce of a `dir_req` this node sent within the last 60 s. Entries with mismatching `ticket.id / node_id`, malformed ids or out-of-range scores are dropped.
+- **Bounded persistence:** the cached directory is pruned on every insert and before every save — entries older than 10 minutes are removed and the rest are capped (quality first, then score, then recency; hard ceiling `max(max_directory_entries × 4, 128)`), so `quality.json` cannot grow without bound.
+- **Self-reported metrics:** uptime, disk and throughput in a `quote` are self-reported; the score therefore combines them with locally measured RTT, local trust ledger and the deterministic thresholds above, and routing only prefers quality nodes — it never trusts a peer's own quality flag for policy decisions.
+- **Console:** *Quality & Upgrade* page (`view-net`) shows score / trust / uptime / disk / cached channels, lets the operator edit the thresholds, lists the active-node directory and peer quality table, shows the cached release and provides *Check for updates* / *Download and upgrade core* buttons.
 
 **Commands**
 ```bash
@@ -315,6 +321,7 @@ Settings live in `config.json → quality`: `enabled`, `min_score`, `force_quali
 - **Double verification.** A downloaded binary must match the manifest's `blake3` (required) and, once the manifest entry is trusted, is re-checked with `sha256`, `blake3` and size before installation. Descriptor-provided hashes are never trusted on their own.
 - **Optional Ed25519 signature.** `checksums.json.sig` (hex Ed25519 over the exact manifest bytes) is produced by `scripts/release.sh --sign`. When a public key is pinned (`RELEASE_PUBKEY_HEX` in `crates/core/src/upgrade.rs` or `STARDUST_UPDATE_PUBKEY`), the manifest must carry a valid signature or the update is refused.
 - **Failure policy.** Missing manifest, wrong version, unknown artifact, hash mismatch or bad signature ⇒ update refused; the local binary is never replaced.
+- **Submodule rollback.** Before a submodule update, the current library and `manifest.json` are copied aside; if the newly installed version fails to load, the old library + manifest are restored and reloaded (`rolled_back: true`), so a bad release cannot brick a submodule.
 - **Environment overrides** (for mirrors / tests; loopback `http://` is only allowed on `127.0.0.1`): `STARDUST_UPDATE_CHECK=0` disables checks, `STARDUST_UPDATE_GITHUB_API`, `STARDUST_UPDATE_TRUST_URL`, `STARDUST_UPDATE_PUBKEY`.
 - **Publishing a release:** `scripts/release.sh [--version X.Y.Z] [--docker-linux] [--sign --key key.hex] [--add kind:name:platform=/path]` builds the host and submodule binaries, stages them in `dist/vX.Y.Z/`, writes `checksums.json` (+ `.sig`) and prints the `gh release create` command. Upload every file in the staging directory to the GitHub Release.
 

@@ -131,6 +131,8 @@ pub struct QualityState {
     pub last_self_announce_ms: u64,
     /// 本次会话是否已广播过 dir_req
     pub dir_req_sent: bool,
+    /// 本机发出的目录请求 nonce 与时间（只接受针对这些请求的 `dir` 回复，防止目录被随意投毒）
+    pub dir_nonces: Vec<(String, u64)>,
 }
 
 impl QualityState {
@@ -146,6 +148,7 @@ impl QualityState {
             first_seen_ms,
             last_self_announce_ms: 0,
             dir_req_sent: false,
+            dir_nonces: Vec::new(),
         }
     }
 }
@@ -212,6 +215,41 @@ pub fn is_quality(score: u32, cfg: &QualityConfig) -> bool {
     cfg.enabled && (cfg.force_quality || score >= cfg.min_score)
 }
 
+/// 完整的优质节点判定：
+/// - 综合分 `score >= min_score`（默认 600）；
+/// - 信任分 `trust >= min_trust`（默认 0）：被惩罚到负信任分的节点不能成为优质节点；
+/// - 在线资历 `uptime_s >= min_uptime_s`（默认 1 小时）：刚上线的新节点不能立刻充当优质节点。
+/// `force_quality` 可整体覆盖（仅用于内网/演示/测试）。
+pub fn is_quality_with_trust(score: u32, trust: i32, uptime_s: u64, cfg: &QualityConfig) -> bool {
+    if !cfg.enabled {
+        return false;
+    }
+    if cfg.force_quality {
+        return true;
+    }
+    score >= cfg.min_score && trust >= cfg.min_trust && uptime_s >= cfg.min_uptime_s
+}
+
+/// 目录条目 TTL（10 分钟无刷新即视为过期）。
+pub const DIRECTORY_TTL_MS: u64 = 600_000;
+
+/// 裁剪目录：去掉过期条目，并按「优质优先、分数高优先、最近活跃优先」保留最多 `cap` 条。
+pub fn prune_directory(st: &mut QualityState, cap: usize) {
+    let now = now_ms();
+    st.directory.retain(|_, e| e.last_seen_ms == 0 || now.saturating_sub(e.last_seen_ms) < DIRECTORY_TTL_MS);
+    let cap = cap.max(8);
+    if st.directory.len() > cap {
+        let mut items: Vec<(bool, u32, u64, String)> = st
+            .directory
+            .iter()
+            .map(|(id, e)| (e.quality, e.score, e.last_seen_ms, id.clone()))
+            .collect();
+        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
+        let keep: std::collections::HashSet<String> = items.into_iter().take(cap).map(|x| x.3).collect();
+        st.directory.retain(|id, _| keep.contains(id));
+    }
+}
+
 /// 当前数据目录所在文件系统的 (可用字节, 总字节)。无法获取时返回 (0, 0)。
 #[cfg(unix)]
 pub fn disk_space(path: &std::path::Path) -> (u64, u64) {
@@ -258,8 +296,9 @@ pub fn self_quote(shared: &Shared, plugins: Vec<String>) -> Quote {
 pub fn self_score(shared: &Shared, cfg: &QualityConfig, plugins: Vec<String>) -> (u32, bool, Quote) {
     let q = self_quote(shared, plugins);
     let trust = trust_of(shared, &shared.node_id());
-    let score = score_quote(&q, Some(0), trust);
-    (score, is_quality(score, cfg), q)
+    // 自己对自己的 RTT 没有意义（恒为 0），按未知处理，避免新节点靠 RTT 满分冒充优质节点
+    let score = score_quote(&q, None, trust);
+    (score, is_quality_with_trust(score, trust, q.uptime_s, cfg), q)
 }
 
 fn is_quality_node(shared: &Shared) -> bool {
@@ -269,7 +308,7 @@ fn is_quality_node(shared: &Shared) -> bool {
     }
     let q = self_quote(shared, Vec::new());
     let trust = trust_of(shared, &shared.node_id());
-    is_quality(score_quote(&q, None, trust), &cfg.quality)
+    is_quality_with_trust(score_quote(&q, None, trust), trust, q.uptime_s, &cfg.quality)
 }
 
 // ---------------------------------------------------------------------------
@@ -426,7 +465,7 @@ fn merge_peer_quote(shared: &Arc<Shared>, q: &Quote, measured_rtt: Option<u32>, 
     entry.quote = Some(q.clone());
     entry.rtt_ms = rtt;
     entry.score = score;
-    entry.quality = is_quality(score, &cfg.quality);
+    entry.quality = is_quality_with_trust(score, trust, q.uptime_s, &cfg.quality);
     entry.last_announce_ms = now;
     entry.last_seen_ms = now;
     let dir = DirectoryEntry {
@@ -453,6 +492,7 @@ fn merge_peer_quote(shared: &Arc<Shared>, q: &Quote, measured_rtt: Option<u32>, 
             st.directory.insert(from.to_string(), dir);
         }
     }
+    prune_directory(&mut st, 128);
     drop(st);
 }
 
@@ -523,7 +563,7 @@ pub async fn handle_gossip(shared: &Arc<Shared>, hub: &Arc<GossipHub>, from: &st
                 p.last_seen_ms = now_ms();
                 if let Some(q) = p.quote.clone() {
                     p.score = score_quote(&q, Some(rtt), trust);
-                    p.quality = is_quality(p.score, &cfg.quality);
+                    p.quality = is_quality_with_trust(p.score, trust, p.quote.as_ref().map(|q| q.uptime_s).unwrap_or(0), &cfg.quality);
                 }
             }
         }
@@ -543,15 +583,32 @@ pub async fn handle_gossip(shared: &Arc<Shared>, hub: &Arc<GossipHub>, from: &st
             if body.get("to").and_then(Value::as_str) != Some(me.as_str()) {
                 return;
             }
+            // 防目录投毒：只接受 (a) 已知优质节点的推送，或 (b) 与本机 dir_req nonce 匹配的回复（60 秒内有效）
+            let nonce = body.get("nonce").and_then(Value::as_str).unwrap_or("");
+            let now0 = now_ms();
+            let accepted = {
+                let mut st = shared.quality.lock().unwrap();
+                let from_quality = st.peers.get(from).map(|p| p.quality).unwrap_or(false);
+                let nonce_ok = !nonce.is_empty() && st.dir_nonces.iter().any(|(n, ts)| n == nonce && now0.saturating_sub(*ts) < 60_000);
+                st.dir_nonces.retain(|(_, ts)| now0.saturating_sub(*ts) < 60_000);
+                from_quality || nonce_ok
+            };
+            if !accepted {
+                return;
+            }
             let now = now_ms();
             let mut new_peers: Vec<iroh::EndpointId> = Vec::new();
             let mut new_quality: Vec<String> = Vec::new();
             if let Some(arr) = body.get("entries").and_then(Value::as_array) {
-                let cap = crate::config::NodeConfig::load(&shared.paths.config()).quality.max_directory_entries.max(8);
+                let qcfg = crate::config::NodeConfig::load(&shared.paths.config()).quality;
+                let cap = qcfg.max_directory_entries.max(8);
                 let mut st = shared.quality.lock().unwrap();
                 for v in arr.iter().take(cap) {
                     let Ok(mut e) = serde_json::from_value::<DirectoryEntry>(v.clone()) else { continue };
                     let Ok(id) = e.node_id.parse::<iroh::EndpointId>() else { continue };
+                    e.score = e.score.min(1000);
+                    e.version = e.version.take().map(|s| s.chars().take(32).collect());
+                    e.platform = e.platform.take().map(|s| s.chars().take(64).collect());
                     if e.node_id == me || (e.last_seen_ms > 0 && now.saturating_sub(e.last_seen_ms) > 600_000) {
                         continue;
                     }
@@ -603,6 +660,7 @@ pub async fn handle_gossip(shared: &Arc<Shared>, hub: &Arc<GossipHub>, from: &st
                         }
                     }
                 }
+                prune_directory(&mut st, cap.saturating_mul(4).max(128));
             }
             peers_dirty.store(true, Ordering::Relaxed);
             for id in new_peers {
@@ -675,7 +733,14 @@ pub async fn request_directory(shared: &Arc<Shared>, hub: &Arc<GossipHub>) {
     if already {
         return;
     }
-    let _ = hub.send(&discovery_topic(), &json!({"t": "dir_req", "nonce": crate::util::random_hex(8)})).await;
+    let nonce = crate::util::random_hex(8);
+    {
+        let mut st = shared.quality.lock().unwrap();
+        let now = now_ms();
+        st.dir_nonces.retain(|(_, ts)| now.saturating_sub(*ts) < 60_000);
+        st.dir_nonces.push((nonce.clone(), now));
+    }
+    let _ = hub.send(&discovery_topic(), &json!({"t": "dir_req", "nonce": nonce})).await;
 }
 
 /// 周期任务：广播质量公告、给没有 RTT 的在线节点测速。
@@ -702,7 +767,8 @@ pub async fn tick(shared: &Arc<Shared>, hub: &Arc<GossipHub>) {
 
 /// 持久化 quality.json（first_seen / directory / latest_release）。
 pub fn save(shared: &Shared) {
-    let st = shared.quality.lock().unwrap();
+    let mut st = shared.quality.lock().unwrap();
+    prune_directory(&mut st, 128);
     let p = QualityPersist { first_seen_ms: st.first_seen_ms, directory: st.directory.clone(), latest_release: st.latest_release.clone() };
     drop(st);
     let _ = save_json(&shared.paths.quality_file(), &p);
@@ -713,7 +779,7 @@ pub fn status_view(shared: &Shared) -> Value {
     let cfg = crate::config::NodeConfig::load(&shared.paths.config());
     let q = self_quote(shared, shared.loaded_plugin_names());
     let trust = trust_of(shared, &shared.node_id());
-    let score = score_quote(&q, Some(0), trust);
+    let score = score_quote(&q, None, trust);
     // 注意：quality_peer_ids 会再次加 quality 锁，必须在持有 st 之前计算（std::sync::Mutex 不可重入）
     let routing: Vec<String> = quality_peer_ids(shared).iter().map(|id| id.to_string()).collect();
     let st = shared.quality.lock().unwrap();
@@ -738,11 +804,13 @@ pub fn status_view(shared: &Shared) -> Value {
     peers.sort_by(|a, b| b["score"].as_u64().cmp(&a["score"].as_u64()));
     json!({
         "enabled": cfg.quality.enabled,
+        "min_trust": cfg.quality.min_trust,
         "node_id": shared.node_id(),
         "score": score,
         "min_score": cfg.quality.min_score,
         "force_quality": cfg.quality.force_quality,
-        "is_quality": is_quality(score, &cfg.quality),
+        "min_uptime_s": cfg.quality.min_uptime_s,
+        "is_quality": is_quality_with_trust(score, trust, q.uptime_s, &cfg.quality),
         "self": q,
         "trust": trust,
         "peers": peers,
@@ -801,6 +869,51 @@ mod tests {
         assert!(is_quality(0, &cfg));
         cfg.enabled = false;
         assert!(!is_quality(1000, &cfg));
+    }
+
+    #[test]
+    fn trust_floor_blocks_negative_trust_quality_claims() {
+        let mut cfg = QualityConfig::default();
+        assert_eq!(cfg.min_trust, 0);
+        // 分数达标但信任分为负 → 不是优质节点
+        assert_eq!(cfg.min_uptime_s, 3600);
+        assert!(is_quality_with_trust(900, 0, 7200, &cfg));
+        assert!(!is_quality_with_trust(900, -1, 7200, &cfg));
+        assert!(!is_quality_with_trust(900, -100, 7200, &cfg));
+        // 新节点（在线资历不足 1 小时）即使分数够也不能成为优质节点
+        assert!(!is_quality_with_trust(900, 100, 60, &cfg));
+        assert!(!is_quality_with_trust(900, 100, 3599, &cfg));
+        // force_quality 可覆盖全部门槛（用于内网/演示）
+        cfg.force_quality = true;
+        assert!(is_quality_with_trust(10, -100, 0, &cfg));
+        cfg.force_quality = false;
+        cfg.enabled = false;
+        assert!(!is_quality_with_trust(1000, 100, 7200, &cfg));
+    }
+
+    #[test]
+    fn prune_directory_drops_stale_and_bounds_size() {
+        let now = now_ms();
+        let mut st = QualityState::default();
+        for i in 0..200u32 {
+            st.directory.insert(format!("fresh-{i}"), DirectoryEntry { node_id: format!("fresh-{i}"), score: i, quality: i % 2 == 0, last_seen_ms: now, ..Default::default() });
+        }
+        st.directory.insert("stale".into(), DirectoryEntry { node_id: "stale".into(), score: 1000, quality: true, last_seen_ms: now.saturating_sub(DIRECTORY_TTL_MS + 1000), ..Default::default() });
+        prune_directory(&mut st, 32);
+        assert!(!st.directory.contains_key("stale"));
+        assert_eq!(st.directory.len(), 32);
+        // 保留的是优质优先 + 分数高优先
+        assert!(st.directory.contains_key("fresh-198"));
+        assert!(st.directory.contains_key("fresh-196"));
+        assert!(!st.directory.contains_key("fresh-199")); // 非优质节点排在优质节点之后
+        assert!(!st.directory.contains_key("fresh-1"));
+        // 极小上限也被钳制到至少 8 条
+        let mut small = QualityState::default();
+        for i in 0..20u32 {
+            small.directory.insert(format!("n{i}"), DirectoryEntry { node_id: format!("n{i}"), last_seen_ms: now, ..Default::default() });
+        }
+        prune_directory(&mut small, 1);
+        assert_eq!(small.directory.len(), 8);
     }
 
     #[test]

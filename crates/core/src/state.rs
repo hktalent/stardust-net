@@ -461,12 +461,13 @@ pub fn host_call(ctx: &HostCtx, req: &Value) -> Value {
             let cfg = crate::config::NodeConfig::load(&s.paths.config());
             let q = crate::quality::self_quote(s, s.loaded_plugin_names());
             let trust = crate::quality::trust_of(s, &s.node_id());
-            let score = crate::quality::score_quote(&q, Some(0), trust);
+            let score = crate::quality::score_quote(&q, None, trust);
             ok(json!({
                 "enabled": cfg.quality.enabled,
-                "is_quality": crate::quality::is_quality(score, &cfg.quality),
+                "is_quality": crate::quality::is_quality_with_trust(score, trust, q.uptime_s, &cfg.quality),
                 "score": score,
                 "min_score": cfg.quality.min_score,
+                "min_uptime_s": cfg.quality.min_uptime_s,
             }))
         }
         "quality_peers" => match ctx.shared() {

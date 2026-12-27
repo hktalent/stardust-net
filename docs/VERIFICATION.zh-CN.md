@@ -197,3 +197,14 @@ stardust --data-dir /tmp/sd-demo web --listen 127.0.0.1:9471 --no-open --token <
 | q08 | 状态/质量查询在持锁下重入导致 IPC 卡死（缺陷回归） | `status_view` 先算 routing 再加锁；`peers`/`status`/`quality_status` IPC 实测返回 | ✅ 已修复并验证 |
 
 复现：`STARDUST_UPDATE_CHECK=0 bash scripts/e2e_smoke.sh target/release/stardust`
+
+## 设计审查补全（第二轮）
+
+| 编号 | 缺口 | 补全 | 验证 |
+| --- | --- | --- | --- |
+| d01 | 新节点 RTT 自测取 0 白拿 240 分，任何新节点都过 600 分门槛 | 自评分改用「未知 RTT」保底；新增 `min_uptime_s`（默认 3600 s）资历门槛 | `quality::tests::trust_floor_blocks_negative_trust_quality_claims` ✅ |
+| d02 | 负信任分节点仍可自称优质节点 | 新增 `min_trust`（默认 0）门槛，`is_quality_with_trust(score, trust, uptime_s, cfg)` 统一判定；`--min-trust` CLI 与 `quality_set` 可调 | 同上 ✅ |
+| d03 | `quality.json` 目录无上限增长、陈旧条目不清 | `prune_directory`：TTL 10 分钟，按优质/分数/活跃度保留，硬上限 128/`max_dir×4`，插入与保存前均裁剪 | `quality::tests::prune_directory_drops_stale_and_bounds_size` ✅ |
+| d04 | 任意节点可发 `dir` 投毒目录 | `dir` 仅接受已知优质节点或匹配本机 `dir_req` nonce（60 s）；条目做 score/version/platform 规范化 | e2e 第 7 步目录仍通过 ✅ |
+| d05 | 子程序更新后加载失败无回滚 | `plugin_load` 更新前备份动态库与 manifest，加载失败自动恢复并重载（`rolled_back: true`） | `cargo check` + 代码路径审查 ✅ |
+| d06 | 控制台缺少优质节点/目录/升级操作界面 | 新增「优质节点与升级」视图（阈值编辑、目录表、对等节点质量表、发布信息、检查/执行升级），中英双语 | 临时节点实测 `/` HTML 含 `view-net`，`quality_status`/`directory`/`release_info`/`quality_set(min_trust)` RPC 全部返回 ✅ |
