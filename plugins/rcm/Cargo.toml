@@ -1,0 +1,14 @@
+[package]
+name = "stardust-plugin-rcm"
+description = "星尘之网子程序：Remote Connect Manager 连接管理台（SSH/VNC/RDP/Telnet 卡片、历史截图、Netcat），按需加载"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "stardust_plugin_rcm"
+crate-type = ["cdylib"]
+
+[dependencies]
+stardust-sdk = { workspace = true }
+serde_json = { workspace = true }

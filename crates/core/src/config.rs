@@ -193,8 +193,10 @@ impl Default for QualityConfig {
     }
 }
 
+/// 默认不加载任何子模块：所有子模块都按需加载（用户在控制台点击「加载」或执行
+/// `stardust plugin load <name>` 时才从 sdn / GitHub / P2P 获取并经 GitHub 校验清单验真）。
 fn default_plugins() -> Vec<String> {
-    vec!["social".into(), "tunnel".into(), "sync".into(), "dedup".into()]
+    Vec::new()
 }
 fn default_true() -> bool {
     true

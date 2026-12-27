@@ -71,6 +71,16 @@ cargo build --release --workspace
 #   target/release/libstardust_plugin_tunnel.*
 #   target/release/libstardust_plugin_sync.*
 #   target/release/libstardust_plugin_dedup.*
+#   target/release/libstardust_plugin_rcm.*      （远程连接管理 RCM 子模块）
+```
+
+**一键远程安装**（下载后先按 GitHub Release 的 `checksums.json` 校验 SHA-256 / BLAKE3 再安装）：
+
+```bash
+# macOS / Linux（命令行版；桌面版加 `-s -- --desktop`）
+curl -fsSL https://sdn.51pwn.com/install.sh | sh
+# Windows（PowerShell）
+irm https://sdn.51pwn.com/install.ps1 | iex
 ```
 
 安装子程序到数据目录（二选一）：
@@ -83,7 +93,10 @@ stardust plugin install target/release/libstardust_plugin_social.dylib
 stardust plugin install target/release/libstardust_plugin_tunnel.dylib
 stardust plugin install target/release/libstardust_plugin_sync.dylib
 stardust plugin install target/release/libstardust_plugin_dedup.dylib
+stardust plugin install target/release/libstardust_plugin_rcm.dylib
 ```
+
+> **所有子模块默认都不加载。** `enabled_plugins` 初始为空；在控制台点「加载」或执行 `stardust plugin load <名称>` 才会加载。首次加载时主程序会从 GitHub Release（以 `checksums.json` 校验）、sdn 或 P2P 节点取最快的来源下载，只有哈希与 GitHub 清单一致才执行；用户选过的模块会记住，下次启动自动加载。
 
 数据目录默认 `~/.stardust`（`--data-dir <DIR>` 或环境变量 `STARDUST_HOME` 覆盖）。
 
@@ -151,7 +164,7 @@ stardust web-user remove alice
 
 | 页面 | 能做的事 |
 | --- | --- |
-| 仪表盘 | 节点 ID / 票据（一键复制）、运行指标、**四个子模块卡片开关**（加载/卸载，自动写入 `config.json` 的 `enabled_plugins`，同时增删该模块的界面）、添加对等节点（粘贴票据）、实时事件流 |
+| 仪表盘 | 节点 ID / 票据（一键复制）、运行指标、**五个子模块卡片开关**——启动时不加载任何模块，点「加载」时按需获取并验真，选择写入 `enabled_plugins`，加载/卸载同时增删该模块界面；添加对等节点（粘贴票据）、实时事件流 |
 | 高匿名社交 | 左侧是一条**小图标栏**（👤 个人资料、🏷 发现规则、#️⃣ 频道、🔍 发现公开频道），默认全部收起；点击图标弹出**浮动图层**（× / Esc / 点遮罩关闭）进行修改与保存。**频道**（创建公开 / 创建匿名、令牌加入匿名、已加入列表与切换频道）都在 #️⃣ 浮动图层中。编辑昵称/性别/头像/下载目录、发现规则；创建公开/匿名频道、加入、离开、检索公开频道；聊天（文本、图片、视频、文件）。消息列表滚动时输入框与「发送」行始终锁定在聊天框底部（桌面宽度下聊天区铺满视口）；点 **＋** 选文件，或把文件**拖放 / 粘贴**到聊天框，文件先以待发标签列出（可移除、显示上传进度），输入框文字作为首个文件的附言，点「发送」统一发出；选频道看消息与附件路径。**创建 / 发起聊天**：各输入项（频道名、简介、本地标签、匿名令牌）都预填随机默认值（🎲 一键换一组）；**在任一输入框直接回车即可开启聊天**——频道名/简介里回车创建并进入公开频道，本地标签/匿名令牌里回车开启匿名频道（若先粘贴别人的令牌再回车则加入对方频道）；匿名频道令牌可在聊天顶部一键复制 |
 | 本地服务转发 | 暴露本机/内网服务（`host:port` → `txxx://自定义字符.唯一数字`，公开广播或私有）；查看发现的公开服务并一键打开本地转发；管理活动中的本地转发（点开即用浏览器访问） |
 | 工作成果同步 | 添加同步目录（目录 ID + 共享密码，密码不落盘）、查看每个目录的文件数/大小/在线设备/待下载数、立即同步、暂停/恢复、移除、实时同步事件 |
@@ -159,7 +172,7 @@ stardust web-user remove alice
 | 策略库 | 子程序白名单、是否允许子程序分发、是否接受入站转发行、信任分门槛/封禁阈值/初始分、六项资源限额；信任分奖惩账本；封禁/解封 |
 | 节点参数 | `use_relay`、`alpn_prefix`、引导节点、启动加载的子模块；运行信息；停止守护进程 |
 
-安全设计：`/api/rpc` 原样转发给守护进程 IPC（`ipc.sock`），令牌可放请求头 `X-Stardust-Token` 或查询参数；`/api/events` 以 SSE 把各子模块推送（`social/`、`tunnel/`、`sync/`、`dedup/`）实时送到页面；服务端拒绝任何非回环来源连接，响应全部 `Cache-Control: no-store`。
+安全设计：`/api/rpc` 原样转发给守护进程 IPC（`ipc.sock`），令牌可放请求头 `X-Stardust-Token` 或查询参数；`/api/events` 以 SSE 把各子模块推送（`social/`、`tunnel/`、`sync/`、`dedup/`、`rcm/`）实时送到页面；服务端拒绝任何非回环来源连接，响应全部 `Cache-Control: no-store`。
 
 ---
 
@@ -261,6 +274,18 @@ stardust dedup config --trash ~/.Trash/stardust   # 自定义回收站目录（�
 - 0 字节文件、临时/备份文件（`*.tmp`、`*.bak`、`~$*`、`.DS_Store`、`Thumbs.db` 等）**移入回收站**（不是直接删除），回收站保留 `时间戳/随机目录/原文件名`。
 - 跳过 `.git`、`node_modules`、`$RECYCLE.BIN`、`System Volume Information` 等目录。
 
+### 5. `rcm` —— Remote Connect Manager（按需加载子模块）
+
+把 <https://github.com/hktalent/remote-connect-manager>（SSH / VNC / RDP / Telnet 连接卡片、历史截图幻灯、Web Netcat）封装为按需加载的子模块：只保存一项配置 `endpoint`（默认 `http://127.0.0.1:8088`，仅允许 http/https，存宿主 KV），在星尘之网控制台内以 iframe 嵌入 RCM 控制台；RCM 服务端独立运行（本机进程、`hktalent/remote-connect-manager` Docker 容器，或经 `tunnel` 暴露的远端实例）。
+
+```bash
+stardust plugin load rcm                 # 默认不加载；点击加载时按需获取并验真
+stardust rcm info                        # 名称/版本/endpoint/上游仓库
+stardust rcm status
+stardust rcm endpoint http://127.0.0.1:8088
+stardust rcm reset
+```
+
 ### 5. 主程序命令
 
 ```bash
@@ -358,7 +383,7 @@ stardust quality --json                  # 原始快照（控制台使用）
 
 数据文件 `~/.stardust/policy.json`，可用 `stardust policy ...` 查看与修改：
 
-- `allowed_plugins`：允许加载的子程序白名单（默认 `social,tunnel,sync,dedup`）；
+- `allowed_plugins`：允许加载的子程序白名单（默认 `social,tunnel,sync,dedup,rcm`）；
 - `allow_plugin_distribution` / `min_trust_for_plugin_distribution` / `ban_below` / `initial_trust`：子程序 P2P 分发开关、信任分门槛、低于阈值封禁；
 - `limits`：`max_blob_bytes`、`max_gossip_bytes`、`max_streams_per_peer`、`max_attachment_bytes`、`max_sync_file_bytes`、`max_streams_opens_per_min`；
 - `blocked_peers`、`trust_overrides`、`peer_overrides` 与信任账本 `trust.json`（每次 `trust_report` 记录原因与时间）；
@@ -388,10 +413,10 @@ stardust quality --json                  # 原始快照（控制台使用）
 ```bash
 cargo test --workspace          # 34 个单元测试：策略/公约/信封/子程序纯函数/计划生成
 ./scripts/e2e_smoke.sh          # 双节点端到端冒烟：社交文本+文件、tunnel 转发、sync 双向、dedup
-bash scripts/build_plugins.sh   # release 构建并把四个子程序登记到数据目录
+bash scripts/build_plugins.sh   # release 构建并把五个子程序登记到数据目录
 ```
 
-架构、子程序 ABI、协议与 Web 控制台 API 见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。主程序与各子程序的功能逐条验证矩阵（core / social / tunnel / sync / dedup / 控制台共 101 项，及验证中发现并修复的缺陷）见 [docs/VERIFICATION.zh-CN.md](docs/VERIFICATION.zh-CN.md)（[English](docs/VERIFICATION.md)）。
+架构、子程序 ABI、协议与 Web 控制台 API 见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。深度设计审查（架构、安全、性能与缓存、按模块升级、易用性、桌面 × Docker × Web 联动与交付、路线图）见 [docs/DESIGN_REVIEW.zh-CN.md](docs/DESIGN_REVIEW.zh-CN.md)（[English](docs/DESIGN_REVIEW.md)）；双语子模块开发指南见 [docs/PLUGIN_DEV_GUIDE.zh-CN.md](docs/PLUGIN_DEV_GUIDE.zh-CN.md)（[English](docs/PLUGIN_DEV_GUIDE.md)）。主程序与各子程序的功能逐条验证矩阵（core / social / tunnel / sync / dedup / 控制台共 101 项，及验证中发现并修复的缺陷）见 [docs/VERIFICATION.zh-CN.md](docs/VERIFICATION.zh-CN.md)（[English](docs/VERIFICATION.md)）。
 
 ---
 
@@ -420,7 +445,7 @@ git tag v0.1.0 && git push origin v0.1.0     # 触发工作流
 | `x86_64-apple-darwin`、`aarch64-apple-darwin` | 命令行 + 桌面 | `stardust-net-cli-<platform>.tar.gz` | `stardust-net-desktop-<platform>.app.zip`（`scripts/make-macos-app.sh` 生成的自包含 `星尘之网.app`） |
 | `x86_64-pc-windows-msvc` | 命令行 + 桌面 | `stardust-net-cli-<platform>.zip`（`stardust.exe`、`stardust_plugin_*.dll`、README） | `stardust-net-desktop-<platform>.zip`（`StardustNet/`，含 `stardust.exe`、DLL 与 `Stardust Net.bat` 启动器） |
 
-每个平台任务同时输出自升级与 `checksums.json` 使用的规范产物：`stardust-<platform>`（Windows 带 `.exe`）以及 `libstardust_plugin_<name>-<platform>.<so|dylib|dll>`（`social`、`tunnel`、`sync`、`dedup`）。发布任务会校验 5 个平台的主程序和每平台 4 个子程序全部齐全，否则中止。
+每个平台任务同时输出自升级与 `checksums.json` 使用的规范产物：`stardust-<platform>`（Windows 带 `.exe`）以及 `libstardust_plugin_<name>-<platform>.<so|dylib|dll>`（`social`、`tunnel`、`sync`、`dedup`、`rcm`）。发布任务会校验 5 个平台的主程序和每平台 5 个子程序全部齐全（30 条清单），否则中止。
 
 **签名（可选，推荐）。** 在仓库 Secrets 中添加 `STARDUST_RELEASE_KEY`（32 字节 Ed25519 种子的 hex）。`release` 任务会执行 `stardust upgrade sign release/checksums.json --key <文件> --out release/checksums.json.sig` 并上传 `checksums.json.sig`。把对应公钥固定到 `RELEASE_PUBKEY_HEX`（或 `STARDUST_UPDATE_PUBKEY`）后，节点会拒绝任何没有有效签名的清单。未配置该 Secret 时仍会产出发布（哈希校验，未签名）。
 

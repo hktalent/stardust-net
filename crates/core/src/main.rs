@@ -399,14 +399,22 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
         Cmd::Plugin { sub } => match sub {
             PluginCmd::List => {
                 let manifest = plugins::read_manifest(&paths);
-                let loaded = if ipc::daemon_alive(&paths).await {
+                let alive = ipc::daemon_alive(&paths).await;
+                let loaded = if alive {
                     ipc::request(&paths, json!({"id": 1, "cmd": "status"})).await.ok().and_then(|r| r.pointer("/output/plugins").cloned()).unwrap_or(json!([]))
                 } else {
                     json!([])
                 };
+                let plugins = if alive {
+                    ipc::request(&paths, json!({"id": 1, "cmd": "plugin_list"})).await.ok().and_then(|r| r.pointer("/output/plugins").cloned()).unwrap_or(json!([]))
+                } else {
+                    json!([])
+                };
                 println!("{}", serde_json::to_string_pretty(&json!({
+                    "catalog": ["social", "tunnel", "sync", "dedup", "rcm"],
                     "manifest": manifest,
                     "loaded": loaded,
+                    "plugins": plugins,
                     "plugins_dir": paths.plugins_dir(),
                 }))?);
                 Ok(0)
@@ -617,10 +625,8 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
                 let resp = run_local_plugin(&paths, "dedup", &rest)?;
                 return finish_plugin_resp(resp);
             }
-            if !["social", "tunnel", "sync"].contains(&plugin.as_str()) {
-                eprintln!("未知子程序 '{plugin}'。可用: social, tunnel, sync, dedup；主程序命令见 stardust --help");
-                return Ok(2);
-            }
+            // 其余子模块（social / tunnel / sync / rcm / 第三方）一律经守护进程路由；
+            // 未加载的子模块由守护进程返回明确错误（不会自动加载，必须显式 plugin load）。
             ipc::ensure_daemon(&paths).await.context("拉起守护进程失败")?;
             let resp = ipc::request(&paths, json!({"id": 1, "cmd": "call", "plugin": plugin, "args": rest})).await?;
             finish_plugin_resp(resp)

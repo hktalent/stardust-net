@@ -1,0 +1,32 @@
+{
+  "zh": {
+    "rcm.title": "远程连接管理（Remote Connect Manager）",
+    "rcm.sub": "SSH / VNC / RDP / Telnet 连接卡片、历史截图幻灯、Web Netcat —— 按需加载的子模块",
+    "rcm.endpoint": "RCM 服务地址",
+    "rcm.save": "保存并连接",
+    "rcm.reload": "重新加载",
+    "rcm.reset": "恢复默认",
+    "rcm.openNew": "新窗口打开",
+    "rcm.hint": "RCM 服务端独立运行（本机进程、Docker 容器 hktalent/remote-connect-manager，或经「本地服务转发」暴露的远端实例）。默认地址 http://127.0.0.1:8088；本模块只负责在星尘之网控制台内嵌与配置它。",
+    "rcm.frameTitle": "Remote Connect Manager 控制台",
+    "rcm.frameHint": "若下方空白，说明该地址上没有运行 RCM 服务：请先启动 RCM，或把地址改成已运行的实例后点击「保存并连接」。",
+    "rcm.loaded": "已读取配置",
+    "rcm.saved": "地址已保存并生效",
+    "rcm.empty": "请填写 RCM 服务地址"
+  },
+  "en": {
+    "rcm.title": "Remote Connect Manager",
+    "rcm.sub": "SSH / VNC / RDP / Telnet connection cards, screenshot slideshow and Web Netcat — loaded on demand",
+    "rcm.endpoint": "RCM server endpoint",
+    "rcm.save": "Save & connect",
+    "rcm.reload": "Reload",
+    "rcm.reset": "Reset to default",
+    "rcm.openNew": "Open in new window",
+    "rcm.hint": "Run the RCM server separately (local process, the hktalent/remote-connect-manager Docker container, or a remote instance exposed via Local Service Tunnel). Default endpoint http://127.0.0.1:8088; this module only embeds and configures it inside the Stardust Net console.",
+    "rcm.frameTitle": "Remote Connect Manager console",
+    "rcm.frameHint": "If the frame is blank, no RCM server is reachable at this endpoint: start RCM first, or change the address and click “Save & connect”.",
+    "rcm.loaded": "Configuration loaded",
+    "rcm.saved": "Endpoint saved and applied",
+    "rcm.empty": "Enter the RCM server endpoint"
+  }
+}

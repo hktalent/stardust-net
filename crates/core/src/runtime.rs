@@ -333,7 +333,9 @@ impl RuntimeHandle {
                     .map(|a| a.iter().filter_map(|p| p.get("name").and_then(Value::as_str).map(String::from)).collect())
                     .unwrap_or_default();
                 let pol = self.shared.policy.snapshot();
-                let mut names: Vec<String> = ["social", "tunnel", "sync", "dedup"].iter().map(|s| s.to_string()).collect();
+                // 内置子模块目录：未安装也会列出，点击「加载」时按需从 GitHub 校验清单 / sdn / P2P 获取
+                let builtin = ["social", "tunnel", "sync", "dedup", "rcm"];
+                let mut names: Vec<String> = builtin.iter().map(|s| s.to_string()).collect();
                 if let Some(obj) = manifest.get("plugins").and_then(Value::as_object) {
                     for k in obj.keys() {
                         if !names.contains(k) {
@@ -355,6 +357,7 @@ impl RuntimeHandle {
                             "loaded": loaded_names.contains(n),
                             "in_whitelist": pol.allowed_plugins.contains(n),
                             "installed": lib.is_some(),
+                            "available": builtin.contains(&n.as_str()),
                             "lib": lib.map(|p| p.to_string_lossy().to_string()),
                             "manifest": manifest.pointer(&format!("/plugins/{n}")).cloned().unwrap_or(Value::Null),
                             "local_only": n == "dedup",

@@ -20,7 +20,7 @@ esac
 BIN="$ROOT/target/release/stardust"
 [ -x "$BIN" ] || BIN="$ROOT/target/release/stardust.exe"
 
-for name in social tunnel sync dedup; do
+for name in social tunnel sync dedup rcm; do
   lib="$ROOT/target/release/${PREFIX}stardust_plugin_${name}.${EXT}"
   if [ -f "$lib" ]; then
     echo "==> stardust plugin install $lib"
@@ -31,4 +31,4 @@ for name in social tunnel sync dedup; do
   fi
 done
 
-echo "完成。子程序已登记到 $DATA_DIR/plugins/ ，运行中的守护进程可用: stardust plugin load <social|tunnel|sync|dedup>"
+echo "完成。子程序已登记到 $DATA_DIR/plugins/ ，运行中的守护进程可用: stardust plugin load <social|tunnel|sync|dedup|rcm>"

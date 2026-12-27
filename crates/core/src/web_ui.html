@@ -269,7 +269,7 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
               <label class="check"><input type="checkbox" id="cfg-relay"><span data-i="cfg.relay">使用公共 relay 与地址发现（N0）</span></label>
               <label class="f"><span data-i="cfg.alpn">ALPN 前缀</span><input type="text" id="cfg-alpn" placeholder="/stardust/1"></label>
               <label class="f"><span data-i="cfg.peers">引导节点列表（每行一个票据或节点 ID）</span><textarea id="cfg-peers" rows="4"></textarea></label>
-              <label class="f"><span data-i="cfg.enabled">下次启动自动加载的子程序（逗号分隔）</span><input type="text" id="cfg-enabled" placeholder="social,tunnel,sync,dedup"></label>
+              <label class="f"><span data-i="cfg.enabled">下次启动自动加载的子程序（逗号分隔）</span><input type="text" id="cfg-enabled" placeholder="留空 = 全部按需加载，如 social,rcm"></label>
               <div class="row"><button class="primary" onclick="saveConfig()" data-i="cfg.save">保存参数</button><span class="hint" id="cfg-note"></span></div>
             </div>
           </div>
@@ -385,6 +385,7 @@ const I18N = {
   "plugin.running": "运行中",
   "plugin.stopped": "已停止",
   "plugin.notInstalled": "未安装",
+  "plugin.loadOnDemand": "未安装 · 加载时按需获取",
   "plugin.blocked": "白名单禁用",
   "plugin.localOnly": "仅本地",
   "plugin.wlHint": "不在策略白名单：请在「策略库」勾选后保存",
@@ -392,6 +393,7 @@ const I18N = {
   "plugin.tunnel.desc": "本地服务转发：把内网 Web/SSH/桌面/数据库映射为 txxx://名.数字，任何对等节点可访问。",
   "plugin.sync.desc": "工作成果同步：类 Syncthing 的多设备目录同步，密码派生加密频道，冲突保留副本。",
   "plugin.dedup.desc": "重复文件清理：相同文件只留一个真身，其余硬链接；空文件与临时文件进回收站（本地执行）。",
+  "plugin.rcm.desc": "Remote Connect Manager：在控制台内嵌 SSH/VNC/RDP/Telnet 连接管理台（连接卡片、历史截图、Netcat 等），按需加载。",
   "plugin.third.desc": "第三方子模块",
   "toast.ticketCopied": "票据已复制",
   "toast.copied": "已复制",
@@ -587,6 +589,7 @@ const I18N = {
   "plugin.running": "Running",
   "plugin.stopped": "Stopped",
   "plugin.notInstalled": "Not installed",
+  "plugin.loadOnDemand": "Not installed · fetched on Load",
   "plugin.blocked": "Blocked by whitelist",
   "plugin.localOnly": "Local only",
   "plugin.wlHint": "Not in the policy whitelist: enable it under Policy and save",
@@ -594,6 +597,7 @@ const I18N = {
   "plugin.tunnel.desc": "Service tunnel: map LAN web/SSH/RDP/database services to txxx://name.number, reachable by any peer.",
   "plugin.sync.desc": "Work sync: Syncthing-style multi-device folder sync, encrypted topic derived from a password, conflicts kept as copies.",
   "plugin.dedup.desc": "Duplicate cleanup: keep one real copy and hard-link the rest; empty and temp files go to trash (runs locally).",
+  "plugin.rcm.desc": "Remote Connect Manager: SSH/VNC/RDP/Telnet connection console (connection cards, screenshot history, Netcat…) embedded in the console, loaded on demand.",
   "plugin.third.desc": "Third-party submodule",
   "toast.ticketCopied": "Ticket copied",
   "toast.copied": "Copied",
@@ -961,7 +965,8 @@ const pluginMeta = {
   social:{icon:'💬', color:'#7c6cff'},
   tunnel:{icon:'⇄', color:'#35d0e0'},
   sync:{icon:'⟳', color:'#3ddc97'},
-  dedup:{icon:'✦', color:'#ffb454'}
+  dedup:{icon:'✦', color:'#ffb454'},
+  rcm:{icon:'🖥️', color:'#ff7ab6'}
 };
 function renderPlugins(){
   const box = $('plugin-cards');
@@ -970,7 +975,9 @@ function renderPlugins(){
     const desc = pluginMeta[p.name] ? t('plugin.' + p.name + '.desc') : t('plugin.third.desc');
     let badge = '';
     if (p.loaded) badge = `<span class="badge g">${t('plugin.running')}</span>`;
-    else if (!p.installed) badge = `<span class="badge r">${t('plugin.notInstalled')}</span>`;
+    else if (!p.installed) badge = p.available
+      ? `<span class="badge a">${t('plugin.loadOnDemand')}</span>`
+      : `<span class="badge r">${t('plugin.notInstalled')}</span>`;
     else if (!p.in_whitelist) badge = `<span class="badge a">${t('plugin.blocked')}</span>`;
     else badge = `<span class="badge">${t('plugin.stopped')}</span>`;
     const busy = !!(state.pluginBusy && state.pluginBusy[p.name]);
@@ -979,7 +986,7 @@ function renderPlugins(){
       ? `<button class="sm danger" onclick="togglePlugin('${q(p.name)}', false)">${t('plugin.unload')}</button>`
       : busy
         ? `<button class="sm primary" disabled>⏳ ${t('plugin.checking')}</button>`
-        : `<button class="sm primary" onclick="togglePlugin('${q(p.name)}', true)" ${p.installed?'':'disabled'}>${t('plugin.load')}</button>`;
+        : `<button class="sm primary" onclick="togglePlugin('${q(p.name)}', true)" ${(p.installed||p.available)&&p.in_whitelist?'':'disabled'}>${t('plugin.load')}</button>`;
     const extra = p.loaded ? '' : (p.in_whitelist ? '' : `<div class="hint" style="margin-top:6px">${t('plugin.wlHint')}</div>`);
     return `<div class="pcard">
       <div class="pic" style="background:${meta.color}22;border:1px solid ${meta.color}55">${meta.icon}</div>

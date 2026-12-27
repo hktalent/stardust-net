@@ -7,6 +7,7 @@ members = [
     "plugins/sync",
     "plugins/tunnel",
     "plugins/dedup",
+    "plugins/rcm",
 ]
 
 [workspace.package]

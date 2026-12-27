@@ -22,7 +22,7 @@ PLAT="${1:?platform}"; TARGET="${2:?target}"; KIND="${3:?os kind}"; VERSION="${4
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 SRC="${STARDUST_BIN_DIR:-$ROOT/target/$TARGET/release}"
-PLUGINS=(social tunnel sync dedup)
+PLUGINS=(social tunnel sync dedup rcm)
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 
