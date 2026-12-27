@@ -468,6 +468,17 @@ git tag v0.1.0 && git push origin v0.1.0     # 触发工作流
 
 **签名（可选，推荐）。** 在仓库 Secrets 中添加 `STARDUST_RELEASE_KEY`（32 字节 Ed25519 种子的 hex）。`release` 任务会执行 `stardust upgrade sign release/checksums.json --key <文件> --out release/checksums.json.sig` 并上传 `checksums.json.sig`。把对应公钥固定到 `RELEASE_PUBKEY_HEX`（或 `STARDUST_UPDATE_PUBKEY`）后，节点会拒绝任何没有有效签名的清单。未配置该 Secret 时仍会产出发布（哈希校验，未签名）。
 
+**一键轮换密钥并发布版本。** `scripts/rotate-release-key.sh` 会重新生成 `~/.stardust-release.key`、写入仓库 Secret `STARDUST_RELEASE_KEY`、推导并固定公钥到 `RELEASE_PUBKEY_HEX`、运行签名相关单测、提交推送、递增工作区版本、推送 `v<版本>` tag，并（默认）等待 Release 工作流完成，校验已发布 `checksums.json.sig` 且用刚构建的二进制验证真实 Release 验签通过：
+
+```bash
+scripts/rotate-release-key.sh --yes                 # 轮换密钥 + 发布下一个 patch 版本
+scripts/rotate-release-key.sh --no-release --yes    # 只轮换密钥
+scripts/rotate-release-key.sh --version 0.2.0 --yes # 指定版本
+scripts/rotate-release-key.sh --dry-run             # 只打印计划，不做任何改动
+```
+
+工作区不干净、不在 `main` 分支、或仓库已有 GitHub Release 时会拒绝执行（轮换会使已发布节点内置的旧公钥失效）——确需继续加 `--force`。旧私钥会备份为 `~/.stardust-release.key.bak.<时间>`（0600）。
+
 **桌面版说明**
 
 - 工作流产出的 macOS 应用为 ad-hoc 签名（未公证）；若被 Gatekeeper 隔离：`xattr -dr com.apple.quarantine "/Applications/星尘之网.app"`（或右键 → 打开）。

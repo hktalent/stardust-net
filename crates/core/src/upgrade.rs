@@ -523,6 +523,17 @@ mod tests {
         .to_string()
     }
 
+    /// 固定公钥必须是空串（未配置）或 64 位小写 hex（32 字节 Ed25519 公钥）。
+    #[test]
+    fn pinned_pubkey_format() {
+        let pk = RELEASE_PUBKEY_HEX;
+        assert!(pk.is_empty() || (pk.len() == 64 && pk.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())),
+            "RELEASE_PUBKEY_HEX 必须是 64 位小写 hex，实际: {pk:?}");
+        if !pk.is_empty() {
+            assert!(!trust_source().pubkey_hex.is_empty());
+        }
+    }
+
     #[test]
     fn sha256_matches_known_vector() {
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");

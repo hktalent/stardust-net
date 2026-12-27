@@ -244,3 +244,9 @@ stardust --data-dir /tmp/sd-demo web --listen 127.0.0.1:9471 --no-open --token <
 | 编号 | 需求 | 实现 | 验证 |
 | --- | --- | --- | --- |
 | l01 | 配置发布签名：仓库 Secrets 添加 `STARDUST_RELEASE_KEY`（32 字节 Ed25519 种子 hex），并把对应公钥固定到 `RELEASE_PUBKEY_HEX` | 用 `openssl rand -hex 32` 生成种子并保存到仓库外 0600 备份文件（不提交、不打印）；`gh secret set STARDUST_RELEASE_KEY -R hktalent/stardust-net` 写入仓库 Secret；用 `stardust upgrade sign --key env:STARDUST_RELEASE_KEY --pubkey` 推导公钥并固定到 `crates/core/src/upgrade.rs::RELEASE_PUBKEY_HEX`（64 位 hex，空 → 已固定） | `gh secret list` 显示 `STARDUST_RELEASE_KEY`；`stardust upgrade info` 显示 `pubkey_pinned: true`；模拟 GitHub Release（用保存的种子经 `stardust upgrade sign` 签名）：`upgrade check` 接受签名清单（`available:true`、`latest:9.9.9`）；篡改 `.sig` 后被拒绝并提示 `checksums.json 的发布签名校验失败（疑似被伪造/篡改）`；`cargo test --release -p stardust-net` 33 项全过 |
+
+## 一键轮换发布密钥并发布版本的脚本（第七轮）
+
+| 编号 | 需求 | 实现 | 验证 |
+| --- | --- | --- | --- |
+| m01 | 一个脚本一键重新生成 `~/.stardust-release.key`，并完成 Secret 更新、公钥固定、提交推送与版本发布 | 新增 `scripts/rotate-release-key.sh`：备份旧种子、`openssl rand -hex 32` 生成 0600 的 `~/.stardust-release.key`、`gh secret set STARDUST_RELEASE_KEY`、用 `stardust upgrade sign --pubkey` 推导公钥并固定到 `RELEASE_PUBKEY_HEX`、运行 `cargo test --release -p stardust-net --lib upgrade::`、提交推送、递增 `[workspace.package].version`（patch/minor/major 或 `--version`）、推送 `v<版本>` tag、等待 Release 工作流（`gh run watch`）、校验 `checksums.json` 与 `checksums.json.sig` 资产，并用刚构建的本地二进制对真实 Release 执行 `upgrade check` 确认验签通过；保护：要求工作区干净、在 `main` 分支，支持 `--dry-run`、确认（`--yes`），仓库已有 Release 时默认拒绝（`--force` 才继续）；另有 `--no-release`、`--no-watch`、`--skip-tests`、`--key-file`、`--repo`；`upgrade.rs` 新增 `pinned_pubkey_format` 单测 | `bash -n` 通过；`--help` 输出完整帮助；在干净仓库执行 `--dry-run` 打印完整计划（仓库 `hktalent/stardust-net`、私钥路径、Secret、公钥固定、测试、版本递增、tag、等待工作流）且不触碰私钥、Secret、git；`cargo test --release -p stardust-net --lib upgrade::` 全过（含 `pinned_pubkey_format`） |

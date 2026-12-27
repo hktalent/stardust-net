@@ -470,6 +470,17 @@ Every platform job also emits the canonical update assets consumed by self-upgra
 
 **Signing (optional, recommended).** Add a repository secret `STARDUST_RELEASE_KEY` containing a 32-byte Ed25519 seed in hex. The `release` job then runs `stardust upgrade sign release/checksums.json --key <file> --out release/checksums.json.sig` and uploads `checksums.json.sig` alongside the manifest. Pin the matching public key in `RELEASE_PUBKEY_HEX` (or `STARDUST_UPDATE_PUBKEY`) and nodes will refuse any manifest without a valid signature. Without the secret the release is still produced (hash-verified, unsigned).
 
+**One-shot key rotation + release.** `scripts/rotate-release-key.sh` regenerates `~/.stardust-release.key`, uploads it as `STARDUST_RELEASE_KEY`, derives and pins the matching public key in `RELEASE_PUBKEY_HEX`, runs the signing tests, commits/pushes, bumps the workspace version, pushes the `v<version>` tag and (by default) waits for the Release workflow and verifies that a signed `checksums.json.sig` was published and accepted by the freshly built binary:
+
+```bash
+scripts/rotate-release-key.sh --yes                 # rotate key + publish next patch release
+scripts/rotate-release-key.sh --no-release --yes    # rotate key only
+scripts/rotate-release-key.sh --version 0.2.0 --yes # explicit version
+scripts/rotate-release-key.sh --dry-run             # print the plan, change nothing
+```
+
+It refuses to run on a dirty tree, off `main`, or when GitHub Releases already exist (rotating invalidates the compile-time key of already published nodes) unless `--force` is given. The old seed is backed up next to the new one as `~/.stardust-release.key.bak.<timestamp>` (0600).
+
 **Desktop notes**
 
 - macOS bundles in this workflow are ad-hoc (unsigned / not notarized). If Gatekeeper quarantines the downloaded app: `xattr -dr com.apple.quarantine "/Applications/星尘之网.app"` (or right-click → Open).
