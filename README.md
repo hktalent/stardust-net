@@ -129,6 +129,8 @@ Security model: `/api/rpc` forwards requests verbatim to the daemon IPC (`ipc.so
 | Messages and files | Text / image / video / generic files; attachments go through iroh-blobs and are saved to `~/.stardust/data/social/received/<channel>/` |
 | Discovery rules | `profile set --rule <keyword>` adds keywords matched against nicknames, channel names and descriptions; matches push `social/discover` notifications |
 | Receive filter | `send-file` respects the channel's `--receive image,video,file` filter; sending above the policy `max_attachment_bytes` is rejected |
+| Auto-delete (TTL) | **On by default: every message is deleted 1 minute (60 s) after this node received it.** Each message shows a live countdown (`⏳ 42s`); the plugin's 1-second tick removes expired messages from the local store and emits `social/expired`. `social profile set --auto-delete <seconds>` changes the TTL (1–86400 s) and `--auto-delete off` disables it (also a checkbox + seconds box in the console's chat toolbar). The countdown is per receiving node and local-only — it does not recall the copy already stored on a peer |
+| Clear messages | One click on **Clear messages** in the chat toolbar (`social clear <channel>`; `social clear --all` for every channel) wipes the local chat history of that channel after a confirmation prompt |
 | Phase 2 | Paid services / resource sharing (interfaces reserved, not enabled in phase 1) |
 
 ```bash
@@ -144,6 +146,8 @@ stardust social send stardust-lounge "hello"
 stardust social send-file stardust-lounge ~/Pictures/a.png --text "caption"
 stardust social recv stardust-lounge [--limit 50]
 stardust social channel leave stardust-lounge
+stardust social profile set --auto-delete 60      # default: delete each message 60 s after receipt; use 'off' to disable
+stardust social clear stardust-lounge            # clear local chat history of a channel (--all for every channel)
 ```
 
 ### 5.2 `tunnel` — Local service mapping and P2P forwarding (forward/reverse proxy)

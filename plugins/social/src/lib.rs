@@ -52,8 +52,29 @@ pub struct Profile {
     /// 接收文件落盘目录（为空则使用 <storage_dir>/received）
     #[serde(default)]
     pub download_dir: Option<String>,
+    /// 消息自动删除倒计时（秒，从本机收到消息开始计时）；0 表示关闭。默认 60 秒。
+    #[serde(default = "default_auto_delete_secs")]
+    pub auto_delete_secs: u64,
     #[serde(default)]
     pub updated_ms: u64,
+}
+
+/// 默认消息保留时长：60 秒。
+pub fn default_auto_delete_secs() -> u64 {
+    60
+}
+
+/// 解析 `--auto-delete` 的值：off/none/false/no/0/关闭 → 0（关闭）；否则 1~86400 秒。
+pub fn parse_auto_delete(v: &str) -> Result<u64, String> {
+    let s = v.trim().to_ascii_lowercase();
+    if matches!(s.as_str(), "off" | "none" | "false" | "no" | "0" | "关闭") {
+        return Ok(0);
+    }
+    let n: u64 = s.parse().map_err(|_| "--auto-delete 需要秒数（1~86400）或 off".to_string())?;
+    if !(1..=86400).contains(&n) {
+        return Err("自动删除秒数需在 1~86400 之间，或 off 关闭".into());
+    }
+    Ok(n)
 }
 
 impl Default for Profile {
@@ -65,6 +86,7 @@ impl Default for Profile {
             avatar_hash: None,
             discover_rules: Vec::new(),
             download_dir: None,
+            auto_delete_secs: default_auto_delete_secs(),
             updated_ms: 0,
         }
     }
@@ -187,6 +209,9 @@ pub struct Message {
     pub text: String,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    /// 本机收到（或本机发出）该消息的时刻（毫秒）；自动删除倒计时从这里开始，0 表示旧数据（回退到 ts_ms）。
+    #[serde(default)]
+    pub received_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,7 +406,10 @@ impl SocialPlugin {
         }
     }
 
-    fn push_message(&mut self, channel: &str, msg: Message) {
+    fn push_message(&mut self, channel: &str, mut msg: Message) {
+        if msg.received_ms == 0 {
+            msg.received_ms = self.host.now_ms();
+        }
         let list = self.messages.entry(channel.to_string()).or_default();
         list.push(msg);
         trim_messages(list);
@@ -452,7 +480,7 @@ impl SocialPlugin {
             return Ok(json!({"profile": self.profile}));
         }
         if args[0] != "set" {
-            return Err("用法: social profile show | social profile set [--nick 昵称] [--gender m|f|o|n] [--avatar 路径] [--rule 关键词]... [--clear-rules] [--download-dir 目录]".into());
+            return Err("用法: social profile show | social profile set [--nick 昵称] [--gender m|f|o|n] [--avatar 路径] [--rule 关键词]... [--clear-rules] [--download-dir 目录] [--auto-delete 秒数|off]".into());
         }
         let mut i = 1;
         let mut changed = Vec::new();
@@ -514,6 +542,11 @@ impl SocialPlugin {
                     let v = next(&mut i)?;
                     self.profile.download_dir = if v.is_empty() || v == "-" { None } else { Some(v) };
                     changed.push("download_dir");
+                }
+                "--auto-delete" | "--ttl" => {
+                    let v = next(&mut i)?;
+                    self.profile.auto_delete_secs = parse_auto_delete(&v)?;
+                    changed.push("auto_delete_secs");
                 }
                 other => return Err(format!("未知参数: {other}")),
             }
@@ -796,6 +829,7 @@ impl SocialPlugin {
             mine: true,
             text: text.clone(),
             attachments: Vec::new(),
+            received_ms: 0,
         };
         cx.effect(eff_gossip_send(
             &ch.topic,
@@ -858,6 +892,30 @@ impl SocialPlugin {
         Ok(json!({"uploading": true, "req_id": req_id, "channel": ch.name, "file": file_name, "size": size, "kind": kind}))
     }
 
+    /// 一键清除聊天消息：`social clear [频道]` 清空指定频道；`social clear --all`（或不带参数）清空全部频道的本地消息。
+    fn cmd_clear(&mut self, args: &[String]) -> Result<Value, String> {
+        let target = args.iter().find(|a| !a.starts_with("--")).cloned();
+        let all = args.iter().any(|a| a == "--all") || target.is_none();
+        let mut cleared = 0usize;
+        if all {
+            for list in self.messages.values_mut() {
+                cleared += list.len();
+                list.clear();
+            }
+        } else {
+            let name = target.clone().unwrap_or_default();
+            if self.find_channel(&name).is_none() {
+                return Err(format!("未加入频道 {name}"));
+            }
+            if let Some(list) = self.messages.get_mut(&name) {
+                cleared = list.len();
+                list.clear();
+            }
+        }
+        self.save_messages();
+        Ok(json!({"cleared": cleared, "all": all, "channel": if all { Value::Null } else { json!(target) }}))
+    }
+
     fn cmd_recv(&self, args: &[String]) -> Result<Value, String> {
         let ch_name = args.first().ok_or("用法: social recv <频道> [--limit N]")?;
         if self.find_channel(ch_name).is_none() {
@@ -874,6 +932,8 @@ impl SocialPlugin {
             "channel": ch_name,
             "total": total,
             "messages": msgs[start..].to_vec(),
+            "auto_delete_secs": self.profile.auto_delete_secs,
+            "now_ms": self.host.now_ms(),
         }))
     }
 
@@ -1032,7 +1092,7 @@ impl SocialPlugin {
                     atts.push(a);
                 }
                 let msg_ts = data.get("ts").and_then(Value::as_u64).unwrap_or(now);
-                let msg = Message { ts_ms: msg_ts, from: from.to_string(), nickname: nick.clone(), mine: false, text: text.clone(), attachments: atts.clone() };
+                let msg = Message { ts_ms: msg_ts, from: from.to_string(), nickname: nick.clone(), mine: false, text: text.clone(), attachments: atts.clone(), received_ms: 0 };
                 self.push_message(&ch.name, msg);
                 cx.effect(eff_notify(
                     "social/message",
@@ -1077,7 +1137,7 @@ impl SocialPlugin {
             return;
         };
         let now = self.host.now_ms();
-        let msg = Message { ts_ms: now, from: self.node_id(), nickname: self.display_nick(&ch), mine: true, text: caption.clone(), attachments: vec![att.clone()] };
+        let msg = Message { ts_ms: now, from: self.node_id(), nickname: self.display_nick(&ch), mine: true, text: caption.clone(), attachments: vec![att.clone()], received_ms: 0 };
         cx.effect(eff_gossip_send(
             &ch.topic,
             json!({
@@ -1166,6 +1226,27 @@ impl SocialPlugin {
         if !removed_members.is_empty() {
             self.save_channels();
         }
+        // 2.5) 自动删除到期消息：倒计时从本机收到消息的时刻开始（auto_delete_secs=0 表示关闭）
+        if self.profile.auto_delete_secs > 0 {
+            let ttl_ms = self.profile.auto_delete_secs.saturating_mul(1000);
+            let mut changed_ch: Vec<(String, usize)> = Vec::new();
+            for (name, list) in self.messages.iter_mut() {
+                let before = list.len();
+                list.retain(|m| {
+                    let seen = if m.received_ms > 0 { m.received_ms } else { m.ts_ms };
+                    now.saturating_sub(seen) < ttl_ms
+                });
+                if list.len() != before {
+                    changed_ch.push((name.clone(), before - list.len()));
+                }
+            }
+            if !changed_ch.is_empty() {
+                self.save_messages();
+                for (name, n) in changed_ch {
+                    cx.effect(eff_notify("social/expired", json!({"channel": name, "removed": n, "auto_delete_secs": self.profile.auto_delete_secs})));
+                }
+            }
+        }
         // 3) 周期性：公开频道发现公告 + 频道内 hi 心跳 + 发现表过期清理
         if self.tick % HI_INTERVAL_TICKS == 0 {
             for c in self.channels.clone() {
@@ -1232,7 +1313,8 @@ impl Plugin for SocialPlugin {
             "send" => self.cmd_send(args, cx),
             "send-file" | "sendfile" => self.cmd_send_file(args, cx),
             "recv" | "messages" | "history" => self.cmd_recv(args),
-            other => Err(format!("未知命令: {other}（可用: whoami, profile, channel, channels, discover, send, send-file, recv）")),
+            "clear" | "purge" => self.cmd_clear(args),
+            other => Err(format!("未知命令: {other}（可用: whoami, profile, channel, channels, discover, send, send-file, recv, clear）")),
         }
     }
 
@@ -1350,9 +1432,33 @@ mod tests {
     }
 
     #[test]
+    fn auto_delete_parsing_and_defaults() {
+        // 默认 60 秒自动删除
+        assert_eq!(default_auto_delete_secs(), 60);
+        assert_eq!(Profile::default().auto_delete_secs, 60);
+        // 缺省字段的旧 profile 也回落到 60
+        let p: Profile = serde_json::from_str(r#"{"nickname":"n","gender":"n"}"#).unwrap();
+        assert_eq!(p.auto_delete_secs, 60);
+        // 每条消息的接收时间戳缺省为 0（旧数据回退到 ts_ms）
+        let m: Message = serde_json::from_str(r#"{"ts_ms":1,"from":"a","nickname":"b"}"#).unwrap();
+        assert_eq!(m.received_ms, 0);
+        // 关闭与合法秒数
+        for off in ["off", "OFF", "none", "false", "0", "关闭", " 0 "] {
+            assert_eq!(parse_auto_delete(off).unwrap(), 0, "{off}");
+        }
+        assert_eq!(parse_auto_delete("60").unwrap(), 60);
+        assert_eq!(parse_auto_delete("1").unwrap(), 1);
+        assert_eq!(parse_auto_delete("86400").unwrap(), 86400);
+        // 非法值
+        for bad in ["-5", "86401", "abc", "", "1.5"] {
+            assert!(parse_auto_delete(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn trims_messages() {
         let mut v: Vec<Message> = (0..MAX_MESSAGES_PER_CHANNEL + 10)
-            .map(|i| Message { ts_ms: i as u64, from: "n".into(), nickname: "x".into(), mine: false, text: format!("{i}"), attachments: vec![] })
+            .map(|i| Message { ts_ms: i as u64, from: "n".into(), nickname: "x".into(), mine: false, text: format!("{i}"), attachments: vec![], received_ms: 0 })
             .collect();
         trim_messages(&mut v);
         assert_eq!(v.len(), MAX_MESSAGES_PER_CHANNEL);

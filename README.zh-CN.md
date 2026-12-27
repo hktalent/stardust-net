@@ -129,6 +129,8 @@ open ~/Applications/星尘之网.app
 | 消息与文件 | 文本 / 图片 / 视频 / 一般文件；附件走 iroh-blobs，自动下载到 `~/.stardust/data/social/received/<频道>/` |
 | 发现规则 | `profile set --rule <关键词>` 可配置若干关键词，匹配人名 / 频道名 / 简介，命中时推 `social/discover` 通知 |
 | 接收类型 | `send-file` 遵守频道 `--receive image,video,file` 过滤；发送端超过策略 `max_attachment_bytes` 直接拒绝 |
+| 消息自动删除（倒计时） | **默认开启：每条消息从本机收到时开始倒计时 1 分钟（60 秒）自动删除。** 消息气泡上实时显示剩余时间（`⏳ 42s`）；子程序每秒 tick 清理到期消息并推送 `social/expired`。`social profile set --auto-delete <秒数>` 可改时长（1–86400 秒），`--auto-delete off` 关闭（控制台聊天工具栏的勾选框 + 秒数输入框等价）。倒计时按接收节点本地计时，不会撤回对方已收到的消息 |
+| 一键清空消息 | 聊天工具栏「清空消息」按钮（`social clear <频道>`；`social clear --all` 清空全部频道）确认后清除该频道的本地聊天记录 |
 | 二期 | 有偿服务 / 分享（接口位已留，一期未启用） |
 
 ```bash
@@ -144,6 +146,8 @@ stardust social send 星尘闲聊 你好
 stardust social send-file 星尘闲聊 ~/Pictures/a.png --text "图片说明"
 stardust social recv 星尘闲聊 [--limit 50]
 stardust social channel leave 星尘闲聊
+stardust social profile set --auto-delete 60      # 默认：消息收到 60 秒后自动删除；off 关闭
+stardust social clear 星尘闲聊                    # 清空该频道本地聊天记录（--all 清空全部频道）
 ```
 
 ### 2. `tunnel` —— 本地服务映射与 P2P 转发（正向/反向代理）
