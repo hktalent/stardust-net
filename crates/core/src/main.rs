@@ -120,6 +120,8 @@ enum PolicyCmd {
     /// 奖惩：调整某节点信任分（正数奖励、负数惩罚）
     Trust {
         peer: String,
+        /// 可为负数（如 -50）
+        #[arg(allow_hyphen_values = true)]
         delta: i32,
         #[arg(default_value = "人工调整")]
         reason: String,
@@ -144,6 +146,8 @@ enum PluginCmd {
     Install { file: PathBuf },
     /// 在运行中的守护进程里加载子程序
     Load { name: String },
+    /// 在运行中的守护进程里卸载子程序（同时清理其临时/缓存数据）
+    Unload { name: String },
     /// 从可信节点经 P2P 分发获取子程序（需策略允许且信任分达标）
     Fetch { peer: String, hash: String, name: String },
     /// 并发检查 sdn / GitHub / P2P 上该子程序的最新版本（有更新则校验并安装，不加载）
@@ -336,6 +340,11 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
             PluginCmd::Load { name } => {
                 ipc::ensure_daemon(&paths).await?;
                 let resp = ipc::request(&paths, json!({"id": 1, "cmd": "plugin_load", "name": name})).await?;
+                print_resp(resp)
+            }
+            PluginCmd::Unload { name } => {
+                ipc::ensure_daemon(&paths).await?;
+                let resp = ipc::request(&paths, json!({"id": 1, "cmd": "plugin_unload", "name": name})).await?;
                 print_resp(resp)
             }
             PluginCmd::Fetch { peer, hash, name } => {

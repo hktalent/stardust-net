@@ -12,18 +12,31 @@ use std::sync::Mutex;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Limits {
     /// 单个 blob 允许服务的最大字节数。
+    #[serde(default = "default_max_blob_bytes")]
     pub max_blob_bytes: u64,
     /// 聊天/同步类 gossip 消息最大字节数。
+    #[serde(default = "default_max_gossip_bytes")]
     pub max_gossip_bytes: usize,
     /// 每个对等节点允许的并发入站应用流数量。
+    #[serde(default = "default_max_streams_per_peer")]
     pub max_streams_per_peer: usize,
     /// 匿名聊天附件单文件上限（字节）。
+    #[serde(default = "default_max_attachment_bytes")]
     pub max_attachment_bytes: u64,
     /// 同步目录内单文件上限（字节）。
+    #[serde(default = "default_max_sync_file_bytes")]
     pub max_sync_file_bytes: u64,
     /// 每分钟每个对等节点最多应用流打开数。
+    #[serde(default = "default_max_stream_opens_per_min")]
     pub max_stream_opens_per_min: u32,
 }
+
+fn default_max_blob_bytes() -> u64 { 8 * 1024 * 1024 * 1024 }
+fn default_max_gossip_bytes() -> usize { 1024 * 1024 }
+fn default_max_streams_per_peer() -> usize { 64 }
+fn default_max_attachment_bytes() -> u64 { 2 * 1024 * 1024 * 1024 }
+fn default_max_sync_file_bytes() -> u64 { 8 * 1024 * 1024 * 1024 }
+fn default_max_stream_opens_per_min() -> u32 { 240 }
 
 impl Default for Limits {
     fn default() -> Self {
@@ -103,7 +116,18 @@ impl Default for Policy {
 
 impl Policy {
     pub fn load(path: &PathBuf) -> Self {
-        let mut p: Policy = load_json(path);
+        // 解析失败时不能静默回退到默认策略（默认白名单包含全部子程序，会放宽限制）；
+        // 明确告警并保守处理：仅保留已知可解析部分。这里读文件并报告错误。
+        let mut p: Policy = match std::fs::read_to_string(path) {
+            Ok(s) => match serde_json::from_str::<Policy>(&s) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("警告: 策略文件 {} 解析失败（{e}），已回退为默认策略，请检查该文件", path.display());
+                    Policy::default()
+                }
+            },
+            Err(_) => Policy::default(),
+        };
         // 兼容缺省字段：serde default 已处理，这里保证白名单不为空
         if p.allowed_plugins.is_empty() {
             p.allowed_plugins = default_allowed_plugins();

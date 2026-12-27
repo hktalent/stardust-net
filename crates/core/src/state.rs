@@ -129,8 +129,15 @@ impl Shared {
     pub fn peer_addr(&self, node_id: &str) -> Option<iroh::EndpointAddr> {
         let map = self.peers.lock().unwrap();
         if let Some(t) = map.get(node_id).and_then(|p| p.ticket.as_ref()) {
+            if let Ok(tk) = t.parse::<iroh_tickets::endpoint::EndpointTicket>() {
+                return Some(tk.endpoint_addr().clone());
+            }
+            // 兼容旧版保存的 EndpointAddr JSON
             if let Ok(a) = serde_json::from_str::<iroh::EndpointAddr>(t) {
                 return Some(a);
+            }
+            if let Ok(id) = t.trim().parse::<EndpointId>() {
+                return Some(iroh::EndpointAddr::from(id));
             }
         }
         drop(map);

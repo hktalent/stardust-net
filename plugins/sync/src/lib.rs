@@ -27,6 +27,8 @@ pub const HI_INTERVAL_TICKS: u64 = 4;
 pub const PEER_TTL_MS: u64 = 45_000;
 /// 单条 gossip 索引分片的最大 JSON 字节数（核心层 gossip 上限默认 1MiB，留足余量）。
 pub const MAX_CHUNK_BYTES: usize = 24_000;
+/// 多久没有广播过索引就强制重播一次（最终一致：弥补对端暂停/离线期间错过的索引更新）。
+pub const INDEX_REBROADCAST_MS: u64 = 20_000;
 /// 默认忽略的目录名。
 pub const IGNORE_DIRS: &[&str] = &[".git", ".stardust", "node_modules", ".svn", ".hg", "__pycache__"];
 /// 默认忽略的文件名/后缀规则。
@@ -482,6 +484,14 @@ impl SyncPlugin {
             cx.effect(eff_gossip_leave(&topic));
         } else {
             cx.effect(eff_gossip_join(&topic));
+            // 恢复时主动向对端发带 resume 标记的心跳，请对端立即回播索引，追平暂停期间的变化
+            cx.effect(eff_gossip_send(&topic, json!({"t": "hi", "folder": id, "device": self.node_id(), "ts": self.host.now_ms(), "resume": true})));
+            let idx = self.indexes.get(id).cloned().unwrap_or_default();
+            self.broadcast_index(id, &idx, cx);
+            if let Some(f) = self.folders.iter_mut().find(|f| f.id == *id) {
+                f.last_broadcast_ms = self.host.now_ms();
+            }
+            self.last_sent_sig.insert(id.clone(), fnv1a(&serde_json::to_string(&idx.files).unwrap_or_default()) ^ idx.clock);
         }
         Ok(json!({"id": id, "enabled": !pause}))
     }
@@ -587,12 +597,15 @@ impl SyncPlugin {
             self.save_index(id);
             self.save_hash_cache();
         }
-        if let Some(f) = self.folders.iter_mut().find(|f| f.id == id) {
+        if let Some(f) = self.folders.iter_mut().find(|f| f.id == *id) {
             f.last_scan_ms = now;
         }
         // 计算索引摘要，避免无变化时重复广播
         let sig = fnv1a(&serde_json::to_string(&idx.files).unwrap_or_default()) ^ idx.clock;
-        let need_broadcast = changed || force || self.last_sent_sig.get(id).copied() != Some(sig);
+        // 即使本地无变化，只要距上次广播超过 INDEX_REBROADCAST_MS 也重播一次（反熵），
+        // 让暂停后恢复/曾短暂离线而错过索引更新的对端自动追平。
+        let stale = now.saturating_sub(folder.last_broadcast_ms) >= INDEX_REBROADCAST_MS;
+        let need_broadcast = changed || force || stale || self.last_sent_sig.get(id).copied() != Some(sig);
         if !folder.enabled {
             return Ok(0);
         }
@@ -608,7 +621,7 @@ impl SyncPlugin {
                 cx.effect(eff_blob_add(&req_id, &abs.to_string_lossy()));
             }
             self.broadcast_index(id, &idx, cx);
-            if let Some(f) = self.folders.iter_mut().find(|f| f.id == id) {
+            if let Some(f) = self.folders.iter_mut().find(|f| f.id == *id) {
                 f.last_broadcast_ms = now;
             }
             self.last_sent_sig.insert(id.to_string(), sig);
@@ -897,10 +910,11 @@ impl SyncPlugin {
         }
         match data.get("t").and_then(Value::as_str) {
             Some("hi") => {
+                let resume = data.get("resume").and_then(Value::as_bool).unwrap_or(false);
                 if let Some(f) = self.folders.iter_mut().find(|f| f.id == folder.id) {
                     let is_new = !f.peers.contains_key(from);
                     f.peers.insert(from.to_string(), self.host.now_ms());
-                    if is_new {
+                    if is_new || resume {
                         // 新设备出现：立即广播本机索引（即使为空，也用于探测/触发对端回播）并通知
                         let idx = self.indexes.get(&folder.id).cloned().unwrap_or_default();
                         self.broadcast_index(&folder.id, &idx, cx);

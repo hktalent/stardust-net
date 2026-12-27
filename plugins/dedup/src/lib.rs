@@ -148,7 +148,7 @@ pub fn plan(entries: &[FileEntry], hashes: &HashMap<PathBuf, String>, keep: Keep
         let k = pick_keeper(&group, keep);
         let target = group[k].path.clone();
         for (i, e) in group.iter().enumerate() {
-            if i != k {
+            if i != k && !same_inode(&e.path, &target) {
                 actions.push(Action::Link { path: e.path.clone(), target: target.clone() });
             }
         }
@@ -160,6 +160,24 @@ pub fn plan(entries: &[FileEntry], hashes: &HashMap<PathBuf, String>, keep: Keep
         _ => std::cmp::Ordering::Equal,
     });
     actions
+}
+
+/// 两个路径是否已经指向同一个文件（同一硬链接 / 同一 inode）。
+/// 已链接的副本不再重复列入清理计划，保证重复执行幂等。
+fn same_inode(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
 }
 
 /// 找出需要计算内容哈希的路径（大小重复组内所有普通文件）。

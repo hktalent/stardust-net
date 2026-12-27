@@ -288,4 +288,4 @@ cargo test --workspace          # 34 unit tests: policy / covenant / envelope / 
 bash scripts/build_plugins.sh   # release build and register the four submodules in the data directory
 ```
 
-Architecture, submodule ABI, protocols and the web console API are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Architecture, submodule ABI, protocols and the web console API are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The feature-by-feature verification matrix (101 items across core, social, tunnel, sync, dedup and the web console, plus the defects fixed during verification) is in [docs/VERIFICATION.md](docs/VERIFICATION.md) ([中文版](docs/VERIFICATION.zh-CN.md)).

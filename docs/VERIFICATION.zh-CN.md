@@ -1,0 +1,183 @@
+# 星尘之网 — 功能细化与逐条验证报告
+
+被测版本：0.8.0（release 工作区构建，macOS arm64；Windows/Linux 共用同一套 iroh P2P 栈与核心代码）
+验证日期：2026-12-27
+总体结论：**101 / 101 项验证全部 PASS**（主程序 core 25、高匿社交 social 21、本地服务转发 tunnel 13、工作成果同步 sync 17、重复文件清理 dedup 11、桌面控制台界面 ui 14）；`cargo test --workspace --release` **42 / 42 通过**。
+
+## 验证方法
+
+- 所有条目直接驱动真实 release 二进制（`stardust`）与真实子程序动态库，不使用 mock。
+- P2P 类条目使用两个全新节点（N1/N2，`use_relay=false`，通过票据互加），回环网络、无中继服务器：流量全部走直连加密 iroh QUIC；测试网络内 `sdn.51pwn.com`（HTTP 526）与 GitHub raw（404/超时）不可达，因此 P2P 更新源与三源降级回退是在真实网络条件下验证的。
+- 控制台界面通过 headless Chrome + CDP 驱动全新节点（`stardust web --listen 127.0.0.1:<port>`），断言 DOM 状态并截图。
+- 只有可观测结果（JSON 输出、对端状态、文件哈希/inode、DOM 状态、退出码）符合预期才算 PASS；每条记录命令与实测证据。
+
+## 架构与职责回顾（验证对象）
+
+- **主程序 core**：公约门禁、节点身份与票据、iroh 端点（P2P gossip / blobs / streams）、加密传输、对等节点与房间状态、策略引擎（白名单、资源限额、奖惩信任账本、封禁、分发开关）、子程序宿主（安装/校验/加载/卸载/三源更新）、本地 IPC 与命令行、内嵌 Web 控制台、共享 SDK（子程序唯一的网络/加密/存储提供者）。
+- **子程序**（动态库，不能独立运行，必须由主程序加载）：`social`、`tunnel`、`sync`、`dedup`；各自携带界面包，随模块加载/卸载一起出现或消失。
+
+## 本轮发现并修复的缺陷（验证驱动）
+
+| # | 缺陷 | 修复位置 | 修复内容 | 验证用例 |
+|---|---|---|---|---|
+| 1 | CLI 缺少 `plugin unload` 子命令（IPC `plugin_unload` 已存在） | `crates/core/src/main.rs` | 增加 `PluginCmd::Unload{name}` 及分发 | c12 |
+| 2 | `stardust policy trust <peer> -50` 的负数被 clap 当作参数标志 | `crates/core/src/main.rs` | `Trust.delta` 加 `allow_hyphen_values = true` | c08 |
+| 3 | `policy.json` 中 Limits 缺任一字段即整体反序列化失败，且静默回退默认策略（默认白名单更宽松） | `crates/core/src/policy.rs` | 六个 Limits 字段加 `#[serde(default)]` 默认函数；解析失败时 stderr 告警后回退 | c07 / c13 |
+| 4 | `peers.json` 存的是 `EndpointAddr` JSON 串，重启后解析失败（"忽略无效的节点票据"），已保存对端不重连，`peer list` 输出的票据也不能直接回填 `peer add` | `crates/core/src/runtime.rs`、`crates/core/src/state.rs` | 新增 `addr_to_ticket()`（标准 `EndpointTicket` 字符串）并持久化；解析兼容旧 JSON 形式并优先标准票 | c06 / s21 / y17 |
+| 5 | sync 对端在 `pause` 期间的变更在 `resume` 后追不平（无本地变化时不重播索引，对端 `hi` 非新节点不回播） | `plugins/sync/src/lib.rs` | 新增 `INDEX_REBROADCAST_MS = 20s` 反熵重播；`resume` 发带 `"resume": true` 的 hi 并立即广播索引；`handle_gossip` 对 `hi` 的 `is_new || resume` 回播 | y11 |
+| 6 | dedup `--apply` 之后复扫，已是指向真身硬链接的副本仍被重复列入 `Link` 计划（不幂等） | `plugins/dedup/src/lib.rs` | `plan()` 中新增 `same_inode()`（Unix dev+ino 比对），已同 inode 跳过 | d01 / d10 |
+
+## 逐条验证矩阵
+
+### 核心主程序 Core — 25 / 25 PASS
+
+| ID | Feature | Method | Evidence | Result |
+|---|---|---|---|---|
+| c01 | 公约查看（全文+摘要+同意状态） | stardust covenant | rc=0 len=729 | ✅ PASS |
+| c02 | 未同意公约时守护进程拒绝启动 | stardust daemon (fresh dir) | rc=1 msg=错误: 尚未同意当前版本《星尘之网社区公约》，请先运行: stardust init | ✅ PASS |
+| c03 | init：同意公约、生成随机身份（64 位 hex node_id，重复 init 幂等） | stardust init --agree-covenant ×2 | node_id=6e94b3135cee9906… len=64 same=True key=True | ✅ PASS |
+| c04 | 守护进程自动拉起 + status --json（节点ID/票据/无relay/已加载子模块） | plugin load（自动拉起）→ status --json | auto_start=True keys=['addr', 'bridges', 'data_dir', 'node_id', 'open_streams', 'peers_online', 'peers_total', 'plugins'] | ✅ PASS |
+| c05 | stop 停止守护进程 | stardust stop | rc=0 still_alive=False | ✅ PASS |
+| c06 | 对等节点管理：peer add <ticket>、peer list、发现后在线 | N2 peer add N1 ticket → 等待发现 → peer list | add=True online=True 等待=1.0s list_has_N1=True | ✅ PASS |
+| c07 | 策略查看：白名单 / 限额 / 分发开关 / 封禁 / 信任账本 | stardust policy show | keys=['policy', 'trust'] allowed=['social', 'tunnel', 'sync', 'dedup'] | ✅ PASS |
+| c08 | 策略奖惩：policy trust +30 / -50 → 信任分账本 | policy trust ×2 → policy show | score=-20 ledger_type=dict | ✅ PASS |
+| c09 | 策略封禁 / 解封节点 | policy block → show → unblock → show | blocked=True unblocked_after=True | ✅ PASS |
+| c10 | P2P 子程序分发开关（policy allow-dist --enable / 省略关闭） | policy allow-dist --enable → show → allow-dist → show | on=True off=True | ✅ PASS |
+| c11 | plugin install：复制动态库到 plugins/ 并登记 manifest（version/blake3/size） | plugin install ×4 → plugin list | social v0.1.0 size=604072 blake3=2c4695b9d786… | ✅ PASS |
+| c12 | 子程序加载 / 卸载 / 再加载（plugin load / unload / list） | plugin load social → list → unload → list → load | load=True list_loaded=True unloaded=True reloaded=True | ✅ PASS |
+| c13 | 策略白名单：不在 allowed_plugins 的子程序拒绝加载 | policy allowed_plugins=[social] → plugin load sync | rc=1 msg=插件 'sync' 不在策略白名单 allowed_plugins 中 | ✅ PASS |
+| c14 | manifest 校验和：动态库被篡改后拒绝加载 | append 1 byte to social dylib → plugin load social | rc=1 msg=子程序 social 的动态库校验和不匹配（manifest: 2c4695b9d7863136531b8a6086f9855320d24e5684832a793625e97c9891dc5a, 实际: 506e284d4f626f7104 | ✅ PASS |
+| c15 | 点击加载时 P2P 源更新：从对等节点取最新版本，校验 BLAKE3 后安装并加载 | N1 发布 social 0.8.0 → N2 plugin load social（HTTP 源不可达） | before=0.1.0 updated_to=0.8.0 from=p2p 0.79s | ✅ PASS |
+| c16 | 更新后 manifest 版本号与校验和已更新 | 读取 N2 manifest.json | v=0.8.0 blake3=2c4695b9d786… | ✅ PASS |
+| c17 | plugin fetch：经 P2P 分发获取子程序（需 allow_plugin_distribution + 对端信任分达标） | N6 policy allow-dist/trust 60 → plugin fetch <N2> <blake3> social | rc=0 out={
+  "blake3": "2c4695b9d7863136531b8a6086f9855320d24e5684832a793625e97c9891dc5a",
+  "file": "/tmp/sdv/n6/plugins/libstardust_plugin_social.d | ✅ PASS |
+| c18 | 分发安装成功奖励提供方信任分（+2） | plugin fetch 后 policy show 查看信任账本 | N2 trust=62 | ✅ PASS |
+| c19 | 未开启分发策略时 plugin fetch 被拒绝 | N6b 默认策略（allow_plugin_distribution=false）plugin fetch | rc=1 msg=策略禁止通过 P2P 分发子程序 (allow_plugin_distribution=false) | ✅ PASS |
+| c20 | 加载时多源并发检查更新：取最高版本（0.5.0/0.6.0 → 0.6.0）并校验后安装 | N3 两个 HTTP 源描述符（0.5.0、0.6.0）→ plugin load social | v=0.6.0 from=http sources=[('http', True, '0.5.0'), ('http', True, '0.6.0'), ('p2p', True, None)] 2.72s | ✅ PASS |
+| c21 | 已是最新版本时不重复更新（blake3 相同） | 再次 plugin load social | checked=True updated=False latest=0.6.0 | ✅ PASS |
+| c22 | plugin check-update：只检查不加载 | stardust plugin check-update social | checked=True updated=False | ✅ PASS |
+| c23 | 默认三源（sdn / GitHub / P2P）无可用更新时优雅降级并回退本地加载 | N3b 默认配置（真实网络）→ plugin load social | 3.82s sources=[('sdn', False, 'HTTP 526'), ('github', False, '请求失败: error sending request '), ('p2p', True, '')] | ✅ PASS |
+| c24 | 体积：子程序为最小化动态库、共用依赖在主程序 | stat 主程序与 4 个子程序 | main=9.20MB social=604KB tunnel=437KB sync=506KB dedup=391KB | ✅ PASS |
+| c25 | 子程序不链接网络/运行时库（网络、加密、存储均由主程序提供） | otool -L libstardust_plugin_social.dylib | /Users/51pwn/MyWork/stardust-net/target/release/build/stardust-plugin-social/19f8a63558f13d3a/out/libstardust_plugin_social.dylib / /usr/lib/libSystem.B.dylib | ✅ PASS |
+
+### 高匿社交 social — 21 / 21 PASS
+
+| ID | Feature | Method | Evidence | Result |
+|---|---|---|---|---|
+| s01 | whoami：免注册（节点身份即身份）、随机昵称/性别、默认自动删除 60 秒、默认接收目录 | social whoami ×2 | N1=星尘旅人2963/n N2=星尘旅人1138/n ttl=60 dl=/tmp/sdv/n1/data/social/received | ✅ PASS |
+| s02 | 个人资料：昵称/性别/头像(上传到 blob)/发现规则/下载目录/自动删除秒数 | social profile set … → show | nick=夜航员 gender=f rules=['星尘', '回声'] ttl=120 avatar_hash=031e4baf983b… dl=/tmp/sdv/dl1 | ✅ PASS |
+| s03 | profile：--clear-rules 清空规则；--auto-delete off 关闭自动删除、可再开启 | profile set --clear-rules --auto-delete off → show → 重新设置 | off=True on=True ttl=60 rules=['星尘'] | ✅ PASS |
+| s04 | 创建公开频道（名称+简介+接收类型过滤） | social channel create 星尘测试室 --desc … --receive image,video,audio,file | channel=星尘测试室 public=True topic=54cf91c3d9e7… | ✅ PASS |
+| s05 | 公开频道发现：其他节点 social discover --all 可见（名称/简介/成员数/归属昵称） | N2 social discover --all（等待公告广播） | found=True desc=暗号：回声验证 owner=夜航员 | ✅ PASS |
+| s06 | 发现规则过滤：按关键词匹配频道名/简介/昵称；不匹配则不可见 | discover --rule 暗号 / --rule 无关词 / 资料规则=星尘 后 discover | hit=['星尘测试室'] miss=[] by_profile=['星尘测试室'] | ✅ PASS |
+| s07 | 加入公开频道：成员列表互见（自己的“我”+ 对方节点/昵称） | N2 channel join → hi 握手 → N1/N2 channels 的 members | joined=True N1 见到 N2=True N2 见到 N1=True N2 成员=[('fc5c35b3', '夜航员', False), ('fd94ed1a', '(我)', True)] | ✅ PASS |
+| s08 | 文本消息：加密 P2P 频道传输，对端收到（来源节点/昵称/时间戳），本端标记 mine | N1 social send 星尘测试室 … → N2 social recv | N2 收到=True from=fc5c35b3b397 nick=夜航员 mine=False ts=1798379200530 | ✅ PASS |
+| s09 | 发送图片：自动识别 image，P2P 分块传输，对端落盘且 sha256 一致 | N1 social send-file 星尘测试室 photo.png → N2 recv 附件 path | send返回=0.02s uploading=True kind=image size=4166 sha256一致=True path=fc5c35-photo.png | ✅ PASS |
+| s10 | 发送视频：自动识别 video，对端落盘且 sha256 一致 | N1 send-file clip.mp4 → N2 recv | send返回=0.04s uploading=True kind=video size=30012 sha256一致=True path=fc5c35-clip.mp4 | ✅ PASS |
+| s11 | 发送语音/音频：自动识别 audio，对端落盘且 sha256 一致 | N1 send-file voice.m4a → N2 recv | send返回=0.02s uploading=True kind=audio size=12003 sha256一致=True path=fc5c35-voice.m4a | ✅ PASS |
+| s12 | 发送一般文件：识别 file，对端落盘且 sha256 一致 | N1 send-file report.pdf → N2 recv | send返回=0.02s uploading=True kind=file size=20009 sha256一致=True path=fc5c35-report.pdf | ✅ PASS |
+| s13 | 大文件（6MB）：send-file 立即返回（异步上传）、分块并发传输，对端完整接收 | N1 send-file big.bin(6MB) → 计时返回 → N2 recv 校验 sha256 | 返回耗时=0.02s send返回=0.02s uploading=True kind=file size=6291456 sha256一致=True path=fc5c35-big.bin | ✅ PASS |
+| s14 | 频道接收过滤：--receive none 时不接收任何附件（文字仍可达） | N2 创建 --receive none 频道 → N1 发文字+图片 → N2 recv | 文字到达=True 图片附件被接收=0 | ✅ PASS |
+| s15 | 匿名频道：随机令牌创建、凭令牌加入、不进入公开发现、昵称以假名显示 | N1 channel create --anon → N2 channel join --token … --name … → N1 send → N2 recv | label=anon-7882a674 token=7882a674… joined=True recv_nick=匿·8c5607c4 未进入发现=True | ✅ PASS |
+| s16 | 消息自动删除：从收到起倒计时（设为 6 秒验证），到期自动从本地删除 | N1 profile set --auto-delete 6 → send → 立即 recv 有 → 轮询等待消失 | 发送后可见=True 到期消失=True | ✅ PASS |
+| s17 | 一键清除聊天消息：清空指定频道 / clear --all 清空全部频道 | social clear 星尘测试室 → recv；send 两频道 → social clear --all → recv | 指定频道 cleared=2 剩余=0；全部 cleared=2 剩余=0 | ✅ PASS |
+| s18 | 离开频道：本端立即移除；对端收到 bye 后成员数下降 | N2 channel leave → N2/N1 channels | left=True N1_members_online=0 | ✅ PASS |
+| s19 | 事件订阅：stardust subscribe social/ --raw 实时收到 social/message 事件（JSON 行） | N2 subscribe social/ --raw（后台）→ N2 发送消息 → 读取事件流 | {"payload":{"channel":"静默文件室","from":"fd94ed1af2aa469b87702429b620f33d21c8d3312ad5ad990090ac08d7b04617","mine":true,"nickname":"星尘旅人1138","text":"订阅测试消息","ts_ms":17983792 | ✅ PASS |
+| s20 | 所有其他成员下线（45s 成员超时）→ 宽限 60s 后频道自动删除、停止广播 | 自毁测试室(N1+N2) → 停止 N2 守护进程 → 轮询 N1 channels 直至自动删除 | seen=True 自动删除=True 耗时=104s | ✅ PASS |
+| s21 | 守护进程重启后：已保存票据自动重连对等节点，无需重新添加（频道握手/消息恢复） | 停止并重启 N2 守护进程 → 等待 peer list 在线 → N1 建频道/N2 加入 → 成员互见 | 自动重连=True 成员互见=True | ✅ PASS |
+
+### 本地服务转发 tunnel — 13 / 13 PASS
+
+| ID | Feature | Method | Evidence | Result |
+|---|---|---|---|---|
+| t01 | expose 公开服务：服务名=自定义字符.6位唯一数字，生成 txxx:// 地址，默认广播 | tunnel expose 127.0.0.1:52061 --name xnxbbhsf --title 内网Web演示 --kind web | name=xnxbbhsf.456406 kind=web public_url=txxx://xnxbbhsf.456406 broadcast=True | ✅ PASS |
+| t02 | expose 默认规则：前缀 svc + 端口猜类型（22 ssh/3389 rdp/3306 db/9999 tcp），默认标题“名 (目标)” | tunnel expose 127.0.0.1:{22,3389,3306,9999} | 22→ssh(svc.534624); 3389→rdp(svc.537237); 3306→db(svc.609746); 9999→tcp(svc.669883) | ✅ PASS |
+| t03 | expose 参数校验：非法自定义字符、超长名称、缺少端口均拒绝 | tunnel expose … --name 中文 / 22 字符名 / 无端口目标 | 中文:1 超长:1 无端口:1 | ✅ PASS |
+| t04 | expose --private：私有服务不广播（仅持有服务名+节点ID 可见） | tunnel expose 127.0.0.1:52061 --name secret --private | name=secret.517442 broadcast=False private=True | ✅ PASS |
+| t05 | 服务发现：任意节点 tunnel services 可见公开服务（名称/标题/类型/所属节点），私有服务不可见 | N2 tunnel services（等待 svc 通告广播） | found=True title=内网Web演示 node=fc5c35b3b397 私有未泄漏=True | ✅ PASS |
+| t06 | 正向代理：tunnel open txxx://<服务名> 建立本地监听，HTTP 请求经加密 P2P 转发到内网 Web 服务 | N2 tunnel open txxx://xnxbbhsf.456406 --listen 127.0.0.1:0 → GET http://<listen>/hello?x=1 | listen=127.0.0.1:52131 req_id=br-xnxbbhsf.456406-1798379417784 响应含令牌=True body=<html><body>tunnel-ok de3191cf8d39 path=/hello?x=1</body></h | ✅ PASS |
+| t07 | 私有服务访问：对端不可发现，需 tunnel open <服务名> --peer <节点ID> 直连转发 | N2 tunnel open secret.517442 --peer <N1> → GET http://127.0.0.1:52134/p | listen=127.0.0.1:52134 响应含令牌=True body=<html><body>tunnel-ok de3191cf8d39 path=/p</body>< | ✅ PASS |
+| t08 | open 未发现的服务被拒绝并提示 | tunnel open nosuch.123456 | rc=1 msg=未发现公开服务 nosuch.123456（可能已下线/过期；私有服务请用 --peer <节点ID>） | ✅ PASS |
+| t09 | 任意 TCP 服务转发：本地监听经加密 P2P 流转发到对端 TCP 服务，双向字节一致 | N1 expose 127.0.0.1:52062 --kind tcp → N2 open → socket 发送 ping-<token> | listen=127.0.0.1:52149 收到=b'ECHO:ping-de3191cf8d39' | ✅ PASS |
+| t10 | 数据库类服务映射（kind=db）：访问者连接本地监听即被转发到内网数据库端口 | N1 expose 127.0.0.1:52064 --name pgsql --kind db → N2 open → 读取问候 | listen=127.0.0.1:52160 问候=b'DB-HELLO de3191cf8d39\n' | ✅ PASS |
+| t11 | 桥接管理：services.bridges 列出转发监听；tunnel close <req_id> 关闭本地监听 | N2 tunnel services → close <req_id> → 再 services + 连接测试 | bridges含监听=True close_rc=0 端口已关闭=True bridges剩余=3 | ✅ PASS |
+| t12 | 双向对等：N2 暴露服务，N1 发现并打开（无中心服务器，任意节点可提供/访问） | N2 expose --name fromn2 → N1 services 发现 → N1 open → GET /r | N1_remote含N2服务=True listen=127.0.0.1:52173 body=<html><body>tunnel-ok de3191cf8d39 path=/r</body></html> | ✅ PASS |
+| t13 | unexpose：服务从本机移除并向其它节点广播下线（svc_off） | N1 tunnel unexpose xnxbbhsf.456406 → N2 services | removed=xnxbbhsf.456406 N2 远端列表已移除=True | ✅ PASS |
+
+### 工作成果同步 sync — 17 / 17 PASS
+
+| ID | Feature | Method | Evidence | Result |
+|---|---|---|---|---|
+| y01 | sync add 参数校验：缺少密码 / 密码不足 6 位 / 目录不存在均拒绝 | sync add 缺 --secret / --secret 123 / 不存在目录 | 无密码:1 短密码:1 无目录:1 | ✅ PASS |
+| y02 | sync add：登记同步目录（id+密码派生 topic，密码不落盘；支持 --ignore 规则） | sync add /tmp/sdv/syncA --id proj --secret *** --ignore *.log,cache/ | id=proj topic=97563cc753dc18fc… enabled=True password_source=命令行 --secret | ✅ PASS |
+| y03 | 首次扫描：索引全部文件并跳过默认忽略(.git/node_modules/.DS_Store/.tmp)与自定义忽略(*.log、cache/) | 读取 sync status / sync list | files=4 bytes=307233 ignore=['*.log', 'cache/'] (期望 4 个文件) | ✅ PASS |
+| y04 | 同 id+同密码的两台设备派生相同 topic 并互相发现在线（peers_online） | sync add /tmp/sdv/syncB --id proj --secret *** → status peers_online | topic相同=True N1见N2=True N2见N1=True | ✅ PASS |
+| y05 | 初始同步（N1→N2）：文件/子目录/二进制/0 字节文件完整到达且 sha256 一致；被忽略文件不传输 | N1 预置文件 → N2 add 后等待落盘校验 | 全部一致=True 忽略文件泄漏=[] N2 files=4 bytes=307233 | ✅ PASS |
+| y06 | 反向同步（N2→N1）：新文件自动回传对端 | 在 /tmp/sdv/syncB 新建 from-b.txt → 等待 /tmp/sdv/syncA/from-b.txt | 到达且一致=True | ✅ PASS |
+| y07 | 修改同步：一端更新文件（mtime 更新）→ 对端覆盖为最新版本 | N1 改写 hello.txt → 等待 N2 内容更新 | N2 内容已更新=True | ✅ PASS |
+| y08 | 删除同步：一端删除 → 以墓碑形式广播 → 对端删除本地文件（tombstones 计数） | N1 删除 docs/readme.md → 等待 N2 文件消失 → status | N2已删除=True N1 tombstones=1 N2 tombstones=1 | ✅ PASS |
+| y09 | 冲突处理：两端同时修改同一文件 → 保留本地副本为 name.conflict-<时间戳>.ext，主文件采用较新版本并继续双向同步 | N2 写 conflict.txt → 同步后 N1 以更新 mtime 改写 → 等待 N2 生成冲突副本 | N2冲突副本=conflict.conflict-1798379664.txt 主文件=from-n1-newer | ✅ PASS |
+| y10 | 大文件同步（3MB 二进制）：经 iroh blobs 分块传输，落盘 sha256 一致 | N1 写入 docs/sub/big3m.bin(3MB) → 等待 N2 落盘校验 | 一致=True 耗时=5.0s | ✅ PASS |
+| y11 | 暂停/恢复同步：pause 后不接收不发送（enabled=false），resume 后自动补齐 | N2 sync pause proj → N1 新建 paused.txt → 10s 后检查 → resume → 等待到达 | 暂停时enabled=False 暂停期间未同步=True resume后补齐=True | ✅ PASS |
+| y12 | 立即同步：sync now [目录ID] 触发一次强制扫描与广播 | sync now proj | results=[{'id': 'proj', 'uploaded': 0}] | ✅ PASS |
+| y13 | 状态查询：sync status 返回 files/tombstones/bytes/peers_online/waiting_downloads/last_scan_ms，扫描间隔 4 秒 | sync status | keys=['bytes', 'enabled', 'files', 'id', 'last_scan_ms', 'path', 'peers_online', 'tombstones', 'waiting_downloads'] scan_interval_s=4 | ✅ PASS |
+| y14 | 同步事件订阅：stardust subscribe sync/ 实时收到 sync/event（peer_online/downloaded/deleted） | N2 subscribe sync/ --raw → N1 新建 event.txt → 读取事件流 | {"payload":{"action":"downloaded","folder":"proj","path":"event.txt","size":12},"topic":"sync/event"} | ✅ PASS |
+| y15 | 密码隔离：相同目录 id 但密码不同 → topic 不同，发现不到对端、不接收任何文件 | 全新节点 N8 sync add --id proj --secret wrong-pass-999 → 等待 10s → status/文件 | topic不同=True peers_online=[] 目录文件=[] | ✅ PASS |
+| y16 | 移除同步目录：sync remove 停止同步但保留本地文件 | N2 sync remove proj → list + 检查本地文件 | removed=proj 剩余目录=0 本地文件保留=True | ✅ PASS |
+| y17 | 重启持久化：守护进程重启后同步目录、索引与启用状态保留并继续工作 | 重启 N1 守护进程 → sync list / status proj | folders=['proj'] files=10 enabled=True | ✅ PASS |
+
+### 重复文件清理 dedup — 11 / 11 PASS
+
+| ID | Feature | Method | Evidence | Result |
+|---|---|---|---|---|
+| d01 | 默认 dry-run 演练：只输出清理计划（planned/items 原因），不改动任何文件 | dedup scan /tmp/sdv/dd/work（不带 --apply） | mode=dry-run planned=10 applied=0 原文件inode未变=True 条目含空文件/临时/失效链接/硬链接原因=True | ✅ PASS |
+| d02 | 按需哈希：仅对“大小相同且出现多次”的普通文件计算内容哈希（此处 3 份重复+2 个同大小不同内容=5） | dedup scan /tmp/sdv/dd/work | scanned_files=14 hashed_files=5 planned=10 | ✅ PASS |
+| d03 | --apply 去重：相同内容只保留一份真身（默认 keep oldest），其余替换为指向真身的硬链接（同一 inode） | dedup scan /tmp/sdv/dd/work --apply | planned=10 applied=10 failed=0 硬链接数=2 同inode=True 保留真身=a/doc.txt freed_bytes=24 | ✅ PASS |
+| d04 | 清除=移入回收站：0 字节空文件、临时/备份文件、失效符号链接进入回收站；有效符号链接、唯一文件、.git 保留 | 扫描后检查 /tmp/sdv/dd/work 与回收站 /tmp/sdv/n9/data/dedup/trash | 回收站含=['.DS_Store', 'Thumbs.db', 'backup.bak', 'draft.tmp', 'empty.txt', 'link-broken', 'script.pyc', '~$report.docx'] 有效符号链接保留=True 真身保留=True | ✅ PASS |
+| d05 | 保留策略 --keep：newest 保留最新修改的一份；path 保留路径字典序最靠前的一份；非法策略报错 | dedup scan <dir> --apply --keep newest|path|bogus | newest保留=z-new.txt(True) path保留=a.txt(True) 非法策略rc=1 | ✅ PASS |
+| d06 | 配置持久化：dedup config --trash 自定义回收站并保存，后续 scan 默认使用该回收站 | dedup config --trash /tmp/sdv/dd/trash2 → dedup config → dedup scan /tmp/sdv/dd/cfgtest --apply | 配置=True 结果trash_dir=/tmp/sdv/dd/trash2 文件入回收站=True | ✅ PASS |
+| d07 | 扫描跳过回收站自身与数据目录（不递归清理回收站里的文件） | dedup scan /tmp/sdv/dd/skip --trash /tmp/sdv/dd/skip/inner-trash | planned=1 命中=['real-empty.txt'] | ✅ PASS |
+| d08 | 多目录扫描：一次 scan 可传多个目录；不存在的目录报错 | dedup scan /tmp/sdv/dd/ra /tmp/sdv/dd/rb；dedup scan <不存在> | planned=2 不存在目录rc=1 | ✅ PASS |
+| d09 | 结果字段完整：mode/scanned_files/hashed_files/planned/applied/failed/freed_bytes/trash_dir/items | dedup scan 输出 JSON 字段检查 | keys=['applied', 'failed', 'freed_bytes', 'hashed_files', 'items', 'mode', 'planned', 'scanned_files', 'trash_dir'] | ✅ PASS |
+| d10 | 重复执行幂等：--apply 之后再次扫描，已硬链接的副本不再重复列入计划 | dedup scan /tmp/sdv/dd/work（--apply 之后复扫） | 再次扫描 planned=0 仍计划硬链接=False | ✅ PASS |
+| d11 | 子程序自带界面包：dedup ui 返回 html/css/js/i18n（随模块加载/卸载） | stardust dedup ui | id=dedup html_len=1630 keys=['css', 'html', 'i18n', 'icon', 'id', 'js', 'order', 'title'] | ✅ PASS |
+
+### 桌面控制台界面 Web console UI — 14 / 14 PASS
+
+| ID | Feature | Method | Evidence | Result |
+|---|---|---|---|---|
+| u01 | 控制台首页可打开并显示守护进程运行状态、导航（总览/策略/参数） | headless Chrome 打开全新节点控制台首页（1440x900），截图 /tmp/sdv/ui-dash.png | {"view":"dash","title":"Stardust Net · Console","navs":["dash","tunnel","sync","dedup","policy","config"],"h1":"Dashboard"} | ✅ PASS |
+| u02 | 公共 site-links footer 固定在底部、始终可见，且为浮动层 | 检查 footer.app-footer 计算样式 fixed / 贴底 / 链接数，滚动后复查 | {"o":{"pos":"fixed","bottom":0,"h":40,"links":9,"text":"选股策略\n高匿聊天\n智见股市\nAI Tags\n见到你\n音乐\n噪声采集\n关于\nGitHub"},"o2":{"pos":"fixed","visible":true}} | ✅ PASS |
+| u03 | 中英文双语切换：默认跟随浏览器/系统语言，一键切换全部界面文案 | 调用 toggleLang() 来回两次，比对 <html lang> 与页面标题 | {"L0":{"lang":"en","t":"Dashboard","appLang":"en"},"L1":{"lang":"zh-CN","t":"仪表盘"},"L2":{"lang":"en","t":"Dashboard"}} | ✅ PASS |
+| u04 | 总览页展示 4 个子程序卡片（名称/版本/加载状态/操作按钮） | 读取总览页 .pcard 卡片与 state.plugins | {"cards":[{"name":"social","btn":"Load","loaded":false},{"name":"tunnel","btn":"Unload","loaded":true},{"name":"sync","btn":"Unload","loaded":true},{"name":"dedup","btn":"Unload","loaded":true}],"plugins":[{"n":"social","l":false},{"n":"tunnel","l":true},{"n":"sync","l":true},{"n":"dedup","l":true}]} | ✅ PASS |
+| u05 | 点击子程序卡片“加载”：按钮进入检查更新态，从 sdn/GitHub/P2P 检查后加载并出现该模块导航入口 | 点击 social 卡片“Load”按钮，轮询按钮禁用态/state.pluginUi/toast；截图 ui-loaded.png | {"before":{"loaded":false,"nav":false},"during":{"btn":"⏳ Checking…","disabled":true},"after":{"loaded":true,"ui":true,"nav":true,"toasts":["social loaded (checked sdn / GitHub / P2P, already up to date)"]}} | ✅ PASS |
+| u06 | 社交界面由子程序提供：4 个图标按钮 + 4 个浮动图层（默认全部收起），聊天区占满 | 进入社交视图统计 #sd-rail .rail-btn、.sd-modal 展开数、聊天区宽度；截图 ui-social.png | {"rail":4,"mods":4,"open":0,"chatW":1076,"inputBottom":null,"view":true} | ✅ PASS |
+| u07 | 卸载子程序后其界面、导航、视图全部移除且不可访问（回退到总览） | 点击 social 卡片“Unload”，检查状态/导航/视图 DOM；nav('social') 回退总览 | {"afterUnload":{"loaded":false,"ui":false,"view":false,"nav":false},"navAfterUnload":{"view":"dash","cur":"view-dash"}} | ✅ PASS |
+| u08 | 加载 tunnel 子程序后出现其专属界面（服务暴露表单/列表），由子程序 ui 包渲染 | 加载 tunnel 进入其视图统计控件；截图 ui-tunnel.png | {"ui":true,"view":true,"active":"view-tunnel","text":"Expose a local service\nMap a LAN service to name.number (txxx://…)\nTarget host:port (LAN IP/port, e.g. 172.26.90.66:8879)\nCustom label (lowercase letters/digits","inputs":11} | ✅ PASS |
+| u09 | 加载 sync 子程序后出现其专属界面（同步目录/密码/状态） | 加载 sync 进入其视图；截图 ui-sync.png | {"ui":true,"view":true,"active":"view-sync","text":"Add a sync folder\nDevices with the same folder ID + password sync with each other (password is never stored; it only derives the encrypted topic)\nLocal folder p","inputs":6} | ✅ PASS |
+| u10 | 加载 dedup 子程序后出现其专属界面（扫描目录/干跑/执行按钮） | 加载 dedup 进入其视图；截图 ui-dedup.png | {"ui":true,"view":true,"active":"view-dedup","text":"Duplicate / empty / temp file cleanup\nIdentical files keep one real copy and the rest become hard links; empty and temp files go to trash\nFolders to clean (one ","inputs":4} | ✅ PASS |
+| u11 | 策略页可查看与编辑：信任分/白名单/限额/网络开关 | 进入策略页统计输入控件与文案；截图 ui-policy.png | {"active":"view-policy","text":"Basic policy\nApplied immediately (policy.json)\nSubmodules allowed to load (others are rejected)\nsocial\ntunnel\nsync\ndedup\nAllow P2P submodule distribution\nAccept inbound application streams (service tunnel)\nMin trust for distribution\nBan threshold (below is denied)\nInitial trust\nSave basic policy\nResource limits\nUnits: bytes / count\nMax blob size (default 8 GiB = 8589934592)\nMax gossip message (default 1 MiB = 1048576)\nMax attachment (default 2 GiB)\nMax sync file (default 8 GiB)\nConcurrent streams per peer (default 64)\nStream opens per peer pe | ✅ PASS |
+| u12 | 参数页可查看与保存运行参数（监听、中继、更新源等） | 进入参数页统计输入控件；截图 ui-config.png | {"active":"view-config","inputs":5,"text":"Node settings\nconfig.json\nUse public relay and address discovery (N0); when off, direct connections only and tickets must be added manually\nALPN prefix\nBootstra"} | ✅ PASS |
+| u13 | 切换语言后主程序与已加载子程序的导航/界面文案同步切换 | 切换语言前后比对主导航+子程序导航文案 | {"n1":["◈仪表盘","⇄本地服务转发","⟳工作成果同步","✦重复文件清理","🛡策略库","⚙节点参数"],"n2":["◈Dashboard","⇄Service Tunnel","⟳Work Sync","✦Duplicate Cleanup","🛡Policy","⚙Node Settings"]} | ✅ PASS |
+| u14 | 浏览器控制台无未捕获 JS 异常（全流程操作） | 统计整轮 CDP 会话 Runtime.exceptionThrown 数量 | errors=[] | ✅ PASS |
+
+## 复现
+
+```bash
+cargo build --release -p stardust-net -p stardust-plugin-social -p stardust-plugin-tunnel -p stardust-plugin-sync -p stardust-plugin-dedup
+cargo test --workspace --release
+# 全新节点，dedup 可离线执行（无需守护进程）
+stardust --data-dir /tmp/sd-demo init --agree-covenant
+stardust --data-dir /tmp/sd-demo plugin install target/release/libstardust_plugin_dedup.dylib
+stardust --data-dir /tmp/sd-demo dedup scan /path/to/dir            # 演练
+stardust --data-dir /tmp/sd-demo dedup scan /path/to/dir --apply    # 留一份真身，其余硬链接；空/临时/失效链接入回收站
+# Web 控制台
+stardust --data-dir /tmp/sd-demo web --listen 127.0.0.1:9471 --no-open --token <token>
+```
+
+## 说明
+
+- 体积：主程序 ≈ 9.2 MB；子程序 social ≈ 604 KB、tunnel ≈ 437 KB、sync ≈ 506 KB、dedup ≈ 391 KB；子程序均不链接 iroh/tokio/rustls/reqwest。
+- 报告中所有昵称、票据、密码、路径均为合成测试值。
+- 平台范围：第一阶段 Windows/macOS/Linux 共用同一套 Rust + iroh 代码（本次在 macOS arm64 上实测），移动端为第二阶段。

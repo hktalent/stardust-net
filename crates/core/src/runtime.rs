@@ -33,7 +33,18 @@ pub fn parse_node_ticket(s: &str) -> Result<EndpointAddr, String> {
     if let Ok(id) = t.parse::<iroh::EndpointId>() {
         return Ok(EndpointAddr::from(id));
     }
+    // 兼容旧版 peers.json 中保存的 EndpointAddr JSON 形式（{id, addrs}）
+    if t.starts_with('{') {
+        if let Ok(addr) = serde_json::from_str::<EndpointAddr>(t) {
+            return Ok(addr);
+        }
+    }
     Err("不是合法的 node ticket 或节点 ID".to_string())
+}
+
+/// 把节点地址编码为标准 EndpointTicket 字符串（可持久化，也可直接传给 `peer add`）。
+pub fn addr_to_ticket(addr: &EndpointAddr) -> String {
+    iroh_tickets::endpoint::EndpointTicket::new(addr.clone()).to_string()
 }
 
 #[derive(Clone)]
@@ -191,7 +202,7 @@ impl RuntimeHandle {
                     Ok(addr) => {
                         self.shared.memory_lookup.add_endpoint_info(addr.clone());
                         let id = addr.id;
-                        self.shared.touch_peer(&id.to_string(), Some(serde_json::to_string(&addr).unwrap_or_default()));
+                        self.shared.touch_peer(&id.to_string(), Some(addr_to_ticket(&addr)));
                         self.hub.join_peer_everywhere(id).await;
                         self.peers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
                         json!({"ok": true, "output": {"node_id": id.to_string()}})
@@ -633,7 +644,7 @@ pub async fn run_daemon(
             memory_lookup.add_endpoint_info(addr.clone());
             let id = addr.id.to_string();
             if id != identity.node_id() {
-                shared.touch_peer(&id, Some(serde_json::to_string(&addr).unwrap_or_default()));
+                shared.touch_peer(&id, Some(addr_to_ticket(&addr)));
             }
         } else {
             crate::log_line("warn", &format!("忽略无效的节点票据: {}", crate::util::short(&t, 40)));
@@ -827,7 +838,7 @@ async fn handle_discovery_hello(shared: &Arc<Shared>, hub: &Arc<GossipHub>, from
         return;
     }
     shared.memory_lookup.add_endpoint_info(addr.clone());
-    let is_new = shared.touch_peer(from, Some(serde_json::to_string(&addr).unwrap_or_default()));
+    let is_new = shared.touch_peer(from, Some(addr_to_ticket(&addr)));
     rt.peers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     if is_new {
         crate::log_line("info", &format!("发现新节点 {from}"));
