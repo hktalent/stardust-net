@@ -86,7 +86,12 @@
   "social.join": "加入",
   "social.alreadyIn": "已加入",
   "social.channelGone": "频道已不存在（可能所有成员下线自动删除）",
-  "social.sendFail": "发送失败"
+  "social.sendFail": "发送失败",
+  "social.guestPrefix": "访客",
+  "social.rndTip": "换一组随机默认值",
+  "social.enterHint": "输入框已填好随机默认值：在「频道名 / 简介」里回车 = 创建公开频道并进入；在「本地标签 / 匿名令牌」里回车 = 开启匿名聊天（粘贴别人的令牌再回车 = 加入对方的匿名频道）。",
+  "social.copyToken": "复制令牌",
+  "social.tokenCopied": "匿名频道令牌已复制"
  },
  "en": {
   "social.profile": "Profile",
@@ -175,6 +180,11 @@
   "social.join": "Join",
   "social.alreadyIn": "Joined",
   "social.channelGone": "Channel no longer exists (auto-removed when all members went offline)",
-  "social.sendFail": "Send failed"
+  "social.sendFail": "Send failed",
+  "social.guestPrefix": "guest",
+  "social.rndTip": "New random defaults",
+  "social.enterHint": "Inputs are pre-filled with random defaults: press Enter in “Channel name / Description” to create and enter a public channel; press Enter in “Local label / Anonymous token” to start an anonymous chat (paste someone else's token and press Enter to join their anonymous channel).",
+  "social.copyToken": "Copy token",
+  "social.tokenCopied": "Anonymous channel token copied"
  }
 }

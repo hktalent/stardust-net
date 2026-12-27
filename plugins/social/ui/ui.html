@@ -49,7 +49,9 @@
                   <input type="text" id="new-ch-desc" data-i-ph="social.descPh" placeholder="简介（可选）" style="flex:1">
                   <button class="primary sm" onclick="createChannel(false)" data-i="social.createPublic">创建公开</button>
                   <button class="sm" onclick="createChannel(true)" data-i="social.createAnon">创建匿名</button>
+                  <button class="ghost sm" onclick="randomChatDefaults(true)" data-i-title="social.rndTip" title="换一组随机默认值">🎲</button>
                 </div>
+                <div class="hint" data-i="social.enterHint"></div>
                 <div class="row">
                   <input type="text" id="anon-token" data-i-ph="social.anonTokenPh" placeholder="匿名频道令牌" style="flex:1">
                   <input type="text" id="anon-name" data-i-ph="social.anonLabelPh" placeholder="本地标签" style="width:110px">

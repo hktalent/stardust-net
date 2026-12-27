@@ -1,4 +1,5 @@
 /* ---------------- 服务转发 ---------------- */
+(() => { const d = { own:[], remote:[], bridges:{} }; for (const k of Object.keys(d)) if (state.tunnel[k] === undefined) state.tunnel[k] = d[k]; })();
 async function refreshTunnel(){
   try{
     const out = await call('tunnel','services');

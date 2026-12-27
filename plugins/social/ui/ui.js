@@ -1,4 +1,7 @@
 /* ---------------- 社交 ---------------- */
+/* 私有状态默认值：主程序壳只创建空对象 state.social，这里补齐字段 */
+(() => { const d = { channels:[], discovered:[], sel:null, messages:[], profile:null, pending:[], ttl:60, clockSkew:0, autoToken:'' };
+  for (const k of Object.keys(d)) if (state.social[k] === undefined) state.social[k] = d[k]; })();
 async function loadSocial(){
   const info = await call('social','whoami');
   state.social.profile = info.profile;
@@ -134,34 +137,75 @@ function tickCountdowns(){
 function renderChatHead(){
   const c = state.social.channels.find(x => x.name === state.social.sel);
   $('chat-title').textContent = c ? c.name : t('social.chat.none');
-  $('chat-badges').innerHTML = c ? ((c.public?`<span class="badge v">${t('social.public')}</span>`:`<span class="badge a">${t('social.anon')}</span>`) + ' <span class="badge">' + t('social.recvTag',{x: (c.receive||[]).join('/')||t('social.recvNone')}) + '</span>') : '';
+  $('chat-badges').innerHTML = c ? ((c.public?`<span class="badge v">${t('social.public')}</span>`:`<span class="badge a">${t('social.anon')}</span>`) + ' <span class="badge">' + t('social.recvTag',{x: (c.receive||[]).join('/')||t('social.recvNone')}) + '</span>' + (c.anon && c.token ? ` <button class="sm ghost" onclick="copyAnonToken('${esc(c.token)}')" title="${esc(c.token)}">${t('social.copyToken')}</button>` : '')) : '';
   const others = c ? (c.members||[]).filter(m=>!m.self).map(m=>m.nickname) : [];
   $('chat-members').textContent = c ? t('social.chat.online',{names: others.length ? others.join(', ') : t('social.onlyMe')}) : '';
 }
+/* ---- 随机默认值：创建/发起聊天无需手工填写，回车即可开启聊天 ---- */
+const SD_CH_WORDS = ['星尘','夜航','极光','深空','雾海','回声','蓝图','量子','流星','暗礁','云隙','月台','微光','长风','浮岛','碎星'];
+const SD_DESC_ZH = ['随便聊聊','匿名闲聊','摸鱼中','随便看看','夜聊','在线等'];
+const SD_DESC_EN = ['just chatting','anonymous talk','taking a break','hangout','night talk','say hi'];
+window.sdRand = (n) => { const a = new Uint32Array(n); (self.crypto && crypto.getRandomValues) ? crypto.getRandomValues(a) : a.fill(Math.floor(Math.random()*0xffffffff)); return a; };
+window.sdHex = (len) => { const b = new Uint8Array(Math.ceil(len/2)); (self.crypto && crypto.getRandomValues) ? crypto.getRandomValues(b) : b.forEach((_,i,a)=>a[i]=Math.floor(Math.random()*256)); return Array.from(b, x => x.toString(16).padStart(2,'0')).join('').slice(0, len); };
+window.randomChatDefaults = (force) => {
+  const pick = (arr) => arr[sdRand(1)[0] % arr.length];
+  const setv = (el, v) => { if (el && (force || !String(el.value).trim())) el.value = v; };
+  setv($('new-ch-name'), pick(SD_CH_WORDS) + '-' + (100 + sdRand(1)[0] % 900));
+  setv($('new-ch-desc'), pick(state.lang === 'zh' ? SD_DESC_ZH : SD_DESC_EN) + ' · ' + (1000 + sdRand(1)[0] % 9000));
+  setv($('anon-name'), t('social.guestPrefix') + '-' + sdHex(4));
+  setv($('anon-token'), sdHex(32));
+  state.social.autoToken = $('anon-token') ? $('anon-token').value.trim() : '';
+  // 回车 = 一键开启聊天：公开输入框 → 创建公开频道；匿名输入框 → 未改动随机令牌时创建匿名频道，粘贴了别的令牌则加入
+  const onEnter = (el, fn) => {
+    if (!el || el.dataset.sdEnter === '1') return;
+    el.dataset.sdEnter = '1';
+    el.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); fn(); } });
+  };
+  onEnter($('new-ch-name'), () => createChannel(false));
+  onEnter($('new-ch-desc'), () => createChannel(false));
+  const anonEnter = () => {
+    const tok = ($('anon-token') && $('anon-token').value.trim()) || '';
+    if (!tok) { randomChatDefaults(true); createChannel(true); }
+    else if (tok === state.social.autoToken) createChannel(true);
+    else joinAnon();
+  };
+  onEnter($('anon-name'), anonEnter);
+  onEnter($('anon-token'), anonEnter);
+};
+window.copyAnonToken = (tok) => { try{ copyText(tok); }catch(e){} toast(t('social.tokenCopied'), 'ok'); };
 window.createChannel = async (anon) => {
   const name = $('new-ch-name').value.trim();
   try{
     if(anon){
-      const args = ['create','--anon']; const tok = $('anon-token').value.trim(); if(tok) args.push('--token', tok);
+      const args = ['create','--anon'];
+      const tok = $('anon-token').value.trim(); if(tok) args.push('--token', tok);
+      const label = $('anon-name').value.trim(); if(label) args.push(label);
       const r = await call('social','channel',...args);
       toast(t('social.anonCreated',{ch:r.channel, tok:r.token}), 'ok');
-      $('anon-token').value = r.token; state.social.sel = r.channel;
+      state.social.sel = r.channel;
+      $('new-ch-name').value=''; $('new-ch-desc').value=''; $('anon-name').value=''; $('anon-token').value='';
+      randomChatDefaults(false);   // 换一组新的随机默认值，随时可再次回车开新聊天
     } else {
       if(!name){ toast(t('social.needName'),'err'); return; }
       const args = ['create', name, '--receive', $('new-ch-recv').value, '--desc', $('new-ch-desc').value.trim()];
       await call('social','channel',...args);
-      toast(t('social.publicCreated',{name}), 'ok'); state.social.sel = name; $('new-ch-name').value=''; $('new-ch-desc').value='';
+      toast(t('social.publicCreated',{name}), 'ok'); state.social.sel = name;
+      $('new-ch-name').value=''; $('new-ch-desc').value='';
+      randomChatDefaults(false);
     }
     await loadChannels(); await loadMessages();
   }catch(e){ toast(e.message,'err'); }
 };
 window.joinAnon = async () => {
-  const token = $('anon-token').value.trim(); const label = $('anon-name').value.trim();
+  let token = $('anon-token').value.trim(); const label = $('anon-name').value.trim();
   if(!token){ toast(t('social.needToken'),'err'); return; }
   try{
     const args = ['join','--token',token]; if(label) args.push('--name', label);
     const r = await call('social','channel',...args);
-    toast(t('social.joinedAnon',{name:r.joined}), 'ok'); state.social.sel = r.joined; await loadChannels(); await loadMessages();
+    toast(t('social.joinedAnon',{name:r.joined}), 'ok'); state.social.sel = r.joined;
+    $('anon-token').value=''; $('anon-name').value='';
+    randomChatDefaults(false);
+    await loadChannels(); await loadMessages();
   }catch(e){ toast(e.message,'err'); }
 };
 window.joinPublic = async (name) => {
@@ -275,6 +319,7 @@ SD.on({
       setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'social' || !state.social.sel) return; loadMessages().catch(()=>{}); }, 4000);
       setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'social') return; tickCountdowns(); }, 1000);
     }
+    randomChatDefaults(false);
     await loadSocial();
   },
   hide: () => { const c = document.querySelector('.content'); if (c) c.classList.remove('content-fixed'); },

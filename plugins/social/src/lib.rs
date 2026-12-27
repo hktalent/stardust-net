@@ -594,6 +594,7 @@ impl SocialPlugin {
                     "public": c.public,
                     "anon": c.anon,
                     "creator": c.creator,
+                    "token": c.token,
                     "topic": c.topic,
                     "desc": c.desc,
                     "receive": c.receive.to_vec(),

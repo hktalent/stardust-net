@@ -1,4 +1,5 @@
 /* ---------------- 同步 ---------------- */
+(() => { const d = { folders:[], status:[] }; for (const k of Object.keys(d)) if (state.sync[k] === undefined) state.sync[k] = d[k]; })();
 async function refreshSync(){
   try{
     const [list, st] = await Promise.all([call('sync','list'), call('sync','status')]);
