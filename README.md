@@ -1,47 +1,49 @@
-# 星尘之网（Stardust Net）
+# Stardust Net
 
-去中心化、高匿名、端到端加密的 P2P 通信网络。**无注册、无服务器、无中心**：节点身份是本机生成的一对 Ed25519 密钥，节点之间用 [iroh](https://iroh.computer)（QUIC + 中继打洞 / 直连）建立加密连接，消息与文件全部点对点传输。
+**English** | [简体中文](README.zh-CN.md)
 
-> 当前阶段：**第一阶段（桌面端：Windows / macOS / Linux）**，Rust 主程序 + 四个以动态库形式分发的子程序。
+A decentralized, anonymous, end-to-end encrypted P2P communication network. **No sign-up, no servers, no central authority**: a node's identity is an Ed25519 key pair generated locally, nodes connect to each other through [iroh](https://iroh.computer) (QUIC + relay hole-punching / direct connections), and every message and file travels peer to peer.
+
+> Current stage: **Phase 1 (desktop: Windows / macOS / Linux)** — a Rust host program plus four submodules shipped as dynamic libraries.
 
 ---
 
-## 一、设计要点
+## 1. Design Highlights
 
-| 要求 | 落地方式 |
+| Requirement | How it is done |
 | --- | --- |
-| 主语言 Rust | 全仓库 Rust（workspace：`crates/core`、`crates/sdk`、`plugins/*`） |
-| 最底层加密 P2P | 主程序直接基于 `iroh` 1.x：`Endpoint`（QUIC/TLS 1.3）、`iroh-gossip`（群组广播）、`iroh-blobs`（BLAKE3 内容寻址文件传输） |
-| 基础文件传输 | 主程序统一管理 blob 存储与下载（`iroh-blobs`，带身份校验与大小上限策略） |
-| 策略库（奖惩/限制/分发） | 主程序 `policy.rs`：插件白名单、流量与大小限制、信任分（奖惩账本）、封禁、子程序 P2P 分发开关 |
-| 子程序分发 | 子程序是 `cdylib`（`.dylib`/`.so`/`.dll`），由主程序 `plugin install / fetch / load` 管理；**不能独立运行** |
-| 共用依赖放主程序 | 子程序只依赖 `stardust-sdk`（~300 行，纯 JSON FFI）与 `serde_json`；tokio / iroh / 加密 / 存储全在主程序二进制里 |
-| 模块最小化 | 子程序不链接任何网络/加密库，单个子程序 release 动态库约 0.4~0.5 MB、主程序约 8.4 MB；用不到的子程序不会被加载 |
-| 命令行运行 | `stardust <子程序> <命令> ...`，例如 `stardust social send 频道 你好`；守护进程按需自动在后台拉起 |
-| 0、公约功能 | `stardust covenant` 查看《星尘之网社区公约》v1.0；`stardust init --agree-covenant` 同意后写 `init.json`（含公约 BLAKE3 摘要 + 节点 ID）；守护进程启动校验不同意/被篡改即拒绝启动 |
+| Rust as the primary language | The whole repository is Rust (workspace: `crates/core`, `crates/sdk`, `plugins/*`) |
+| Encrypted P2P at the lowest layer | The host is built directly on `iroh` 1.x: `Endpoint` (QUIC/TLS 1.3), `iroh-gossip` (group broadcast), `iroh-blobs` (BLAKE3 content-addressed file transfer) |
+| Basic file transfer | The host owns blob storage and downloads (`iroh-blobs`, with identity checks and size limits from the policy) |
+| Policy engine (rewards/limits/distribution) | `policy.rs` in the host: submodule whitelist, traffic and size limits, trust score (reward/penalty ledger), blocklist, P2P submodule distribution switch |
+| Submodule distribution | Submodules are `cdylib` libraries (`.dylib`/`.so`/`.dll`) managed by `plugin install / fetch / load`; **they cannot run on their own** |
+| Shared dependencies live in the host | Submodules depend only on `stardust-sdk` (~300 lines, plain JSON FFI) and `serde_json`; tokio / iroh / crypto / storage all live in the host binary |
+| Minimal footprint | Submodules link no network or crypto libraries; each release submodule is ~0.4–0.5 MB while the host is ~8.5 MB; unused submodules are never loaded |
+| Command-line operation | `stardust <submodule> <command> ...`, e.g. `stardust social send general hello`; the daemon is started on demand in the background |
+| Covenant (item 0) | `stardust covenant` shows the Stardust Net Community Covenant v1.0; `stardust init --agree-covenant` records consent in `init.json` (with the covenant BLAKE3 digest and node ID); the daemon refuses to start without consent or if the record is tampered with |
 
 ---
 
-## 二、构建
+## 2. Build
 
-依赖：Rust 1.85+（稳定版）、C 编译器（部分 iroh 依赖需要）。
+Requirements: Rust 1.85+ (stable) and a C compiler (needed by some iroh dependencies).
 
 ```bash
-# 仓库已包含 .cargo/config.toml（rsproxy 稀疏索引镜像，国内网络加速；不需要可删除）
+# The repo ships .cargo/config.toml (rsproxy sparse mirror for faster builds in mainland China; delete it if you don't need it)
 cargo build --release --workspace
-# 产物：
-#   target/release/stardust                        主程序
+# Artifacts:
+#   target/release/stardust                         host program
 #   target/release/libstardust_plugin_social.dylib (Linux: .so / Windows: stardust_plugin_social.dll)
 #   target/release/libstardust_plugin_tunnel.*
 #   target/release/libstardust_plugin_sync.*
 #   target/release/libstardust_plugin_dedup.*
 ```
 
-安装子程序到数据目录（二选一）：
+Install the submodules (pick one):
 
 ```bash
-# 方式 1：把子程序动态库放到主程序可执行文件同目录（或设置 STARDUST_PLUGIN_DIR）
-# 方式 2：登记到数据目录（推荐，带 BLAKE3 校验和）
+# Option 1: keep the submodule libraries next to the host executable (or set STARDUST_PLUGIN_DIR)
+# Option 2: register them in the data directory (recommended, with BLAKE3 checksums)
 ./scripts/build_plugins.sh
 stardust plugin install target/release/libstardust_plugin_social.dylib
 stardust plugin install target/release/libstardust_plugin_tunnel.dylib
@@ -49,228 +51,213 @@ stardust plugin install target/release/libstardust_plugin_sync.dylib
 stardust plugin install target/release/libstardust_plugin_dedup.dylib
 ```
 
-数据目录默认 `~/.stardust`（`--data-dir <DIR>` 或环境变量 `STARDUST_HOME` 覆盖）。
+The data directory defaults to `~/.stardust` (override with `--data-dir <DIR>` or `STARDUST_HOME`).
 
 ---
 
-## 三、快速开始（两台机器 / 两个数据目录即可体验）
+## 3. Quick Start (two machines, or two data directories on one machine)
 
 ```bash
-# 节点 A -------------------------------------------------------------------
-stardust init --agree-covenant            # 阅读并同意公约，生成随机身份
-stardust social whoami                    # 自动拉起守护进程；打印节点 ID、随机昵称
-stardust status                           # 打印节点票据（node ticket）
-stardust social channel create 星尘闲聊 --desc "第一期测试频道"
+# Node A -------------------------------------------------------------------
+stardust init --agree-covenant            # read and accept the covenant, generate a random identity
+stardust social whoami                    # starts the daemon on demand; prints node ID and random nickname
+stardust status                           # prints the node ticket
+stardust social channel create stardust-lounge --desc "first test channel"
 
-# 节点 B（同一台机器用 --data-dir 区分） ----------------------------------
+# Node B (use --data-dir to separate two nodes on one machine) -------------
 stardust --data-dir /tmp/node-b init --agree-covenant
-stardust --data-dir /tmp/node-b peer add <A 的节点票据>   # 自动拉起 B 的守护进程并直连 A
-stardust --data-dir /tmp/node-b social discover           # 检索公开频道
-stardust --data-dir /tmp/node-b social channel join 星尘闲聊
-stardust --data-dir /tmp/node-b social send 星尘闲聊 你好，星尘
-# 节点 A 查看：
-stardust social recv 星尘闲聊
+stardust --data-dir /tmp/node-b peer add <A's node ticket>   # starts B's daemon and connects directly to A
+stardust --data-dir /tmp/node-b social discover              # search public channels
+stardust --data-dir /tmp/node-b social channel join stardust-lounge
+stardust --data-dir /tmp/node-b social send stardust-lounge "hello, stardust"
+# On node A:
+stardust social recv stardust-lounge
 ```
 
-> 公网使用不加 `peer add` 也可以：默认使用 iroh 公共 relay + 地址发现（N0），两端都上线后经由发现主题互相认识；私网/测试可用 `stardust daemon --no-relay` 关闭 relay，仅直连。
-> 事件流：`stardust subscribe social/`、`stardust subscribe tunnel/`、`stardust subscribe sync/` 实时打印收到的消息/文件/转发事件。
+> On the public internet you don't need `peer add`: iroh's public relay and address discovery (N0) are enabled by default, and peers meet through the discovery topic once both are online. For private networks or tests, `stardust daemon --no-relay` disables relay and keeps direct connections only.
+> Event streams: `stardust subscribe social/`, `stardust subscribe tunnel/`, `stardust subscribe sync/` print incoming messages, files and tunnel events in real time.
 
 ---
 
-## 四、桌面界面（本地 Web 控制台）
+## 4. Desktop UI (Local Web Console)
 
-主程序内置一个本地控制台：`stardust web`。它是**桌面程序的界面**——启动后只监听本机回环地址（`127.0.0.1`），用系统浏览器打开，**不需要 Electron / 不引入 Node 依赖**，页面 HTML/CSS/JS 全部内嵌在主程序二进制里。
+The host ships a local console: `stardust web`. It **is** the desktop UI — it listens on loopback only (`127.0.0.1`) and opens in your system browser. **No Electron, no Node dependencies**: the HTML/CSS/JS is embedded in the host binary.
 
 ```bash
-stardust init --agree-covenant     # 首次使用
-stardust web                       # 启动控制台（默认 127.0.0.1:9787）并自动打开默认浏览器
-# 可选参数：--listen 127.0.0.1:9787（仅允许回环地址）  --no-open（不自动开浏览器）  --token <自定义令牌，≥8 字符>
+stardust init --agree-covenant     # first run
+stardust web                       # start the console (default 127.0.0.1:9787) and open the default browser
+# Options: --listen 127.0.0.1:9787 (loopback only)  --no-open (don't open a browser)  --token <custom token, ≥8 chars>
 ```
 
-macOS 想要“双击图标即用”，生成一个包装应用：
+On macOS, generate a double-click app wrapper:
 
 ```bash
-bash scripts/make-macos-app.sh     # 生成 ~/Applications/星尘之网.app（双击 → 启动控制台 → 打开浏览器）
+bash scripts/make-macos-app.sh     # creates ~/Applications/星尘之网.app (double-click → start console → open browser)
 open ~/Applications/星尘之网.app
 ```
 
-`stardust web` 会自动拉起守护进程；每次启动随机生成访问令牌，URL 形如 `http://127.0.0.1:9787/?token=sd<32位hex>`。**只有带令牌的请求才能调用 `/api/rpc`**，防其它本机程序/网页借用控制台。
+`stardust web` starts the daemon on demand; each run generates a random access token and prints a URL like `http://127.0.0.1:9787/?token=sd<32 hex chars>`. **Only requests carrying the token may call `/api/rpc`**, so other local programs or web pages cannot borrow the console.
 
-界面布局：左侧「仪表盘 + 四个子模块 + 策略库 + 节点参数」，顶栏显示在线节点、网络模式、已加载模块。
+The UI is **bilingual (English / 简体中文)**: the language defaults to your system/browser language and can be switched at any time with the language button in the top bar (the choice is remembered).
 
-| 页面 | 能做的事 |
+Layout: the sidebar contains Dashboard + four submodules + Policy + Node Settings; the top bar shows online peers, network mode and loaded modules; a shared floating footer (generated from the site-links repository) stays visible at the bottom.
+
+| Page | What you can do |
 | --- | --- |
-| 仪表盘 | 节点 ID / 票据（一键复制）、运行指标、**四个子模块卡片开关**（加载/卸载，自动写入 `config.json` 的 `enabled_plugins`）、添加对等节点（粘贴票据）、实时事件流 |
-| 高匿名社交 | 编辑昵称/性别/头像/下载目录、发现规则；创建公开/匿名频道、加入、离开、检索公开频道；聊天（文本、图片、视频、文件），选频道看消息与附件路径 |
-| 本地服务转发 | 暴露本机/内网服务（`host:port` → `txxx://自定义字符.唯一数字`，公开广播或私有）；查看发现的公开服务并一键打开本地转发；管理活动中的本地转发（点开即用浏览器访问） |
-| 工作成果同步 | 添加同步目录（目录 ID + 共享密码，密码不落盘）、查看每个目录的文件数/大小/在线设备/待下载数、立即同步、暂停/恢复、移除、实时同步事件 |
-| 重复文件清理 | 多目录预演扫描或执行清理（硬链接去重 + 空文件/临时文件进回收站），查看逐项结果与释放空间 |
-| 策略库 | 子程序白名单、是否允许子程序分发、是否接受入站转发行、信任分门槛/封禁阈值/初始分、六项资源限额；信任分奖惩账本；封禁/解封 |
-| 节点参数 | `use_relay`、`alpn_prefix`、引导节点、启动加载的子模块；运行信息；停止守护进程 |
+| Dashboard | Node ID / ticket (one-click copy), runtime metrics, **on/off cards for the four submodules** (load/unload, persisted to `enabled_plugins` in `config.json`), add peers (paste a ticket), live event stream |
+| Anonymous Social | Edit nickname / gender / avatar / download folder and discovery rules; create public or anonymous channels, join, leave, search public channels; chat with text, images, videos and files; open a channel to read messages and attachment paths |
+| Service Tunnel | Expose a local/LAN service (`host:port` → `txxx://label.number`, broadcast or private); browse discovered public services and open a local forward in one click; manage active local forwards (click the URL to open it in the browser) |
+| Work Sync | Add sync folders (folder ID + shared password, never stored), see file count / size / online devices / pending downloads per folder, sync now, pause/resume, remove, live sync events |
+| Duplicate Cleanup | Dry-run or apply cleanup on multiple folders (hard-link dedup + empty/temp files to trash), inspect per-item results and freed space |
+| Policy | Submodule whitelist, submodule distribution switch, inbound stream switch, trust thresholds (distribution / ban / initial), six resource limits; trust reward/penalty ledger; block/unblock |
+| Node Settings | `use_relay`, `alpn_prefix`, bootstrap peers, auto-loaded submodules; runtime info; stop the daemon |
 
-安全设计：`/api/rpc` 原样转发给守护进程 IPC（`ipc.sock`），令牌可放请求头 `X-Stardust-Token` 或查询参数；`/api/events` 以 SSE 把各子模块推送（`social/`、`tunnel/`、`sync/`、`dedup/`）实时送到页面；服务端拒绝任何非回环来源连接，响应全部 `Cache-Control: no-store`。
+Security model: `/api/rpc` forwards requests verbatim to the daemon IPC (`ipc.sock`); the token goes in the `X-Stardust-Token` header or the `token` query parameter. `/api/events` streams submodule pushes (`social/`, `tunnel/`, `sync/`, `dedup/`) to the page as SSE. Non-loopback connections are rejected and every response sets `Cache-Control: no-store`.
 
 ---
 
-## 五、子程序功能与命令
+## 5. Submodules and Commands
 
-### 1. `social` —— 高匿名社交（一期）
+### 5.1 `social` — Anonymous social (phase 1)
 
-| 能力 | 说明 |
+| Capability | Details |
 | --- | --- |
-| 无需注册 | 节点身份即身份；随机昵称如 `星尘旅人4821`，可随时修改 |
-| 头像 / 性别 | `profile set --avatar <图片>`（头像经 blob 按需同步给同频道成员）、`--gender m|f|o|n` |
-| 公开频道 | 频道名派生 gossip topic；加入「公共发现主题」周期性公告，可被检索；所有成员下线后自动删除、不再广播 |
-| 匿名频道 | 以 128 位邀请令牌派生 topic；频道名与成员真实昵称都不广播，频道内使用 `匿·xxxxxxxx` 化名 |
-| 消息与文件 | 文本 / 图片 / 视频 / 一般文件；附件走 iroh-blobs，自动下载到 `~/.stardust/data/social/received/<频道>/` |
-| 发现规则 | `profile set --rule <关键词>` 可配置若干关键词，匹配人名 / 频道名 / 简介，命中时推 `social/discover` 通知 |
-| 接收类型 | `send-file` 遵守频道 `--receive image,video,file` 过滤；发送端超过策略 `max_attachment_bytes` 直接拒绝 |
-| 二期 | 有偿服务 / 分享（接口位已留，一期未启用） |
+| No sign-up | Node identity is the identity; a random nickname such as `星尘旅人4821` can be changed at will |
+| Avatar / gender | `profile set --avatar <image>` (avatars are synced on demand to channel members via blobs), `--gender m|f|o|n` |
+| Public channels | The channel name derives the gossip topic; the channel is announced periodically on the public discovery topic and is searchable; when all members go offline the channel is removed and stops broadcasting |
+| Anonymous channels | The topic is derived from a 128-bit invite token; the channel name and real nicknames are never broadcast — members appear as `anon·xxxxxxxx` |
+| Messages and files | Text / image / video / generic files; attachments go through iroh-blobs and are saved to `~/.stardust/data/social/received/<channel>/` |
+| Discovery rules | `profile set --rule <keyword>` adds keywords matched against nicknames, channel names and descriptions; matches push `social/discover` notifications |
+| Receive filter | `send-file` respects the channel's `--receive image,video,file` filter; sending above the policy `max_attachment_bytes` is rejected |
+| Phase 2 | Paid services / resource sharing (interfaces reserved, not enabled in phase 1) |
 
 ```bash
 stardust social whoami
-stardust social profile set --nick 阿星 --gender m --avatar ~/avatar.png
-stardust social profile set --rule 星尘 --rule alice
-stardust social channel create 星尘闲聊 --desc "公开频道" --receive image,video,file
-stardust social channel create --anon                       # 打印匿名邀请令牌
-stardust social channel join --token <令牌> --name 私密小群
+stardust social profile set --nick star --gender m --avatar ~/avatar.png
+stardust social profile set --rule stardust --rule alice
+stardust social channel create stardust-lounge --desc "public channel" --receive image,video,file
+stardust social channel create --anon                       # prints the anonymous invite token
+stardust social channel join --token <token> --name secret-group
 stardust social channels
-stardust social discover [--rule 关键词] [--all]
-stardust social send 星尘闲聊 你好
-stardust social send-file 星尘闲聊 ~/Pictures/a.png --text "图片说明"
-stardust social recv 星尘闲聊 [--limit 50]
-stardust social channel leave 星尘闲聊
+stardust social discover [--rule <keyword>] [--all]
+stardust social send stardust-lounge "hello"
+stardust social send-file stardust-lounge ~/Pictures/a.png --text "caption"
+stardust social recv stardust-lounge [--limit 50]
+stardust social channel leave stardust-lounge
 ```
 
-### 2. `tunnel` —— 本地服务映射与 P2P 转发（正向/反向代理）
+### 5.2 `tunnel` — Local service mapping and P2P forwarding (forward/reverse proxy)
 
-把内网服务（Web / SSH / RDP / 数据库 / 任意 TCP）映射成 `自定义字符.唯一数字` 的公开服务名（如 `xnxbbhsf.482913`），任何对等节点可见、可通过主程序建立本地转发访问：
+Maps an intranet service (web / SSH / RDP / database / any TCP) to a public service name `label.number` (e.g. `xnxbbhsf.482913`), visible to every peer, and any peer can open a local forward through the host:
 
 ```bash
-# A：把内网 172.26.90.66:8879 映射为公开服务（默认全网广播）
-stardust tunnel expose 172.26.90.66:8879 --name xnxbbhsf --title "内网 Web" --kind web
-# 不加 --name 时自定义字符默认 svc；--private 表示不广播（需对方知道完整服务名与节点 ID）
-# 返回 public_url: txxx://xnxbbhsf.482913
+# A: map intranet 172.26.90.66:8879 as a public service (broadcast by default)
+stardust tunnel expose 172.26.90.66:8879 --name xnxbbhsf --title "intranet web" --kind web
+# Without --name the label defaults to svc; --private means no broadcast (peers must know the full service name and node ID)
+# Returns public_url: txxx://xnxbbhsf.482913
 
-# B：发现并打开
+# B: discover and open
 stardust tunnel services
-stardust tunnel open txxx://xnxbbhsf.482913          # web 类型自动用系统浏览器打开 http://127.0.0.1:<端口>
-stardust tunnel open xnxbbhsf.482913 --peer <节点ID> --listen 127.0.0.1:18080   # 私有服务/自定义本地端口
-# 此时访问 127.0.0.1:18080 的流量经 iroh QUIC 加密隧道直达 A 侧的 172.26.90.66:8879
+stardust tunnel open txxx://xnxbbhsf.482913          # web services open automatically in the system browser at http://127.0.0.1:<port>
+stardust tunnel open xnxbbhsf.482913 --peer <node ID> --listen 127.0.0.1:18080   # private service / custom local port
+# Traffic to 127.0.0.1:18080 now flows through the encrypted iroh QUIC tunnel straight to 172.26.90.66:8879 on A
 stardust tunnel close <req_id>
 stardust tunnel unexpose xnxbbhsf.482913
 ```
 
-- 原理：B 侧主程序监听本地端口，把每个 TCP 连接经加密 P2P 双向流转给 A；A 的 `tunnel` 子程序校验服务名属于自己后，由主程序把该流接到本地目标 `host:port`。
-- 服务通告每 10 秒重播、45 秒 TTL，A 下线后自动从 B 的列表消失；通告带 gossip 信封验签且要求 `node == from`，无法冒名顶替。
-- 远程桌面（二期小服务）：规划集成 [dchapyshev/aspia](https://github.com/dchapyshev/aspia) 的 RDP/VNC 能力，一期已支持 `--kind rdp` 的 3389 端口转发。
-- `txxx://` 协议：命令行入口 `stardust tunnel open txxx://...` / `stardust tunnel browse txxx://...`；操作系统级协议注册（浏览器点击 `txxx://` 链接唤起）见 `scripts/register-txxx-macos.sh`（示例脚本，按需修改）。
+- How it works: B's host listens on a local port and pipes each TCP connection through an encrypted P2P stream to A; A's `tunnel` submodule verifies the service belongs to A, then the host connects the stream to the local `host:port`.
+- Service announcements are re-broadcast every 10 seconds with a 45-second TTL, and disappear from B's list when A goes offline; announcements are signed with the gossip envelope and require `node == from`, so they cannot be spoofed.
+- Remote desktop (phase-2 mini service): planned integration with [dchapyshev/aspia](https://github.com/dchapyshev/aspia) for RDP/VNC; phase 1 already forwards `--kind rdp` (port 3389).
+- `txxx://` scheme: CLI entry points `stardust tunnel open txxx://...` / `stardust tunnel browse txxx://...`; OS-level scheme registration (clicking `txxx://` links in a browser) is shown in `scripts/register-txxx-macos.sh` (example script, adapt as needed).
 
-### 3. `sync` —— 工作成果同步（类 Syncthing）
+### 5.3 `sync` — Work sync (Syncthing-like)
 
 ```bash
-# 公司电脑
-stardust sync add ~/work/project --id work --secret '我的同步密码'
-# 家里电脑（同一 id + 同一密码才能进入同一同步频道）
-stardust sync add ~/work/project --id work --secret '我的同步密码'
-stardust sync status            # 文件数/墓碑数/在线设备/等待下载
-stardust sync now               # 立即扫描并广播
+# Office computer
+stardust sync add ~/work/project --id work --secret 'my-sync-password'
+# Home computer (same id + same password to join the same sync channel)
+stardust sync add ~/work/project --id work --secret 'my-sync-password'
+stardust sync status            # file count / tombstones / online devices / pending downloads
+stardust sync now               # scan and broadcast immediately
 stardust sync pause work / stardust sync resume work
 stardust sync list / stardust sync remove work
 ```
 
-- 同步密码不落盘：只保存用它派生出的 gossip topic（BLAKE3，`stardust.sync.folder.v1` 域）；也可用环境变量 `STARDUST_SYNC_SECRET` 提供。
-- 索引（相对路径 / 大小 / mtime / BLAKE3 / 墓碑）gossip 分片广播，按「新者胜」合并；文件内容经 iroh-blobs 传输。
-- 本地删除生成墓碑并同步到对端；两端同时改同一文件时，本地副本另存为 `<文件名>.conflict-<时间戳>`，冲突文件继续参与同步。
-- 忽略规则：内置跳过 `.git`、`node_modules`、`__pycache__`、`.DS_Store`、`*.tmp`、`*.swp`、`~$*` 等；`--ignore '*.log,cache/'` 追加规则。
-- 路径安全：拒绝绝对路径、`..`、盘符、反斜杠与控制字符，落盘路径必须位于同步目录内。
+- The sync password is never stored: only the gossip topic derived from it (BLAKE3, domain `stardust.sync.folder.v1`) is persisted; you can also pass it via `STARDUST_SYNC_SECRET`.
+- The index (relative path / size / mtime / BLAKE3 / tombstone) is broadcast in gossip chunks and merged with a "newest wins" rule; file contents travel through iroh-blobs.
+- Local deletions create tombstones and sync to peers; when both sides modify the same file, the local copy is saved as `<name>.conflict-<timestamp>` and keeps syncing.
+- Ignore rules: `.git`, `node_modules`, `__pycache__`, `.DS_Store`, `*.tmp`, `*.swp`, `~$*` etc. are skipped by default; `--ignore '*.log,cache/'` adds more.
+- Path safety: absolute paths, `..`, drive letters, backslashes and control characters are rejected; every written path must stay inside the sync folder.
 
-### 4. `dedup` —— 重复文件 / 空文件 / 临时文件清理
+### 5.4 `dedup` — Duplicate / empty / temp file cleanup
 
-纯本地子程序，**无需守护进程**：
+A purely local submodule — **no daemon needed**:
 
 ```bash
-stardust dedup scan ~/Downloads ~/work            # 预演（不修改）
-stardust dedup scan ~/Downloads ~/work --apply    # 执行
-stardust dedup scan ~/work --keep newest          # 保留策略：oldest(默认)/newest/path
-stardust dedup config --trash ~/.Trash/stardust   # 自定义回收站目录（默认 ~/.stardust/data/dedup/trash）
+stardust dedup scan ~/Downloads ~/work            # dry run (no changes)
+stardust dedup scan ~/Downloads ~/work --apply    # apply
+stardust dedup scan ~/work --keep newest          # keep policy: oldest (default) / newest / path
+stardust dedup config --trash ~/.Trash/stardust   # custom trash folder (default ~/.stardust/data/dedup/trash)
 ```
 
-- 相同内容的文件（BLAKE3 相同）只保留一个真身，其余删除后用**硬链接**指向真身（实测共享同一个 inode，节省多份空间）。
-- 0 字节文件、临时/备份文件（`*.tmp`、`*.bak`、`~$*`、`.DS_Store`、`Thumbs.db` 等）**移入回收站**（不是直接删除），回收站保留 `时间戳/随机目录/原文件名`。
-- 跳过 `.git`、`node_modules`、`$RECYCLE.BIN`、`System Volume Information` 等目录。
+- Files with identical content (same BLAKE3) keep one real copy; the others are replaced by **hard links** to it (they share the same inode, so space is freed).
+- Zero-byte files and temp/backup files (`*.tmp`, `*.bak`, `~$*`, `.DS_Store`, `Thumbs.db`, ...) are **moved to trash** (never deleted outright) under `timestamp/random-dir/original-name`.
+- Skips `.git`, `node_modules`, `$RECYCLE.BIN`, `System Volume Information` and similar folders.
 
-### 5. 主程序命令
+### 5.5 Host commands
 
 ```bash
-stardust covenant                                   # 公约全文 + 摘要 + 是否已同意
-stardust init [--agree-covenant]                    # 初始化节点
-stardust daemon [--no-relay] [--plugins social,tunnel] [--peer <ticket>]...   # 前台运行守护进程
-stardust status [--json]                            # 状态（含节点票据）
+stardust covenant                                   # covenant text + digest + consent status
+stardust init [--agree-covenant]                    # initialize the node
+stardust daemon [--no-relay] [--plugins social,tunnel] [--peer <ticket>]...   # run the daemon in the foreground
+stardust status [--json]                            # status (includes node ticket)
 stardust stop
 stardust peer list | stardust peer add <node ticket|node id>
-stardust policy show | trust <peer> <+/-分数> [原因] | block <peer> | unblock <peer> | allow-dist true|false
-stardust plugin list | install <动态库> | load <名称> | fetch <节点> <hash> <名称>
-stardust subscribe social/ tunnel/ sync/            # 订阅事件流
-stardust web [--listen 127.0.0.1:9787] [--no-open] [--token <令牌>]   # 本地 Web 控制台（桌面界面）
+stardust policy show | trust <peer> <+/-score> [reason] | block <peer> | unblock <peer> | allow-dist true|false
+stardust plugin list | install <library> | load <name> | fetch <node> <hash> <name>
+stardust subscribe social/ tunnel/ sync/            # subscribe to event streams
+stardust web [--listen 127.0.0.1:9787] [--no-open] [--token <token>]   # local web console (desktop UI)
 ```
 
 ---
 
-## 六、策略库（奖惩 / 限制 / 分发）
+## 6. Policy Engine (Rewards / Limits / Distribution)
 
-数据文件 `~/.stardust/policy.json`，可用 `stardust policy ...` 查看与修改：
+Stored in `~/.stardust/policy.json`, inspectable and editable with `stardust policy ...` (or the Policy page in the console):
 
-- `allowed_plugins`：允许加载的子程序白名单（默认 `social,tunnel,sync,dedup`）；
-- `allow_plugin_distribution` / `min_trust_for_plugin_distribution` / `ban_below` / `initial_trust`：子程序 P2P 分发开关、信任分门槛、低于阈值封禁；
-- `limits`：`max_blob_bytes`、`max_gossip_bytes`、`max_streams_per_peer`、`max_attachment_bytes`、`max_sync_file_bytes`、`max_streams_opens_per_min`；
-- `blocked_peers`、`trust_overrides`、`peer_overrides` 与信任账本 `trust.json`（每次 `trust_report` 记录原因与时间）；
-- 子程序通过宿主 `policy_check` 申请动作许可；恶意行为（未验签消息、超大报文等）被核心层直接丢弃并记录。
-
----
-
-## 七、目录结构
-
-```
-stardust-net/
-├── Cargo.toml                 # workspace
-├── crates/
-│   ├── sdk/                   # 子程序 SDK（HostApi C ABI、effect 构造、Plugin trait、export_plugin!）
-│   └── core/                  # 主程序：iroh 端点/路由、gossip、blobs、应用流、插件宿主、策略、IPC、CLI
-│       └── src/web.rs         # 本地 Web 控制台（HTTP + SSE + /api/rpc）
-│       └── src/web_ui.html    # 内嵌单页界面（无外部依赖，include_str! 进二进制）
-├── plugins/
-│   ├── social/                # 高匿名社交（cdylib）
-│   ├── tunnel/                # 本地服务映射与转发（cdylib）
-│   ├── sync/                  # 工作成果同步（cdylib）
-│   └── dedup/                 # 重复/空/临时文件清理（cdylib）
-├── docs/ARCHITECTURE.md       # 架构、插件 ABI、协议与安全说明
-└── scripts/                   # 构建/安装/冒烟测试/macOS 应用包装脚本（make-macos-app.sh）
-```
+- `allowed_plugins`: whitelist of submodules that may load (default `social,tunnel,sync,dedup`);
+- `allow_plugin_distribution` / `min_trust_for_plugin_distribution` / `ban_below` / `initial_trust`: P2P submodule distribution switch, trust threshold, ban threshold, starting trust;
+- `limits`: `max_blob_bytes`, `max_gossip_bytes`, `max_streams_per_peer`, `max_attachment_bytes`, `max_sync_file_bytes`, `max_streams_opens_per_min`;
+- `blocked_peers`, `trust_overrides`, `peer_overrides`, and the trust ledger `trust.json` (every `trust_report` records reason and time);
+- Submodules ask the host for permission via `policy_check`; malicious behaviour (unsigned messages, oversized packets, ...) is dropped and logged by the core.
 
 ---
 
-## 八、路线图
+## 7. Roadmap
 
-- **第一阶段（当前）**：Windows / macOS / Linux 桌面端；高匿社交（聊天、图片/视频/文件）、本地服务转发、工作成果同步、重复文件清理、子程序分发与策略库。
-- **第二阶段**：移动端 —— Android、iOS、HarmonyOS（华为）。核心保持 Rust + iroh，子程序 ABI 不变；移动端改由系统 WebView/内嵌 UI 调用同一套守护进程逻辑（现为 `ipc.sock` / Windows 本地端口 IPC，移动端需要裁剪为进程内调用）。
-- **小服务**：集成 Aspia（`dchapyshev/aspia`）提供远程桌面（RDP/VNC）与文件管理入口。
-- **社交二期**：有偿服务与资源分享（信任分 + 策略库驱动的付费授权流程）。
+- **Phase 1 (current)**: Windows / macOS / Linux desktop; anonymous social (chat, images/videos/files), service tunnel, work sync, duplicate cleanup, submodule distribution and policy engine.
+- **Phase 2**: mobile — Android, iOS, HarmonyOS (Huawei). The core stays Rust + iroh and the submodule ABI is unchanged; mobile will host the same daemon logic in-process behind a system WebView / embedded UI (today it is `ipc.sock` / a local Windows port, which needs to be slimmed down to in-process calls).
+- **Mini services**: integrate Aspia (`dchapyshev/aspia`) for remote desktop (RDP/VNC) and file management.
+- **Social phase 2**: paid services and resource sharing (paid authorization driven by trust score + policy engine).
 
 ---
 
-## 九、安全与隐私须知
+## 8. Security and Privacy Notes
 
-- 节点身份密钥在 `~/.stardust/identity.key`（0600），丢失即丢失身份，请备份；**不要在不可信机器上导出**。
-- gossip 消息全部带应用层 Ed25519 信封（`from / ts / nonce / body / sig`），时间偏差超 600 秒或验签失败一律丢弃；blob 下载按 BLAKE3 哈希校验。
-- 匿名频道只保护「频道名与昵称不广播」；你的公网 IP / 直连地址在对等节点层面仍可能可见（与所有 P2P 网络相同）。需要更强匿名可加 `--no-relay` 仅在可信局域网使用，或配合系统级 VPN/Tor。
-- `--no-relay` 使用 iroh `Minimal` presets 并禁用 relay，端点只接受已知节点票据中的直连地址。
-- 仓库内不包含任何真实凭据、域名或用户数据；测试使用合成值。
+- The node identity key lives in `~/.stardust/identity.key` (0600). Lose it and you lose the identity — keep a backup; **never export it on an untrusted machine**.
+- Every gossip message carries an application-layer Ed25519 envelope (`from / ts / nonce / body / sig`); messages with a time skew over 600 seconds or a bad signature are dropped. Blob downloads are verified against their BLAKE3 hash.
+- Anonymous channels only hide the channel name and nicknames from broadcast; your public IP / direct addresses may still be visible to peers (as in every P2P network). For stronger anonymity use `--no-relay` on a trusted LAN, or put the node behind a system-level VPN/Tor.
+- `--no-relay` uses iroh `Minimal` presets with relay disabled; the endpoint only accepts direct addresses from known node tickets.
+- The repository contains no real credentials, domains or user data; tests use synthetic values.
 
-## 十、开发
+---
+
+## 9. Development
 
 ```bash
-cargo test --workspace          # 34 个单元测试：策略/公约/信封/子程序纯函数/计划生成
-./scripts/e2e_smoke.sh          # 双节点端到端冒烟：社交文本+文件、tunnel 转发、sync 双向、dedup
-bash scripts/build_plugins.sh   # release 构建并把四个子程序登记到数据目录
+cargo test --workspace          # 34 unit tests: policy / covenant / envelope / submodule pure functions / plan generation
+./scripts/e2e_smoke.sh          # two-node end-to-end smoke: social text+file, tunnel forwarding, bidirectional sync, dedup
+bash scripts/build_plugins.sh   # release build and register the four submodules in the data directory
 ```
+
+Architecture, submodule ABI, protocols and the web console API are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
