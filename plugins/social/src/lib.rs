@@ -1,0 +1,1362 @@
+//! 星尘之网子程序：高匿名社交（一期）。
+//!
+//! 能力：
+//! - 无需注册：随机昵称、可设性别、可配置头像（头像经 blob 存储在节点间按需同步）；
+//! - 频道（聊天室）：可公开（频道名即 topic，可被检索发现）或匿名（频道名不广播，凭邀请令牌加入）；
+//! - 聊天消息经 gossip 广播，带应用层 Ed25519 验签；图片 / 视频 / 一般文件走 iroh-blobs，按需下载；
+//! - 可配置发现规则（人名 / 频道名关键词）与接收类型（图片 / 视频 / 文件）；
+//! - 频道所有其他成员下线超过宽限期后，频道自动删除、不再广播（符合"成员全下线频道自动删除"）。
+//!
+//! 本子程序不链接任何网络库，所有网络/存储能力通过主程序宿主回调与 effect 完成。
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use stardust_sdk::*;
+use std::collections::BTreeMap;
+
+pub const DOMAIN_CHANNEL: &str = "social.channel.v1";
+pub const DOMAIN_CHANNEL_ANON: &str = "social.channel.anon.v1";
+pub const DOMAIN_DISCOVER: &str = "social.discover.v1";
+pub const DOMAIN_PSEUDONYM: &str = "social.pseudonym.v1";
+
+/// 频道内成员心跳/公告间隔（秒，tick 数）。
+const HI_INTERVAL_TICKS: u64 = 12;
+/// 成员超过该时长无任何消息即视为下线。
+const MEMBER_TTL_MS: u64 = 45_000;
+/// 其他成员全部下线后，频道保留的宽限期；超过则自动删除频道。
+const CHANNEL_GRACE_MS: u64 = 60_000;
+/// 公开频道发现公告的过期时长。
+const DISCOVER_TTL_MS: u64 = 90_000;
+/// 每个频道本地保留的消息条数。
+const MAX_MESSAGES_PER_CHANNEL: usize = 500;
+
+// ---------------------------------------------------------------------------
+// 数据模型
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Profile {
+    /// 随机昵称（无需注册）；用户可改。
+    pub nickname: String,
+    /// 性别：m 男 / f 女 / o 其他 / n 保密
+    pub gender: String,
+    /// 头像本地文件路径（可选）
+    #[serde(default)]
+    pub avatar: Option<String>,
+    /// 头像 BLAKE3 哈希（hex），用于在节点间按需拉取
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+    /// 发现规则：匹配人名或频道名的若干关键词（为空表示不过滤）
+    #[serde(default)]
+    pub discover_rules: Vec<String>,
+    /// 接收文件落盘目录（为空则使用 <storage_dir>/received）
+    #[serde(default)]
+    pub download_dir: Option<String>,
+    #[serde(default)]
+    pub updated_ms: u64,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Profile {
+            nickname: String::new(),
+            gender: "n".into(),
+            avatar: None,
+            avatar_hash: None,
+            discover_rules: Vec::new(),
+            download_dir: None,
+            updated_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReceiveFilter {
+    pub image: bool,
+    pub video: bool,
+    pub file: bool,
+}
+
+impl Default for ReceiveFilter {
+    fn default() -> Self {
+        ReceiveFilter { image: true, video: true, file: true }
+    }
+}
+
+impl ReceiveFilter {
+    fn allows(&self, kind: &str) -> bool {
+        match kind {
+            "image" => self.image,
+            "video" => self.video,
+            _ => self.file,
+        }
+    }
+    fn from_csv(s: &str) -> Result<ReceiveFilter, String> {
+        let mut f = ReceiveFilter { image: false, video: false, file: false };
+        for part in s.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()) {
+            match part.as_str() {
+                "image" | "img" | "图片" => f.image = true,
+                "video" | "视频" => f.video = true,
+                "file" | "files" | "文件" => f.file = true,
+                "all" | "全部" => f = ReceiveFilter::default(),
+                "none" | "无" => {}
+                other => return Err(format!("未知接收类型: {other}（可用: image,video,file,all,none）")),
+            }
+        }
+        Ok(f)
+    }
+    fn to_vec(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.image {
+            v.push("image");
+        }
+        if self.video {
+            v.push("video");
+        }
+        if self.file {
+            v.push("file");
+        }
+        v
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Channel {
+    /// 本地标签（聊天室名；匿名频道不对外广播该名称）
+    pub name: String,
+    /// gossip topic（hex 64）
+    pub topic: String,
+    /// 是否公开频道（名称/topic 可被发现）
+    pub public: bool,
+    /// 是否匿名频道
+    pub anon: bool,
+    /// 是否本机创建
+    #[serde(default)]
+    pub creator: bool,
+    /// 匿名频道邀请令牌（仅本地保存）
+    #[serde(default)]
+    pub token: Option<String>,
+    /// 公开频道简介
+    #[serde(default)]
+    pub desc: String,
+    /// 接收类型过滤
+    #[serde(default)]
+    pub receive: ReceiveFilter,
+    pub joined_ms: u64,
+    /// 在线成员（运行时内存态，不持久化）：node_id -> Member
+    #[serde(skip)]
+    pub members: BTreeMap<String, Member>,
+    /// 观察到"其他成员全部下线"的起始时刻
+    #[serde(skip)]
+    pub alone_since_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Member {
+    pub node_id: String,
+    pub nickname: String,
+    pub gender: String,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attachment {
+    pub hash: String,
+    pub name: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub size: u64,
+    /// image / video / file
+    pub kind: String,
+    /// 收到并落盘后的本地路径
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub ts_ms: u64,
+    pub from: String,
+    pub nickname: String,
+    #[serde(default)]
+    pub mine: bool,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredChannel {
+    pub name: String,
+    pub topic: String,
+    pub owner_nick: String,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default)]
+    pub members: u64,
+    pub last_seen_ms: u64,
+}
+
+// ---------------------------------------------------------------------------
+// 纯函数助手（可单测）
+// ---------------------------------------------------------------------------
+
+/// 校验公开频道名：1~32 个字符，中文/字母/数字/`-`/`_`，不能以 `-` 开头。
+pub fn valid_channel_name(name: &str) -> Result<(), String> {
+    let n = name.chars().count();
+    if n == 0 || n > 32 {
+        return Err("频道名长度需为 1~32 个字符".into());
+    }
+    if name.starts_with('-') || name.starts_with('.') {
+        return Err("频道名不能以 - 或 . 开头".into());
+    }
+    for c in name.chars() {
+        let ok = c.is_alphanumeric() || c == '-' || c == '_' || ('\u{4e00}'..='\u{9fff}').contains(&c);
+        if !ok || c.is_whitespace() {
+            return Err(format!("频道名含非法字符: {c:?}（只允许中文、字母、数字、-、_）"));
+        }
+    }
+    Ok(())
+}
+
+/// 匿名频道令牌校验：16~128 位 hex。
+pub fn valid_token(tok: &str) -> bool {
+    (16..=128).contains(&tok.len()) && tok.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 按扩展名判断附件类型：image / video / file。
+pub fn kind_from_name(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "svg" | "avif" => "image",
+        "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" | "flv" | "wmv" | "ts" => "video",
+        _ => "file",
+    }
+}
+
+/// 附件 MIME 推测（仅用于展示）。
+pub fn mime_from_name(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "log" => "text/plain",
+        "zip" => "application/zip",
+        "json" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 清洗收到的文件名：去掉路径、控制字符，限制长度，杜绝路径穿越。
+pub fn sanitize_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|' | '/' | '\\'))
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    let mut out: String = trimmed.chars().take(120).collect();
+    if out.is_empty() {
+        out = "file.bin".into();
+    }
+    out
+}
+
+/// 匿名频道内使用的化名：由 topic 与 node_id 派生，不暴露真实昵称。
+pub fn pseudonym(host: &Host, topic: &str, node_id: &str) -> String {
+    let h = host.topic(DOMAIN_PSEUDONYM, &[topic, node_id]);
+    format!("匿·{}", h.chars().take(8).collect::<String>())
+}
+
+/// 发现规则匹配：任一规则是频道名/昵称/简介的子串（忽略大小写）即命中；无规则时全部命中。
+pub fn matches_rules(rules: &[String], name: &str, nick: &str, desc: &str) -> bool {
+    if rules.is_empty() {
+        return true;
+    }
+    let hay = format!("{}\n{}\n{}", name, nick, desc).to_lowercase();
+    rules.iter().map(|r| r.trim().to_lowercase()).filter(|r| !r.is_empty()).any(|r| hay.contains(&r))
+}
+
+/// 把消息列表裁剪到上限（保留最新）。
+pub fn trim_messages(v: &mut Vec<Message>) {
+    if v.len() > MAX_MESSAGES_PER_CHANNEL {
+        let drop = v.len() - MAX_MESSAGES_PER_CHANNEL;
+        v.drain(0..drop);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 插件
+// ---------------------------------------------------------------------------
+
+pub struct SocialPlugin {
+    host: Host,
+    profile: Profile,
+    channels: Vec<Channel>,
+    messages: BTreeMap<String, Vec<Message>>,
+    discovered: BTreeMap<String, DiscoveredChannel>,
+    discovery_topic: String,
+    tick: u64,
+    /// 待上传的附件：req_id -> (channel, attachment 元数据, caption)
+    pending_uploads: BTreeMap<String, (String, Attachment, String)>,
+    /// 待下载（接收）的附件：req_id -> (channel, attachment, from)
+    pending_downloads: BTreeMap<String, (String, Attachment, String)>,
+    /// 头像下载中：req_id -> hash
+    pending_avatars: BTreeMap<String, String>,
+    /// 最近一次回复 hi 的时间：node_id -> ms（防止 hi 风暴）
+    hi_replied: BTreeMap<String, u64>,
+}
+
+impl SocialPlugin {
+    fn node_id(&self) -> String {
+        self.host.node_info().get("node_id").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    fn save_profile(&self) {
+        self.host.kv_set("profile", &json!(self.profile));
+    }
+
+    fn save_channels(&self) {
+        self.host.kv_set("channels", &json!(self.channels));
+    }
+
+    fn save_messages(&self) {
+        self.host.kv_set("messages", &json!(self.messages));
+    }
+
+    fn set_download_dir(&self) -> String {
+        match &self.profile.download_dir {
+            Some(d) if !d.trim().is_empty() => d.clone(),
+            _ => format!("{}/received", self.host.storage_dir()),
+        }
+    }
+
+    fn find_channel(&self, name: &str) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.name == name)
+    }
+
+    fn find_channel_by_topic(&self, topic: &str) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.topic == topic)
+    }
+
+    fn channel_label_for(&self, ch: &str, anon: bool, token: Option<&str>) -> String {
+        if !anon {
+            return ch.to_string();
+        }
+        if !ch.is_empty() {
+            return ch.to_string();
+        }
+        match token {
+            Some(t) => format!("anon-{}", &t.chars().take(8).collect::<String>()),
+            None => "anon".to_string(),
+        }
+    }
+
+    fn topic_for(&self, name: &str, anon: bool, token: Option<&str>) -> String {
+        if anon {
+            let t = token.unwrap_or("");
+            self.host.topic(DOMAIN_CHANNEL_ANON, &[t])
+        } else {
+            self.host.topic(DOMAIN_CHANNEL, &[name])
+        }
+    }
+
+    fn display_nick(&self, ch: &Channel) -> String {
+        if ch.anon {
+            pseudonym(&self.host, &ch.topic, &self.node_id())
+        } else {
+            self.profile.nickname.clone()
+        }
+    }
+
+    fn push_message(&mut self, channel: &str, msg: Message) {
+        let list = self.messages.entry(channel.to_string()).or_default();
+        list.push(msg);
+        trim_messages(list);
+        self.save_messages();
+    }
+
+    fn announce_channel_discovery(&self, cx: &mut Ctx, ch: &Channel) {
+        if !ch.public {
+            return;
+        }
+        cx.effect(eff_gossip_send(
+            &self.discovery_topic,
+            json!({
+                "t": "chan",
+                "name": ch.name,
+                "topic": ch.topic,
+                "nick": self.profile.nickname,
+                "desc": ch.desc,
+                "members": ch.members.len() as u64 + 1,
+                "ts": self.host.now_ms(),
+            }),
+        ));
+    }
+
+    /// 在当前频道广播自己的存在（昵称 / 性别 / 头像哈希）。匿名频道不暴露真实昵称。
+    fn send_hi(&self, cx: &mut Ctx, ch: &Channel, reply: bool) {
+        let mut body = json!({
+            "t": "hi",
+            "ch": if ch.anon { "" } else { ch.name.as_str() },
+            "nick": self.display_nick(ch),
+            "gender": if ch.anon { "n" } else { self.profile.gender.as_str() },
+            "ts": self.host.now_ms(),
+        });
+        if !ch.anon {
+            if let Some(h) = &self.profile.avatar_hash {
+                body["avatar"] = json!(h);
+            }
+        }
+        if reply {
+            body["re"] = json!(1);
+        }
+        cx.effect(eff_gossip_send(&ch.topic, body));
+    }
+
+    fn members_view(ch: &Channel, me: &str) -> Value {
+        let mut members: Vec<Value> = ch.members.values().map(|m| json!({"node_id": m.node_id, "nickname": m.nickname, "gender": m.gender, "last_seen_ms": m.last_seen_ms})).collect();
+        members.push(json!({"node_id": me, "nickname": "(我)", "self": true}));
+        json!(members)
+    }
+
+    // -----------------------------------------------------------------------
+    // 命令实现
+    // -----------------------------------------------------------------------
+
+    fn cmd_whoami(&self) -> Value {
+        let ni = self.host.node_info();
+        json!({
+            "node_id": ni.get("node_id").cloned().unwrap_or(Value::Null),
+            "profile": self.profile,
+            "download_dir": self.set_download_dir(),
+            "channels": self.channels.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+            "note": "无需注册：节点身份即身份，随机昵称可随时修改。",
+        })
+    }
+
+    fn cmd_profile(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        if args.is_empty() || args[0] == "show" {
+            return Ok(json!({"profile": self.profile}));
+        }
+        if args[0] != "set" {
+            return Err("用法: social profile show | social profile set [--nick 昵称] [--gender m|f|o|n] [--avatar 路径] [--rule 关键词]... [--clear-rules] [--download-dir 目录]".into());
+        }
+        let mut i = 1;
+        let mut changed = Vec::new();
+        while i < args.len() {
+            let next = |i: &mut usize| -> Result<String, String> {
+                *i += 1;
+                args.get(*i).cloned().ok_or_else(|| format!("{} 缺少参数值", args[*i - 1]))
+            };
+            match args[i].as_str() {
+                "--nick" | "--nickname" => {
+                    let v = next(&mut i)?;
+                    let n = v.chars().count();
+                    if n == 0 || n > 24 {
+                        return Err("昵称长度需为 1~24 个字符".into());
+                    }
+                    self.profile.nickname = v;
+                    changed.push("nickname");
+                }
+                "--gender" => {
+                    let v = next(&mut i)?;
+                    let g = match v.to_ascii_lowercase().as_str() {
+                        "m" | "male" | "男" => "m",
+                        "f" | "female" | "女" => "f",
+                        "o" | "other" | "其他" => "o",
+                        "n" | "none" | "保密" => "n",
+                        _ => return Err("性别只能是 m(男) / f(女) / o(其他) / n(保密)".into()),
+                    };
+                    self.profile.gender = g.to_string();
+                    changed.push("gender");
+                }
+                "--avatar" => {
+                    let v = next(&mut i)?;
+                    let resp = self.host.call(json!({"op": "hash_file", "path": v}));
+                    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+                        return Err(format!("无法读取头像文件 {v}: {}", resp.get("error").cloned().unwrap_or(Value::Null)));
+                    }
+                    let hash = resp.pointer("/data/hash").and_then(Value::as_str).unwrap_or("").to_string();
+                    // 头像同步到 blob 存储，供其他成员按需拉取
+                    let req_id = format!("avatar-{}", &self.host.random_hex(6));
+                    self.pending_avatars.insert(req_id.clone(), hash.clone());
+                    self.profile.avatar = Some(v.clone());
+                    self.profile.avatar_hash = Some(hash);
+                    cx.effect(eff_blob_add(&req_id, &v));
+                    changed.push("avatar");
+                }
+                "--rule" => {
+                    let v = next(&mut i)?;
+                    let r = v.trim().to_string();
+                    if !r.is_empty() && !self.profile.discover_rules.contains(&r) {
+                        self.profile.discover_rules.push(r);
+                    }
+                    changed.push("discover_rules");
+                }
+                "--clear-rules" => {
+                    self.profile.discover_rules.clear();
+                    changed.push("discover_rules");
+                }
+                "--download-dir" => {
+                    let v = next(&mut i)?;
+                    self.profile.download_dir = if v.is_empty() || v == "-" { None } else { Some(v) };
+                    changed.push("download_dir");
+                }
+                other => return Err(format!("未知参数: {other}")),
+            }
+            i += 1;
+        }
+        self.profile.updated_ms = self.host.now_ms();
+        self.save_profile();
+        Ok(json!({"profile": self.profile, "changed": changed}))
+    }
+
+    fn cmd_channel(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        let Some(sub) = args.first() else {
+            return Err("用法: social channel create <名称> [--anon] [--token 令牌] [--desc 简介] [--receive image,video,file] | join <名称> | join --token <令牌> [--name 标签] | leave <名称> | list".into());
+        };
+        let rest = &args[1..];
+        match sub.as_str() {
+            "create" => self.cmd_channel_create(rest, cx),
+            "join" => self.cmd_channel_join(rest, cx),
+            "leave" | "delete" | "remove" => {
+                let name = rest.first().ok_or("用法: social channel leave <频道>")?;
+                if self.find_channel(name).is_none() {
+                    return Err(format!("未加入频道 {name}"));
+                }
+                let ch = self.channels.iter().find(|c| c.name == *name).cloned().unwrap();
+                cx.effect(eff_gossip_send(&ch.topic, json!({"t": "bye", "nick": self.display_nick(&ch)})));
+                cx.effect(eff_gossip_leave(&ch.topic));
+                self.channels.retain(|c| c.name != *name);
+                self.save_channels();
+                cx.effect(eff_notify("social/channels", json!({"left": name})));
+                Ok(json!({"left": name}))
+            }
+            "list" | "ls" => Ok(self.channels_view()),
+            other => Err(format!("未知子命令: channel {other}（可用: create, join, leave, list）")),
+        }
+    }
+
+    fn channels_view(&self) -> Value {
+        let me = self.node_id();
+        let items: Vec<Value> = self
+            .channels
+            .iter()
+            .map(|c| {
+                json!({
+                    "name": c.name,
+                    "public": c.public,
+                    "anon": c.anon,
+                    "creator": c.creator,
+                    "topic": c.topic,
+                    "desc": c.desc,
+                    "receive": c.receive.to_vec(),
+                    "members_online": c.members.len(),
+                    "members": Self::members_view(c, &me),
+                    "unread_hint": format!("stardust social recv {}", c.name),
+                })
+            })
+            .collect();
+        json!({"channels": items})
+    }
+
+    fn cmd_channel_create(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        let mut name: Option<String> = None;
+        let mut anon = false;
+        let mut token: Option<String> = None;
+        let mut desc = String::new();
+        let mut receive = ReceiveFilter::default();
+        let mut i = 0;
+        while i < args.len() {
+            let next = |i: &mut usize| -> Result<String, String> {
+                *i += 1;
+                args.get(*i).cloned().ok_or_else(|| format!("{} 缺少参数值", args[*i - 1]))
+            };
+            match args[i].as_str() {
+                "--anon" | "--anonymous" => anon = true,
+                "--token" => token = Some(next(&mut i)?),
+                "--desc" | "--title" => desc = next(&mut i)?,
+                "--receive" => receive = ReceiveFilter::from_csv(&next(&mut i)?)?,
+                a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
+                a => name = Some(a.to_string()),
+            }
+            i += 1;
+        }
+        if anon {
+            let tok = match token {
+                Some(t) => {
+                    if !valid_token(&t) {
+                        return Err("匿名频道令牌需为 16~128 位十六进制字符串".into());
+                    }
+                    t
+                }
+                None => self.host.random_hex(16),
+            };
+            let label = self.channel_label_for(name.as_deref().unwrap_or(""), true, Some(&tok));
+            if self.find_channel(&label).is_some() {
+                return Err(format!("本地已有同名频道标签 {label}，请用 channel join --token {tok} --name <其他标签>"));
+            }
+            let topic = self.topic_for(&label, true, Some(&tok));
+            let ch = Channel {
+                name: label.clone(),
+                topic: topic.clone(),
+                public: false,
+                anon: true,
+                creator: true,
+                token: Some(tok.clone()),
+                desc: String::new(),
+                receive,
+                joined_ms: self.host.now_ms(),
+                members: BTreeMap::new(),
+                alone_since_ms: self.host.now_ms(),
+            };
+            self.add_channel(ch, cx);
+            cx.effect(eff_notify("social/channels", json!({"created": label, "anon": true})));
+            return Ok(json!({
+                "channel": label,
+                "anon": true,
+                "token": tok,
+                "invite": format!("stardust social channel join --token {tok} --name {label}"),
+                "note": "匿名频道：频道名与聊天者昵称均不对外广播，凭令牌加入；请通过可信渠道分享邀请。",
+            }));
+        }
+        let name = name.ok_or("用法: social channel create <频道名> [--desc 简介] [--receive image,video,file]")?;
+        valid_channel_name(&name)?;
+        if self.find_channel(&name).is_some() {
+            return Err(format!("已加入频道 {name}"));
+        }
+        let topic = self.topic_for(&name, false, None);
+        let ch = Channel {
+            name: name.clone(),
+            topic,
+            public: true,
+            anon: false,
+            creator: true,
+            token: None,
+            desc,
+            receive,
+            joined_ms: self.host.now_ms(),
+            members: BTreeMap::new(),
+            alone_since_ms: self.host.now_ms(),
+        };
+        self.add_channel(ch, cx);
+        let c = self.find_channel(&name).unwrap().clone();
+        self.announce_channel_discovery(cx, &c);
+        cx.effect(eff_notify("social/channels", json!({"created": name, "anon": false})));
+        Ok(json!({
+            "channel": name,
+            "public": true,
+            "topic": c.topic,
+            "discoverable": "已加入公共发现主题；其他节点可用 `stardust social discover` 检索并加入",
+            "note": "公开频道：所有成员下线后频道自动删除、不再广播。",
+        }))
+    }
+
+    fn cmd_channel_join(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        let mut name: Option<String> = None;
+        let mut token: Option<String> = None;
+        let mut label: Option<String> = None;
+        let mut i = 0;
+        while i < args.len() {
+            let next = |i: &mut usize| -> Result<String, String> {
+                *i += 1;
+                args.get(*i).cloned().ok_or_else(|| format!("{} 缺少参数值", args[*i - 1]))
+            };
+            match args[i].as_str() {
+                "--token" => token = Some(next(&mut i)?),
+                "--name" => label = Some(next(&mut i)?),
+                "--receive" => {}
+                a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
+                a => name = Some(a.to_string()),
+            }
+            i += 1;
+        }
+        if let Some(tok) = token {
+            if !valid_token(&tok) {
+                return Err("匿名频道令牌需为 16~128 位十六进制字符串".into());
+            }
+            let l = self.channel_label_for(label.as_deref().unwrap_or(""), true, Some(&tok));
+            if self.find_channel(&l).is_some() {
+                return Err(format!("已加入频道 {l}"));
+            }
+            let topic = self.topic_for(&l, true, Some(&tok));
+            let ch = Channel {
+                name: l.clone(),
+                topic,
+                public: false,
+                anon: true,
+                creator: false,
+                token: Some(tok),
+                desc: String::new(),
+                receive: ReceiveFilter::default(),
+                joined_ms: self.host.now_ms(),
+                members: BTreeMap::new(),
+                alone_since_ms: self.host.now_ms(),
+            };
+            self.add_channel(ch, cx);
+            let c = self.find_channel(&l).unwrap().clone();
+            self.send_hi(cx, &c, false);
+            cx.effect(eff_notify("social/channels", json!({"joined": l, "anon": true})));
+            return Ok(json!({"joined": l, "anon": true}));
+        }
+        let name = name.ok_or("用法: social channel join <公开频道名> | social channel join --token <令牌> [--name 标签]")?;
+        valid_channel_name(&name)?;
+        if self.find_channel(&name).is_some() {
+            return Err(format!("已加入频道 {name}"));
+        }
+        let topic = self.topic_for(&name, false, None);
+        let disc = self.discovered.get(&topic).cloned();
+        let ch = Channel {
+            name: name.clone(),
+            topic,
+            public: true,
+            anon: false,
+            creator: false,
+            token: None,
+            desc: disc.as_ref().map(|d| d.desc.clone()).unwrap_or_default(),
+            receive: ReceiveFilter::default(),
+            joined_ms: self.host.now_ms(),
+            members: BTreeMap::new(),
+            alone_since_ms: self.host.now_ms(),
+        };
+        self.add_channel(ch, cx);
+        let c = self.find_channel(&name).unwrap().clone();
+        self.send_hi(cx, &c, false);
+        cx.effect(eff_notify("social/channels", json!({"joined": name})));
+        Ok(json!({"joined": name, "public": true, "topic": c.topic, "note": "已加入频道并广播自我介绍；等待其他成员响应。"}))
+    }
+
+    fn add_channel(&mut self, ch: Channel, cx: &mut Ctx) {
+        cx.effect(eff_gossip_join(&ch.topic));
+        self.channels.push(ch);
+        self.save_channels();
+    }
+
+    fn cmd_discover(&self, args: &[String]) -> Result<Value, String> {
+        let mut rules = self.profile.discover_rules.clone();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--rule" => {
+                    i += 1;
+                    let r = args.get(i).ok_or("--rule 需要关键词")?.clone();
+                    rules.clear();
+                    rules.push(r);
+                }
+                "--all" => rules.clear(),
+                a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
+                _ => {}
+            }
+            i += 1;
+        }
+        let now = self.host.now_ms();
+        let items: Vec<&DiscoveredChannel> = self
+            .discovered
+            .values()
+            .filter(|d| now.saturating_sub(d.last_seen_ms) < DISCOVER_TTL_MS)
+            .filter(|d| matches_rules(&rules, &d.name, &d.owner_nick, &d.desc))
+            .collect();
+        let joined: Vec<&str> = self.channels.iter().map(|c| c.name.as_str()).collect();
+        Ok(json!({
+            "rules": rules,
+            "channels": items.iter().map(|d| json!({
+                "name": d.name, "owner_nick": d.owner_nick, "desc": d.desc, "members": d.members,
+                "topic": d.topic, "joined": joined.contains(&d.name.as_str()),
+                "last_seen_ms": d.last_seen_ms,
+                "join": format!("stardust social channel join {}", d.name),
+            })).collect::<Vec<_>>(),
+            "note": "公开频道的发现依赖其在线成员周期性广播；所有成员下线后自动消失。",
+        }))
+    }
+
+    fn cmd_send(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        let ch_name = args.first().ok_or("用法: social send <频道> <文本...>")?;
+        let text = args[1..].join(" ");
+        if text.trim().is_empty() {
+            return Err("消息内容不能为空".into());
+        }
+        let ch = self.find_channel(ch_name).cloned().ok_or_else(|| format!("未加入频道 {ch_name}（先 social channel join {ch_name}）"))?;
+        let msg = Message {
+            ts_ms: self.host.now_ms(),
+            from: self.node_id(),
+            nickname: self.display_nick(&ch),
+            mine: true,
+            text: text.clone(),
+            attachments: Vec::new(),
+        };
+        cx.effect(eff_gossip_send(
+            &ch.topic,
+            json!({
+                "t": "msg",
+                "ch": if ch.anon { "" } else { ch.name.as_str() },
+                "text": text,
+                "nick": msg.nickname,
+                "gender": if ch.anon { "n" } else { self.profile.gender.as_str() },
+                "ts": msg.ts_ms,
+            }),
+        ));
+        self.push_message(&ch.name, msg.clone());
+        cx.effect(eff_notify("social/message", json!({"channel": ch.name, "from": msg.from, "nickname": msg.nickname, "text": text, "mine": true, "ts_ms": msg.ts_ms})));
+        Ok(json!({"sent": true, "channel": ch.name, "ts_ms": msg.ts_ms}))
+    }
+
+    fn cmd_send_file(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        let mut ch_name: Option<String> = None;
+        let mut path: Option<String> = None;
+        let mut caption = String::new();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--text" | "--caption" => {
+                    i += 1;
+                    caption = args.get(i).cloned().ok_or("--text 需要参数")?;
+                }
+                a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
+                a => {
+                    if ch_name.is_none() {
+                        ch_name = Some(a.to_string());
+                    } else {
+                        path = Some(a.to_string());
+                    }
+                }
+            }
+            i += 1;
+        }
+        let ch_name = ch_name.ok_or("用法: social send-file <频道> <文件路径> [--text 说明]")?;
+        let path = path.ok_or("用法: social send-file <频道> <文件路径> [--text 说明]")?;
+        let ch = self.find_channel(&ch_name).cloned().ok_or_else(|| format!("未加入频道 {ch_name}"))?;
+        let p = std::path::Path::new(&path);
+        let meta = std::fs::metadata(p).map_err(|e| format!("无法读取文件 {path}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("不是普通文件: {path}"));
+        }
+        let size = meta.len();
+        let limits = self.host.call(json!({"op": "limits"}));
+        let max = limits.pointer("/data/max_attachment_bytes").and_then(Value::as_u64).unwrap_or(u64::MAX);
+        if size > max {
+            return Err(format!("文件大小 {size} 超过策略上限 {max} 字节"));
+        }
+        let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("file.bin").to_string();
+        let kind = kind_from_name(&file_name).to_string();
+        let att = Attachment { hash: String::new(), name: file_name.clone(), mime: mime_from_name(&file_name).to_string(), size, kind: kind.clone(), path: None };
+        let req_id = format!("up-{}", self.host.random_hex(8));
+        self.pending_uploads.insert(req_id.clone(), (ch.name.clone(), att.clone(), caption));
+        cx.effect(eff_blob_add(&req_id, &path));
+        Ok(json!({"uploading": true, "req_id": req_id, "channel": ch.name, "file": file_name, "size": size, "kind": kind}))
+    }
+
+    fn cmd_recv(&self, args: &[String]) -> Result<Value, String> {
+        let ch_name = args.first().ok_or("用法: social recv <频道> [--limit N]")?;
+        if self.find_channel(ch_name).is_none() {
+            return Err(format!("未加入频道 {ch_name}"));
+        }
+        let mut limit = 50usize;
+        if let Some(pos) = args.iter().position(|a| a == "--limit") {
+            limit = args.get(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(50);
+        }
+        let msgs = self.messages.get(ch_name).cloned().unwrap_or_default();
+        let total = msgs.len();
+        let start = total.saturating_sub(limit);
+        Ok(json!({
+            "channel": ch_name,
+            "total": total,
+            "messages": msgs[start..].to_vec(),
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // 事件处理
+    // -----------------------------------------------------------------------
+
+    fn handle_discovery(&mut self, from: &str, data: &Value, cx: &mut Ctx) {
+        match data.get("t").and_then(Value::as_str) {
+            Some("chan") => {
+                let (Some(name), Some(topic)) = (data.get("name").and_then(Value::as_str), data.get("topic").and_then(Value::as_str)) else { return };
+                if valid_channel_name(name).is_err() || topic.len() != 64 {
+                    return;
+                }
+                // topic 必须与公开频道派生规则一致，防止伪造/劫持
+                if self.topic_for(name, false, None) != topic {
+                    return;
+                }
+                let owner = data.get("nick").and_then(Value::as_str).unwrap_or("");
+                if from == self.node_id() {
+                    return;
+                }
+                let prev = self.discovered.get(topic).map(|d| d.owner_nick.clone());
+                let entry = DiscoveredChannel {
+                    name: name.to_string(),
+                    topic: topic.to_string(),
+                    owner_nick: if owner.is_empty() { format!("节点 {}", &from.chars().take(8).collect::<String>()) } else { owner.to_string() },
+                    desc: data.get("desc").and_then(Value::as_str).unwrap_or("").to_string(),
+                    members: data.get("members").and_then(Value::as_u64).unwrap_or(0),
+                    last_seen_ms: self.host.now_ms(),
+                };
+                self.discovered.insert(topic.to_string(), entry);
+                if prev.is_none() {
+                    // 新频道出现：若匹配发现规则，以通知形式提示（不自动加入）
+                    let d = self.discovered.get(topic).unwrap();
+                    if matches_rules(&self.profile.discover_rules, &d.name, &d.owner_nick, &d.desc) {
+                        // 通知由 notify effect 发出；此处仅更新内存，下一 tick 统一通知
+                    }
+                }
+            }
+            Some("bye") => {
+                if let Some(topic) = data.get("topic").and_then(Value::as_str) {
+                    self.discovered.remove(topic);
+                }
+            }
+            Some("hello") => {
+                // 新节点进入发现主题：立即广播本机公开频道
+                for c in self.channels.iter().filter(|c| c.public).cloned().collect::<Vec<_>>() {
+                    self.announce_channel_discovery(cx, &c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_channel_gossip(&mut self, topic: &str, from: &str, data: &Value, cx: &mut Ctx) {
+        let Some(ch) = self.find_channel_by_topic(topic).cloned() else { return };
+        let now = self.host.now_ms();
+        match data.get("t").and_then(Value::as_str) {
+            Some("hi") => {
+                let nick = data.get("nick").and_then(Value::as_str).unwrap_or("").to_string();
+                if nick.is_empty() {
+                    return;
+                }
+                let is_new = !ch.members.contains_key(from);
+                let m = Member {
+                    node_id: from.to_string(),
+                    nickname: nick,
+                    gender: data.get("gender").and_then(Value::as_str).unwrap_or("n").to_string(),
+                    avatar_hash: data.get("avatar").and_then(Value::as_str).map(String::from),
+                    last_seen_ms: now,
+                };
+                if let Some(c) = self.channels.iter_mut().find(|c| c.topic == topic) {
+                    c.members.insert(from.to_string(), m.clone());
+                    c.alone_since_ms = 0;
+                }
+                let reply = data.get("re").and_then(Value::as_u64).unwrap_or(0) == 0;
+                if reply {
+                    let last = self.hi_replied.get(from).copied().unwrap_or(0);
+                    if is_new || now.saturating_sub(last) > 10_000 {
+                        self.hi_replied.insert(from.to_string(), now);
+                        let c = self.find_channel_by_topic(topic).cloned().unwrap();
+                        self.send_hi(cx, &c, true);
+                        if c.public {
+                            self.announce_channel_discovery(cx, &c);
+                        }
+                    }
+                }
+                // 拉取对方头像（公开频道才带 avatar 哈希）
+                if let (Some(ah), Some(avatar_hash)) = (m.avatar_hash.clone(), m.avatar_hash.clone()) {
+                    let _ = ah;
+                    if self.find_avatar_cached(&avatar_hash).is_none() {
+                        let req_id = format!("avdl-{}", self.host.random_hex(6));
+                        let dest = format!("{}/avatars/{}", self.host.storage_dir(), sanitize_file_name(&avatar_hash));
+                        self.pending_avatars.insert(req_id.clone(), avatar_hash.clone());
+                        cx.effect(eff_blob_download(&req_id, &avatar_hash, &dest));
+                    }
+                }
+                cx.effect(eff_notify("social/members", json!({"channel": ch.name, "join": from, "nickname": m.nickname})));
+            }
+            Some("bye") => {
+                if let Some(c) = self.channels.iter_mut().find(|c| c.topic == topic) {
+                    c.members.remove(from);
+                }
+                cx.effect(eff_notify("social/members", json!({"channel": ch.name, "left": from})));
+            }
+            Some("msg") => {
+                // 频道校验：公开频道必须携带正确频道名；匿名频道不携带
+                let wire_ch = data.get("ch").and_then(Value::as_str).unwrap_or("");
+                if !ch.anon && wire_ch != ch.name {
+                    return;
+                }
+                if ch.anon && !wire_ch.is_empty() {
+                    return;
+                }
+                let mut text = data.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                if text.chars().count() > 64 * 1024 {
+                    text = text.chars().take(64 * 1024).collect();
+                }
+                let nick = if ch.anon {
+                    data.get("nick").and_then(Value::as_str).map(String::from).unwrap_or_else(|| pseudonym(&self.host, topic, from))
+                } else {
+                    data.get("nick").and_then(Value::as_str).unwrap_or("").to_string()
+                };
+                // 刷新成员在线状态
+                if let Some(c) = self.channels.iter_mut().find(|c| c.topic == topic) {
+                    if let Some(m) = c.members.get_mut(from) {
+                        m.last_seen_ms = now;
+                    } else {
+                        c.members.insert(from.to_string(), Member { node_id: from.to_string(), nickname: nick.clone(), gender: "n".into(), avatar_hash: None, last_seen_ms: now });
+                    }
+                    c.alone_since_ms = 0;
+                }
+                let mut atts: Vec<Attachment> = Vec::new();
+                let raw_atts: Vec<Attachment> = data
+                    .get("att")
+                    .and_then(|v| serde_json::from_value::<Vec<Attachment>>(v.clone()).ok())
+                    .unwrap_or_default();
+                let reply_dir = format!("{}/{}", self.set_download_dir(), sanitize_file_name(&ch.name));
+                for mut a in raw_atts.into_iter().take(16) {
+                    if a.hash.len() != 64 || !a.hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                        continue;
+                    }
+                    a.name = sanitize_file_name(&a.name);
+                    if !["image", "video", "file"].contains(&a.kind.as_str()) {
+                        a.kind = kind_from_name(&a.name).to_string();
+                    }
+                    if !ch.receive.allows(&a.kind) {
+                        self.host.log("info", &format!("[social] 频道 {} 已设置不接收 {} 类型附件，跳过 {}", ch.name, a.kind, a.name));
+                        continue;
+                    }
+                    let dest = format!("{}/{}", reply_dir, format!("{}-{}", &from.chars().take(6).collect::<String>(), a.name));
+                    let req_id = format!("dl-{}", self.host.random_hex(8));
+                    self.pending_downloads.insert(req_id.clone(), (ch.name.clone(), a.clone(), from.to_string()));
+                    cx.effect(eff_blob_download(&req_id, &a.hash, &dest));
+                    atts.push(a);
+                }
+                let msg_ts = data.get("ts").and_then(Value::as_u64).unwrap_or(now);
+                let msg = Message { ts_ms: msg_ts, from: from.to_string(), nickname: nick.clone(), mine: false, text: text.clone(), attachments: atts.clone() };
+                self.push_message(&ch.name, msg);
+                cx.effect(eff_notify(
+                    "social/message",
+                    json!({"channel": ch.name, "from": from, "nickname": nick, "text": text, "ts_ms": msg_ts, "attachments": atts.iter().map(|a| json!({"name": a.name, "kind": a.kind, "size": a.size, "hash": a.hash})).collect::<Vec<_>>()}),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn find_avatar_cached(&self, hash: &str) -> Option<String> {
+        let p = format!("{}/avatars/{}", self.host.storage_dir(), sanitize_file_name(hash));
+        if std::path::Path::new(&p).exists() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    fn handle_blob_added(&mut self, ev: &Value, cx: &mut Ctx) {
+        let req_id = ev.get("req_id").and_then(Value::as_str).unwrap_or("").to_string();
+        if let Some(hash) = self.pending_avatars.get(&req_id).cloned() {
+            if ev.get("ok").and_then(Value::as_bool) == Some(true) {
+                self.save_profile();
+                self.host.log("info", &format!("[social] 头像已上传到本地 blob 存储 {hash}"));
+            } else {
+                self.pending_avatars.remove(&req_id);
+                self.host.log("warn", &format!("[social] 头像上传失败: {}", ev.get("error").cloned().unwrap_or(Value::Null)));
+            }
+            return;
+        }
+        let Some((ch_name, mut att, caption)) = self.pending_uploads.remove(&req_id) else { return };
+        let ok = ev.get("ok").and_then(Value::as_bool) == Some(true);
+        if !ok {
+            cx.effect(eff_notify("social/upload_failed", json!({"channel": ch_name, "file": att.name, "error": ev.get("error").cloned().unwrap_or(Value::Null)})));
+            return;
+        }
+        att.hash = ev.get("hash").and_then(Value::as_str).unwrap_or("").to_string();
+        att.size = ev.get("size").and_then(Value::as_u64).unwrap_or(att.size);
+        let Some(ch) = self.find_channel(&ch_name).cloned() else {
+            cx.effect(eff_notify("social/upload_failed", json!({"channel": ch_name, "file": att.name, "error": "频道已离开"})));
+            return;
+        };
+        let now = self.host.now_ms();
+        let msg = Message { ts_ms: now, from: self.node_id(), nickname: self.display_nick(&ch), mine: true, text: caption.clone(), attachments: vec![att.clone()] };
+        cx.effect(eff_gossip_send(
+            &ch.topic,
+            json!({
+                "t": "msg",
+                "ch": if ch.anon { "" } else { ch.name.as_str() },
+                "text": caption,
+                "nick": msg.nickname,
+                "gender": if ch.anon { "n" } else { self.profile.gender.as_str() },
+                "ts": now,
+                "att": [{"hash": att.hash, "name": att.name, "mime": att.mime, "size": att.size, "kind": att.kind}],
+            }),
+        ));
+        self.push_message(&ch.name, msg);
+        cx.effect(eff_notify("social/message", json!({"channel": ch.name, "mine": true, "text": caption, "ts_ms": now, "attachments": [{"name": att.name, "kind": att.kind, "size": att.size, "hash": att.hash}]})));
+    }
+
+    fn handle_blob_downloaded(&mut self, ev: &Value, cx: &mut Ctx) {
+        let req_id = ev.get("req_id").and_then(Value::as_str).unwrap_or("").to_string();
+        if let Some(hash) = self.pending_avatars.remove(&req_id) {
+            if ev.get("ok").and_then(Value::as_bool) == Some(true) {
+                self.host.log("info", &format!("[social] 已缓存成员头像 {hash}"));
+            }
+            return;
+        }
+        let Some((ch_name, att, from)) = self.pending_downloads.remove(&req_id) else { return };
+        let ok = ev.get("ok").and_then(Value::as_bool) == Some(true);
+        let path = ev.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+        if ok {
+            // 回填消息附件路径
+            if let Some(list) = self.messages.get_mut(&ch_name) {
+                for m in list.iter_mut().rev() {
+                    if m.from == from {
+                        for a in m.attachments.iter_mut() {
+                            if a.hash == att.hash && a.path.is_none() {
+                                a.path = Some(path.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            self.save_messages();
+            cx.effect(eff_notify("social/file", json!({"channel": ch_name, "from": from, "name": att.name, "kind": att.kind, "path": path, "ok": true})));
+        } else {
+            cx.effect(eff_notify("social/file", json!({"channel": ch_name, "from": from, "name": att.name, "kind": att.kind, "ok": false, "error": ev.get("error").cloned().unwrap_or(Value::Null)})));
+        }
+    }
+
+    fn tick(&mut self, cx: &mut Ctx) {
+        self.tick += 1;
+        let now = self.host.now_ms();
+        // 1) 成员超时下线
+        let mut removed_members: Vec<(String, String)> = Vec::new();
+        for c in self.channels.iter_mut() {
+            let before = c.members.len();
+            c.members.retain(|_, m| now.saturating_sub(m.last_seen_ms) < MEMBER_TTL_MS);
+            if c.members.len() != before {
+                // 有成员超时
+            }
+            if c.members.len() < before {
+                removed_members.push((c.name.clone(), format!("{} -> {}", before, c.members.len())));
+            }
+        }
+        // 2) 所有其他成员下线超过宽限期 → 自动删除频道、停止广播
+        let mut to_delete: Vec<Channel> = Vec::new();
+        for c in self.channels.iter_mut() {
+            if c.members.is_empty() {
+                if c.alone_since_ms == 0 {
+                    c.alone_since_ms = now;
+                }
+                let age = now.saturating_sub(c.joined_ms);
+                let alone_for = now.saturating_sub(c.alone_since_ms);
+                // 仅当频道至少存活过宽限期（或曾经有过成员后全部下线）才删除
+                if alone_for >= CHANNEL_GRACE_MS && age >= CHANNEL_GRACE_MS / 2 {
+                    to_delete.push(c.clone());
+                }
+            } else {
+                c.alone_since_ms = 0;
+            }
+        }
+        for c in to_delete {
+            self.channels.retain(|x| x.topic != c.topic);
+            self.host.log("info", &format!("[social] 频道 {} 已无在线成员，自动删除并停止广播", c.name));
+            cx.effect(eff_gossip_leave(&c.topic));
+            cx.effect(eff_notify("social/channels", json!({"auto_deleted": c.name, "reason": "所有成员均已下线"})));
+        }
+        if !removed_members.is_empty() {
+            self.save_channels();
+        }
+        // 3) 周期性：公开频道发现公告 + 频道内 hi 心跳 + 发现表过期清理
+        if self.tick % HI_INTERVAL_TICKS == 0 {
+            for c in self.channels.clone() {
+                self.send_hi(cx, &c, false);
+                self.announce_channel_discovery(cx, &c);
+            }
+            let before = self.discovered.len();
+            let now2 = self.host.now_ms();
+            self.discovered.retain(|_, d| now2.saturating_sub(d.last_seen_ms) < DISCOVER_TTL_MS);
+            if self.discovered.len() != before {
+                cx.effect(eff_notify("social/discover", json!({"count": self.discovered.len()})));
+            }
+        }
+    }
+}
+
+fn random_nickname(host: &Host) -> String {
+    let h = host.random_hex(2);
+    let n = u16::from_str_radix(&h, 16).unwrap_or(0) % 10000;
+    format!("星尘旅人{:04}", n)
+}
+
+impl Plugin for SocialPlugin {
+    fn new(host: Host) -> Self {
+        let mut profile: Profile = serde_json::from_value(host.kv_get("profile")).unwrap_or_default();
+        if profile.nickname.trim().is_empty() {
+            profile.nickname = random_nickname(&host);
+            if profile.gender.is_empty() {
+                profile.gender = "n".into();
+            }
+            profile.updated_ms = host.now_ms();
+            host.kv_set("profile", &json!(profile));
+        }
+        let channels: Vec<Channel> = serde_json::from_value(host.kv_get("channels")).unwrap_or_default();
+        let messages: BTreeMap<String, Vec<Message>> = serde_json::from_value(host.kv_get("messages")).unwrap_or_default();
+        let discovery_topic = host.topic(DOMAIN_DISCOVER, &[]);
+        SocialPlugin {
+            host,
+            profile,
+            channels,
+            messages,
+            discovered: BTreeMap::new(),
+            discovery_topic,
+            tick: 0,
+            pending_uploads: BTreeMap::new(),
+            pending_downloads: BTreeMap::new(),
+            pending_avatars: BTreeMap::new(),
+            hi_replied: BTreeMap::new(),
+        }
+    }
+
+    fn command(&mut self, cmd: &str, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        match cmd {
+            "whoami" => Ok(self.cmd_whoami()),
+            "profile" => self.cmd_profile(args, cx),
+            "channel" | "channels" => {
+                if cmd == "channels" {
+                    Ok(self.channels_view())
+                } else {
+                    self.cmd_channel(args, cx)
+                }
+            }
+            "discover" => self.cmd_discover(args),
+            "send" => self.cmd_send(args, cx),
+            "send-file" | "sendfile" => self.cmd_send_file(args, cx),
+            "recv" | "messages" | "history" => self.cmd_recv(args),
+            other => Err(format!("未知命令: {other}（可用: whoami, profile, channel, channels, discover, send, send-file, recv）")),
+        }
+    }
+
+    fn on_start(&mut self, cx: &mut Ctx) {
+        cx.effect(eff_gossip_join(&self.discovery_topic));
+        for c in self.channels.clone() {
+            cx.effect(eff_gossip_join(&c.topic));
+            if c.public {
+                self.announce_channel_discovery(cx, &c);
+            }
+            self.send_hi(cx, &c, false);
+        }
+        self.tick = 0;
+    }
+
+    fn on_event(&mut self, ev: &Value, cx: &mut Ctx) {
+        match ev.get("type").and_then(Value::as_str) {
+            Some("gossip") => {
+                let topic = ev.get("topic").and_then(Value::as_str).unwrap_or("").to_string();
+                let from = ev.get("from").and_then(Value::as_str).unwrap_or("").to_string();
+                let Some(data) = ev.get("data") else { return };
+                if topic == self.discovery_topic {
+                    self.handle_discovery(&from, data, cx);
+                    // 发现主题里的 chan 公告更新后，按规则推送通知
+                    if data.get("t").and_then(Value::as_str) == Some("chan") {
+                        if let Some(t) = data.get("topic").and_then(Value::as_str) {
+                            if let Some(d) = self.discovered.get(t) {
+                                if matches_rules(&self.profile.discover_rules, &d.name, &d.owner_nick, &d.desc) {
+                                    cx.effect(eff_notify("social/discover", json!({"channel": d.name, "owner_nick": d.owner_nick, "desc": d.desc, "members": d.members})));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.handle_channel_gossip(&topic, &from, data, cx);
+                }
+            }
+            Some("blob_added") => self.handle_blob_added(ev, cx),
+            Some("blob_downloaded") => self.handle_blob_downloaded(ev, cx),
+            Some("tick") => self.tick(cx),
+            _ => {}
+        }
+    }
+
+    fn on_stop(&mut self, _cx: &mut Ctx) {
+        self.save_profile();
+        self.save_channels();
+        self.save_messages();
+    }
+}
+
+stardust_sdk::export_plugin!(SocialPlugin);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_names() {
+        assert!(valid_channel_name("general").is_ok());
+        assert!(valid_channel_name("星尘-闲聊_1").is_ok());
+        assert!(valid_channel_name("").is_err());
+        assert!(valid_channel_name("-bad").is_err());
+        assert!(valid_channel_name("has space").is_err());
+        assert!(valid_channel_name("a/b").is_err());
+        assert!(valid_channel_name(&"x".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn tokens() {
+        assert!(valid_token("0123456789abcdef"));
+        assert!(!valid_token("short"));
+        assert!(!valid_token("zzzzzzzzzzzzzzzz"));
+        assert!(valid_token(&"a".repeat(128)));
+        assert!(!valid_token(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn kinds_and_mimes() {
+        assert_eq!(kind_from_name("photo.JPG"), "image");
+        assert_eq!(kind_from_name("clip.mp4"), "video");
+        assert_eq!(kind_from_name("notes.pdf"), "file");
+        assert_eq!(kind_from_name("noext"), "file");
+        assert_eq!(mime_from_name("a.png"), "image/png");
+        assert_eq!(mime_from_name("a.bin"), "application/octet-stream");
+    }
+
+    #[test]
+    fn sanitize_names() {
+        assert_eq!(sanitize_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_file_name("C:\\Users\\x\\a.txt"), "a.txt");
+        assert_eq!(sanitize_file_name("...hidden"), "hidden");
+        assert_eq!(sanitize_file_name(""), "file.bin");
+        assert_eq!(sanitize_file_name("a\u{0}b.txt"), "ab.txt");
+        let long = sanitize_file_name(&format!("{}.txt", "x".repeat(300)));
+        assert!(long.chars().count() <= 120);
+    }
+
+    #[test]
+    fn filters_and_rules() {
+        let f = ReceiveFilter::from_csv("image,file").unwrap();
+        assert!(f.allows("image"));
+        assert!(!f.allows("video"));
+        assert!(f.allows("file"));
+        let none = ReceiveFilter::from_csv("none").unwrap();
+        assert!(!none.allows("image"));
+        assert!(ReceiveFilter::from_csv("bogus").is_err());
+        let all = ReceiveFilter::default();
+        assert_eq!(all.to_vec(), vec!["image", "video", "file"]);
+
+        assert!(matches_rules(&[], "any", "any", ""));
+        assert!(matches_rules(&["星尘".into()], "星尘闲聊", "", ""));
+        assert!(matches_rules(&["alice".into()], "room", "Alice-Dev", ""));
+        assert!(!matches_rules(&["bob".into()], "room", "alice", "desc"));
+    }
+
+    #[test]
+    fn trims_messages() {
+        let mut v: Vec<Message> = (0..MAX_MESSAGES_PER_CHANNEL + 10)
+            .map(|i| Message { ts_ms: i as u64, from: "n".into(), nickname: "x".into(), mine: false, text: format!("{i}"), attachments: vec![] })
+            .collect();
+        trim_messages(&mut v);
+        assert_eq!(v.len(), MAX_MESSAGES_PER_CHANNEL);
+        assert_eq!(v[0].text, "10");
+        assert_eq!(v.last().unwrap().text, (MAX_MESSAGES_PER_CHANNEL + 9).to_string());
+    }
+}

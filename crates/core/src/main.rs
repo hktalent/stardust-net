@@ -1,0 +1,401 @@
+//! 星尘之网主程序 CLI。
+//!
+//! 主程序本身只做「底座 + 调度」：加密 P2P、策略库、子程序分发/奖惩/限制。
+//! 社交、本地服务转发、工作成果同步、重复文件清理都是子程序（cdylib），
+//! 由主程序按需加载并通过 `stardust <子程序> <命令> ...` 调用。
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use stardust_core::config::{NodeConfig, Paths};
+use stardust_core::{covenant, identity, ipc, plugins, policy, runtime, run_local_plugin};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "stardust",
+    version,
+    about = "星尘之网 —— 去中心化、高匿名、端到端加密的 P2P 通信网络（主程序）",
+    long_about = "星尘之网主程序：底层实现加密 P2P、文件传输、策略库与子程序分发/奖惩/限制。\n\
+子程序（social 社交 / tunnel 本地服务转发 / sync 工作成果同步 / dedup 重复文件清理）以库的形式由主程序加载，\n\
+不能独立运行。直接运行 `stardust social ...` 等命令时会自动拉起守护进程。"
+)]
+struct Cli {
+    /// 数据目录（默认 ~/.stardust，或环境变量 STARDUST_HOME）
+    #[arg(long, global = true, value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+    /// 子程序动态库搜索目录（开发用；默认自动在数据目录 plugins/、可执行文件旁、STARDUST_PLUGIN_DIR 中查找）
+    #[arg(long, global = true, value_name = "DIR")]
+    plugin_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// 初始化节点：同意《社区公约》、生成随机身份（无需注册）
+    Init {
+        /// 确认已阅读并同意《星尘之网社区公约》
+        #[arg(long)]
+        agree_covenant: bool,
+        /// 仅打印当前同意状态
+        #[arg(long)]
+        show: bool,
+    },
+    /// 查看《星尘之网社区公约》全文与摘要
+    Covenant,
+    /// 运行守护进程（前台；一般由其它命令自动拉起）
+    Daemon {
+        /// 不连接公共 relay / 地址发现（仅本机/局域网直连，用于内网或测试）
+        #[arg(long)]
+        no_relay: bool,
+        /// 仅加载指定子程序（逗号分隔），例如 --plugins social,tunnel
+        #[arg(long)]
+        plugins: Option<String>,
+        /// 引导节点票据（node id 或 node ticket），可重复
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+    },
+    /// 停止守护进程
+    Stop,
+    /// 查看守护进程与网络状态
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 对等节点管理
+    #[command(name = "peer", alias = "peers")]
+    Peers {
+        #[command(subcommand)]
+        sub: PeersCmd,
+    },
+    /// 策略库：白名单、限制、奖惩（信任分）、封禁、子程序分发开关
+    Policy {
+        #[command(subcommand)]
+        sub: PolicyCmd,
+    },
+    /// 子程序管理：安装、加载、查看、P2P 分发获取
+    #[command(alias = "plugins")]
+    Plugin {
+        #[command(subcommand)]
+        sub: PluginCmd,
+    },
+    /// 订阅并打印事件流（例如 social/ 或 tunnel/），Ctrl-C 退出
+    Subscribe {
+        /// 事件主题前缀
+        topics: Vec<String>,
+        /// 输出原始 JSON
+        #[arg(long)]
+        raw: bool,
+    },
+    /// 子程序命令：social / tunnel / sync / dedup
+    #[command(external_subcommand)]
+    Ext(Vec<String>),
+}
+
+#[derive(Subcommand, Debug)]
+enum PeersCmd {
+    /// 列出已知节点
+    List,
+    /// 添加引导节点（node id 或 iroh node ticket）
+    Add { ticket: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum PolicyCmd {
+    /// 查看策略与信任账本
+    Show,
+    /// 奖惩：调整某节点信任分（正数奖励、负数惩罚）
+    Trust {
+        peer: String,
+        delta: i32,
+        #[arg(default_value = "人工调整")]
+        reason: String,
+    },
+    /// 封禁节点
+    Block { peer: String },
+    /// 解除封禁
+    Unblock { peer: String },
+    /// 开启/关闭 P2P 子程序分发（true/false）
+    AllowDist { enable: bool },
+}
+
+#[derive(Subcommand, Debug)]
+enum PluginCmd {
+    /// 列出已安装与已加载的子程序
+    List,
+    /// 安装本地动态库到数据目录并登记校验和
+    Install { file: PathBuf },
+    /// 在运行中的守护进程里加载子程序
+    Load { name: String },
+    /// 从可信节点经 P2P 分发获取子程序（需策略允许且信任分达标）
+    Fetch { peer: String, hash: String, name: String },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let paths = Paths::new(cli.data_dir.clone().unwrap_or_else(Paths::default_root));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    let code = rt.block_on(async_main(cli, paths));
+    std::process::exit(code);
+}
+
+async fn async_main(cli: Cli, paths: Paths) -> i32 {
+    match run(cli, paths).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("错误: {e:#}");
+            1
+        }
+    }
+}
+
+fn print_output(v: &Value) {
+    match v {
+        Value::String(s) => println!("{s}"),
+        Value::Null => {}
+        other => println!("{}", serde_json::to_string_pretty(other).unwrap_or_default()),
+    }
+}
+
+async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
+    let lib_dir = cli.plugin_dir.clone();
+    match cli.cmd {
+        Cmd::Covenant => {
+            println!("{}", covenant::COVENANT_TEXT);
+            println!("版本: {}  摘要(BLAKE3): {}", covenant::COVENANT_VERSION, covenant::covenant_hash());
+            let rec = identity::load_init_record(&paths);
+            if covenant::is_current_covenant(&rec.covenant_hash) {
+                println!("本节点已同意（{}）", stardust_core::util::fmt_ts(rec.agreed_at_ms));
+            } else {
+                println!("本节点尚未同意：请运行 stardust init --agree-covenant");
+            }
+            Ok(0)
+        }
+        Cmd::Init { agree_covenant, show } => {
+            let rec = identity::load_init_record(&paths);
+            if show {
+                println!("{}", serde_json::to_string_pretty(&rec)?);
+                return Ok(0);
+            }
+            if !agree_covenant {
+                println!("{}", covenant::COVENANT_TEXT);
+                println!("\n请阅读以上《星尘之网社区公约》。同意并初始化节点，请运行：\n  stardust init --agree-covenant");
+                return Ok(2);
+            }
+            paths.ensure()?;
+            let id = identity::Identity::load_or_create(&paths)?;
+            let rec = identity::record_covenant_agreement(&paths, &id.node_id())?;
+            println!("已同意《星尘之网社区公约》 v{}（摘要 {}）", covenant::COVENANT_VERSION, &rec.covenant_hash[..16]);
+            println!("节点已初始化（无需注册，随机身份已生成）");
+            println!("  节点 ID : {}", id.node_id());
+            println!("  数据目录: {}", paths.root.display());
+            println!("  身份密钥: {}（请妥善保管，丢失即丢失身份）", paths.identity_key().display());
+            println!("\n下一步：stardust social whoami  （自动拉起守护进程）");
+            Ok(0)
+        }
+        Cmd::Daemon { no_relay, plugins, peers } => {
+            let mut cfg = NodeConfig::load(&paths.config());
+            if no_relay {
+                cfg.use_relay = false;
+            }
+            for p in peers {
+                if !cfg.bootstrap_peers.contains(&p) {
+                    cfg.bootstrap_peers.push(p);
+                }
+            }
+            let _ = cfg.save(&paths.config());
+            let plugins_override = plugins.map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>());
+            runtime::run_daemon(paths, cfg, lib_dir, plugins_override).await?;
+            Ok(0)
+        }
+        Cmd::Stop => {
+            if !ipc::daemon_alive(&paths).await {
+                println!("守护进程未运行");
+                return Ok(0);
+            }
+            let resp = ipc::request(&paths, json!({"id": 1, "cmd": "stop"})).await?;
+            if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                println!("守护进程已停止");
+                Ok(0)
+            } else {
+                eprintln!("停止失败: {}", resp.get("error").cloned().unwrap_or(Value::Null));
+                Ok(1)
+            }
+        }
+        Cmd::Status { json } => {
+            if !ipc::daemon_alive(&paths).await {
+                if json {
+                    println!("{}", json!({"running": false}));
+                } else {
+                    println!("守护进程未运行（运行任意子程序命令会自动拉起，或手动 stardust daemon）");
+                }
+                return Ok(1);
+            }
+            let resp = ipc::request(&paths, json!({"id": 1, "cmd": "status"})).await?;
+            let out = resp.get("output").cloned().unwrap_or(Value::Null);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(0);
+            }
+            print_status(&out);
+            Ok(0)
+        }
+        Cmd::Peers { sub } => match sub {
+            PeersCmd::List => {
+                ipc::ensure_daemon(&paths).await?;
+                let resp = ipc::request(&paths, json!({"id": 1, "cmd": "peers"})).await?;
+                print_output(resp.get("output").unwrap_or(&Value::Null));
+                Ok(0)
+            }
+            PeersCmd::Add { ticket } => {
+                ipc::ensure_daemon(&paths).await?;
+                let resp = ipc::request(&paths, json!({"id": 1, "cmd": "add_peer", "ticket": ticket})).await?;
+                if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                    println!("已添加引导节点 {}", resp.pointer("/output/node_id").and_then(Value::as_str).unwrap_or(""));
+                    Ok(0)
+                } else {
+                    eprintln!("{}", resp.get("error").and_then(Value::as_str).unwrap_or("添加失败"));
+                    Ok(1)
+                }
+            }
+        },
+        Cmd::Policy { sub } => {
+            let req = match sub {
+                PolicyCmd::Show => json!({"id": 1, "cmd": "policy_show"}),
+                PolicyCmd::Trust { peer, delta, reason } => json!({"id": 1, "cmd": "policy_trust", "peer": peer, "delta": delta, "reason": reason}),
+                PolicyCmd::Block { peer } => json!({"id": 1, "cmd": "policy_block", "peer": peer}),
+                PolicyCmd::Unblock { peer } => json!({"id": 1, "cmd": "policy_unblock", "peer": peer}),
+                PolicyCmd::AllowDist { enable } => json!({"id": 1, "cmd": "policy_dist", "allow": enable}),
+            };
+            if !ipc::daemon_alive(&paths).await {
+                // 离线：直接读/改策略文件（仅展示与分发开关可离线完成）
+                match req.get("cmd").and_then(Value::as_str) {
+                    Some("policy_show") => {
+                        let pe = policy::PolicyEngine::open(&paths);
+                        print_output(&json!({"policy": pe.snapshot(), "trust": pe.trust_ledger()}));
+                        return Ok(0);
+                    }
+                    Some("policy_dist") => {
+                        let pe = policy::PolicyEngine::open(&paths);
+                        let allow = req["allow"].as_bool().unwrap_or(false);
+                        pe.update(|p| p.allow_plugin_distribution = allow).map_err(|e| anyhow::anyhow!(e))?;
+                        println!("allow_plugin_distribution = {allow}");
+                        return Ok(0);
+                    }
+                    _ => {
+                        eprintln!("该策略操作需要守护进程运行（先运行任意子程序命令或 stardust daemon）");
+                        return Ok(1);
+                    }
+                }
+            }
+            let resp = ipc::request(&paths, req).await?;
+            print_resp(resp)
+        }
+        Cmd::Plugin { sub } => match sub {
+            PluginCmd::List => {
+                let manifest = plugins::read_manifest(&paths);
+                let loaded = if ipc::daemon_alive(&paths).await {
+                    ipc::request(&paths, json!({"id": 1, "cmd": "status"})).await.ok().and_then(|r| r.pointer("/output/plugins").cloned()).unwrap_or(json!([]))
+                } else {
+                    json!([])
+                };
+                println!("{}", serde_json::to_string_pretty(&json!({
+                    "manifest": manifest,
+                    "loaded": loaded,
+                    "plugins_dir": paths.plugins_dir(),
+                }))?);
+                Ok(0)
+            }
+            PluginCmd::Install { file } => {
+                let r = plugins::install_local_plugin(&paths, &file, None).map_err(|e| anyhow::anyhow!(e))?;
+                println!("已安装子程序: {}", serde_json::to_string_pretty(&r)?);
+                if ipc::daemon_alive(&paths).await {
+                    println!("提示：守护进程正在运行，可执行 stardust plugin load <名称> 立即加载");
+                }
+                Ok(0)
+            }
+            PluginCmd::Load { name } => {
+                ipc::ensure_daemon(&paths).await?;
+                let resp = ipc::request(&paths, json!({"id": 1, "cmd": "plugin_load", "name": name})).await?;
+                print_resp(resp)
+            }
+            PluginCmd::Fetch { peer, hash, name } => {
+                ipc::ensure_daemon(&paths).await?;
+                let resp = ipc::request(&paths, json!({"id": 1, "cmd": "plugin_fetch", "peer": peer, "hash": hash, "name": name})).await?;
+                print_resp(resp)
+            }
+        },
+        Cmd::Subscribe { topics, raw } => {
+            ipc::ensure_daemon(&paths).await?;
+            ipc::subscribe(&paths, topics, raw).await?;
+            Ok(0)
+        }
+        Cmd::Ext(args) => {
+            let Some(plugin) = args.first().cloned() else {
+                eprintln!("缺少子程序名");
+                return Ok(2);
+            };
+            let rest: Vec<String> = args.iter().skip(1).cloned().collect();
+            if plugin == "dedup" {
+                // 纯本地子程序：无需守护进程，直接离线加载执行
+                let resp = run_local_plugin(&paths, "dedup", &rest)?;
+                return finish_plugin_resp(resp);
+            }
+            if !["social", "tunnel", "sync"].contains(&plugin.as_str()) {
+                eprintln!("未知子程序 '{plugin}'。可用: social, tunnel, sync, dedup；主程序命令见 stardust --help");
+                return Ok(2);
+            }
+            ipc::ensure_daemon(&paths).await.context("拉起守护进程失败")?;
+            let resp = ipc::request(&paths, json!({"id": 1, "cmd": "call", "plugin": plugin, "args": rest})).await?;
+            finish_plugin_resp(resp)
+        }
+    }
+}
+
+fn finish_plugin_resp(resp: Value) -> anyhow::Result<i32> {
+    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+        let out = resp.get("output").cloned().unwrap_or(Value::Null);
+        print_output(&out);
+        Ok(0)
+    } else {
+        eprintln!("{}", resp.get("error").and_then(Value::as_str).unwrap_or("执行失败"));
+        Ok(1)
+    }
+}
+
+fn print_resp(resp: Value) -> anyhow::Result<i32> {
+    if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+        print_output(resp.get("output").unwrap_or(&Value::Null));
+        Ok(0)
+    } else {
+        eprintln!("{}", resp.get("error").and_then(Value::as_str).unwrap_or("操作失败"));
+        Ok(1)
+    }
+}
+
+fn print_status(out: &Value) {
+    let s = |k: &str| out.get(k).and_then(Value::as_str).unwrap_or("-").to_string();
+    println!("节点 ID   : {}", s("node_id"));
+    println!("数据目录  : {}", s("data_dir"));
+    println!("运行时长  : {} 秒", out.get("uptime_s").and_then(Value::as_u64).unwrap_or(0));
+    println!("网络模式  : {}", if out.get("use_relay").and_then(Value::as_bool) == Some(true) { "公共 relay + 地址发现 (N0)" } else { "无 relay / 仅直连" });
+    println!("在线节点  : {} / 已知 {}", out.get("peers_online").and_then(Value::as_u64).unwrap_or(0), out.get("peers_total").and_then(Value::as_u64).unwrap_or(0));
+    println!("转发监听  : {} 个   打开的应用流: {}", out.get("bridges").and_then(Value::as_u64).unwrap_or(0), out.get("open_streams").and_then(Value::as_u64).unwrap_or(0));
+    if let Some(ps) = out.get("plugins").and_then(Value::as_array) {
+        let names: Vec<String> = ps.iter().filter_map(|p| p.get("name").and_then(Value::as_str).map(String::from)).collect();
+        println!("已加载子程序: {}", if names.is_empty() { "（无）".into() } else { names.join(", ") });
+    }
+    if let Some(ts) = out.get("topics").and_then(Value::as_array) {
+        println!("Gossip 主题 : {} 个", ts.len());
+        for t in ts {
+            let topic = t.get("topic").and_then(Value::as_str).unwrap_or("");
+            let subs: Vec<String> = t.get("subscribers").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+            println!("  - {}  订阅者: {}", stardust_core::util::short(topic, 16), if subs.is_empty() { "core/discovery".to_string() } else { subs.join(",") });
+        }
+    }
+    if let Some(ticket) = out.get("ticket").and_then(Value::as_str) {
+        println!("节点票据  : {ticket}");
+        println!("  （其他节点可用 `stardust peer add <节点票据>` 引导加入）");
+    }
+}

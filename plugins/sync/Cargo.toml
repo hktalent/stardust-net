@@ -1,0 +1,15 @@
+[package]
+name = "stardust-plugin-sync"
+description = "星尘之网子程序：工作成果同步（类 Syncthing 的多设备文件夹同步，端到端加密、P2P 直传）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "stardust_plugin_sync"
+crate-type = ["cdylib"]
+
+[dependencies]
+stardust-sdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

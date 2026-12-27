@@ -1,0 +1,539 @@
+//! 守护进程运行时：iroh 端点 + gossip + blobs + 应用流协议 + 插件宿主 + IPC + 发现与心跳。
+
+use crate::config::{NodeConfig, Paths};
+use crate::effects::{handle_app_connection, handle_effect, EffectCtx};
+use crate::gossip_hub::{GossipHub, HubEvent};
+use crate::identity::Identity;
+use crate::ipc::{self, IpcListener};
+use crate::plugins::{self, PluginHost, PluginRuntimeCfg};
+use crate::policy::{Action, PolicyEngine};
+use crate::state::{PeerInfo, Shared};
+use crate::util::{fmt_ts, now_ms};
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::presets;
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointAddr, RelayMode};
+use iroh_blobs::store::fs::FsStore;
+use iroh_blobs::BlobsProtocol;
+use iroh_gossip::Gossip;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const DISCOVERY_DOMAIN: &str = "stardust.discovery.v1";
+
+/// 解析节点票据：支持 iroh node ticket；也接受裸 node id（无直连地址）。
+pub fn parse_node_ticket(s: &str) -> Result<EndpointAddr, String> {
+    let t = s.trim();
+    if let Ok(ticket) = t.parse::<iroh_tickets::endpoint::EndpointTicket>() {
+        return Ok(ticket.endpoint_addr().clone());
+    }
+    if let Ok(id) = t.parse::<iroh::EndpointId>() {
+        return Ok(EndpointAddr::from(id));
+    }
+    Err("不是合法的 node ticket 或节点 ID".to_string())
+}
+
+#[derive(Clone)]
+pub struct AppProtocol {
+    shared: Arc<Shared>,
+    plugins: PluginHost,
+}
+
+impl std::fmt::Debug for AppProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AppProtocol")
+    }
+}
+
+impl ProtocolHandler for AppProtocol {
+    async fn accept(&self, conn: iroh::endpoint::Connection) -> Result<(), AcceptError> {
+        let peer = conn.remote_id().to_string();
+        let d = self.shared.policy.check(Action::Stream, &peer);
+        if !d.allowed {
+            crate::log_line("warn", &format!("拒绝来自 {peer} 的入站应用流: {}", d.reason));
+            conn.close(iroh::endpoint::VarInt::from_u32(1), b"policy denied");
+            return Ok(());
+        }
+        self.shared.touch_peer(&peer, None);
+        let shared = self.shared.clone();
+        let plugins = self.plugins.clone();
+        tokio::spawn(async move {
+            handle_app_connection(shared, plugins, conn, peer).await;
+        });
+        Ok(())
+    }
+}
+
+/// 运行时句柄：IPC 分发与各后台任务共用。
+pub struct RuntimeHandle {
+    pub shared: Arc<Shared>,
+    pub hub: Arc<GossipHub>,
+    pub plugins: PluginHost,
+    pub shutdown: tokio::sync::watch::Sender<bool>,
+    pub discovery_topic: String,
+    pub lib_dir: Option<std::path::PathBuf>,
+    pub peers_dirty: std::sync::atomic::AtomicBool,
+}
+
+impl RuntimeHandle {
+    pub async fn dispatch_ipc(&self, req: &Value) -> Value {
+        let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+        match cmd {
+            "call" => {
+                let plugin = req.get("plugin").and_then(Value::as_str).unwrap_or("").to_string();
+                let args: Vec<String> = req
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect())
+                    .unwrap_or_default();
+                if args.is_empty() {
+                    return json!({"ok": false, "error": "缺少命令"});
+                }
+                let resp = self
+                    .plugins
+                    .call(&plugin, json!({"op": "command", "cmd": args[0], "args": args[1..]}))
+                    .await;
+                match resp.get("ok").and_then(Value::as_bool) {
+                    Some(true) => json!({"ok": true, "output": resp.get("output").cloned().unwrap_or(Value::Null)}),
+                    _ => json!({"ok": false, "error": resp.get("error").cloned().unwrap_or(json!("子程序执行失败"))}),
+                }
+            }
+            "status" => {
+                let peers = self.shared.peers_snapshot();
+                let online = peers.iter().filter(|p| p["online"] == json!(true)).count();
+                json!({"ok": true, "output": {
+                    "node_id": self.shared.node_id(),
+                    "data_dir": self.shared.paths.root.to_string_lossy(),
+                    "uptime_s": now_ms().saturating_sub(self.shared.started_ms) / 1000,
+                    "use_relay": self.shared.use_relay,
+                    "ticket": iroh_tickets::endpoint::EndpointTicket::new(self.shared.endpoint.addr()).to_string(),
+                    "addr": self.shared.endpoint.addr(),
+                    "peers_total": peers.len(),
+                    "peers_online": online,
+                    "topics": self.hub.topic_list().await,
+                    "plugins": self.plugins.list().await,
+                    "bridges": self.shared.bridges.lock().unwrap().len(),
+                    "open_streams": self.shared.handles.lock().unwrap().len(),
+                }})
+            }
+            "stop" => {
+                let _ = self.shutdown.send(true);
+                json!({"ok": true, "output": "守护进程正在退出"})
+            }
+            "add_peer" => {
+                let ticket = req.get("ticket").and_then(Value::as_str).unwrap_or("").trim();
+                match parse_node_ticket(ticket) {
+                    Ok(addr) => {
+                        self.shared.memory_lookup.add_endpoint_info(addr.clone());
+                        let id = addr.id;
+                        self.shared.touch_peer(&id.to_string(), Some(serde_json::to_string(&addr).unwrap_or_default()));
+                        self.hub.join_peer_everywhere(id).await;
+                        self.peers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                        json!({"ok": true, "output": {"node_id": id.to_string()}})
+                    }
+                    Err(e) => json!({"ok": false, "error": format!("无法解析节点票据（需要 node id 或 iroh node ticket）: {e}")}),
+                }
+            }
+            "plugin_load" => {
+                let name = req.get("name").and_then(Value::as_str).unwrap_or("");
+                match self.plugins.load(name).await {
+                    Ok(v) => json!({"ok": true, "output": v}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "plugin_fetch" => {
+                let peer = req.get("peer").and_then(Value::as_str).unwrap_or("").to_string();
+                let hash_hex = req.get("hash").and_then(Value::as_str).unwrap_or("").to_string();
+                let name = req.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let d = self.shared.policy.check(Action::PluginInstall, &peer);
+                if !d.allowed {
+                    return json!({"ok": false, "error": d.reason});
+                }
+                let peer_id: iroh::EndpointId = match peer.parse() {
+                    Ok(p) => p,
+                    Err(_) => return json!({"ok": false, "error": "非法提供方节点 ID"}),
+                };
+                let hash = match crate::effects::parse_hash(&hash_hex) {
+                    Ok(h) => h,
+                    Err(e) => return json!({"ok": false, "error": e}),
+                };
+                let tmp = self.shared.paths.plugins_dir().join(format!(".fetch-{}.{}", name, plugins::lib_ext()));
+                let _ = std::fs::remove_file(&tmp);
+                let dl = self.shared.downloader.clone();
+                match tokio::time::timeout(Duration::from_secs(120), dl.download(hash, vec![peer_id])).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return json!({"ok": false, "error": format!("下载子程序失败: {e}")}),
+                    Err(_) => return json!({"ok": false, "error": "下载子程序超时"}),
+                }
+                if let Err(e) = self.shared.store.blobs().export(hash, &tmp).await {
+                    return json!({"ok": false, "error": format!("导出子程序失败: {e}")});
+                }
+                let r = plugins::install_local_plugin(&self.shared.paths, &tmp, Some(name.clone()));
+                let _ = std::fs::remove_file(&tmp);
+                match r {
+                    Ok(v) => {
+                        let _ = self.shared.policy.report_trust(&peer, 2, "分发子程序");
+                        json!({"ok": true, "output": v})
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "policy_show" => json!({"ok": true, "output": {
+                "policy": self.shared.policy.snapshot(),
+                "trust": self.shared.policy.trust_ledger(),
+            }}),
+            "policy_trust" => {
+                let peer = req.get("peer").and_then(Value::as_str).unwrap_or("");
+                let delta = req.get("delta").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let reason = req.get("reason").and_then(Value::as_str).unwrap_or("人工调整");
+                if peer.is_empty() || delta == 0 {
+                    return json!({"ok": false, "error": "需要 peer 与非零 delta"});
+                }
+                let score = self.shared.policy.report_trust(peer, delta, reason);
+                json!({"ok": true, "output": {"peer": peer, "score": score}})
+            }
+            "policy_block" | "policy_unblock" => {
+                let peer = req.get("peer").and_then(Value::as_str).unwrap_or("").to_string();
+                if peer.is_empty() {
+                    return json!({"ok": false, "error": "需要 peer"});
+                }
+                let block = cmd == "policy_block";
+                match self.shared.policy.update(|p| {
+                    p.blocked_peers.retain(|x| x != &peer);
+                    if block {
+                        p.blocked_peers.push(peer.clone());
+                    }
+                }) {
+                    Ok(p) => json!({"ok": true, "output": {"blocked_peers": p.blocked_peers}}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "policy_dist" => {
+                let allow = req.get("allow").and_then(Value::as_bool).unwrap_or(false);
+                match self.shared.policy.update(|p| p.allow_plugin_distribution = allow) {
+                    Ok(p) => json!({"ok": true, "output": {"allow_plugin_distribution": p.allow_plugin_distribution}}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "peers" => json!({"ok": true, "output": self.shared.peers_snapshot()}),
+            other => json!({"ok": false, "error": format!("未知 IPC 命令: {other}")}),
+        }
+    }
+}
+
+/// 启动守护进程（阻塞直到收到停止信号）。
+pub async fn run_daemon(
+    paths: Paths,
+    cfg: NodeConfig,
+    lib_dir: Option<std::path::PathBuf>,
+    plugins_override: Option<Vec<String>>,
+) -> anyhow::Result<()> {
+    // 0. 公约：必须先同意
+    let rec = crate::identity::load_init_record(&paths);
+    if rec.node_id.is_empty() || !crate::covenant::is_current_covenant(&rec.covenant_hash) {
+        anyhow::bail!("尚未同意当前版本《星尘之网社区公约》，请先运行: stardust init");
+    }
+    paths.ensure()?;
+    let identity = Identity::load_or_create(&paths)?;
+    if rec.node_id != identity.node_id() {
+        anyhow::bail!("身份密钥与 init 记录不一致（init 属于其它节点），请重新运行 stardust init");
+    }
+    let policy = Arc::new(PolicyEngine::open(&paths));
+    let limits = policy.limits();
+
+    // 1. 端点
+    let memory_lookup = MemoryLookup::new();
+    let builder = if cfg.use_relay {
+        Endpoint::builder(presets::N0)
+    } else {
+        Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+    };
+    let endpoint = builder
+        .secret_key(identity.secret.clone())
+        .address_lookup(memory_lookup.clone())
+        .bind()
+        .await
+        .map_err(|e| anyhow::anyhow!("创建 iroh 端点失败: {e}"))?;
+    crate::log_line("info", &format!("节点 {} 已绑定 UDP 端点", identity.node_id()));
+
+    // 2. Blob 存储与下载器
+    let store = FsStore::load(paths.blobs_dir()).await.map_err(|e| anyhow::anyhow!("打开 blob 存储失败: {e}"))?;
+    let downloader = store.downloader(&endpoint);
+    let gossip = Gossip::builder().max_message_size(limits.max_gossip_bytes.max(64 * 1024)).spawn(endpoint.clone());
+
+    // 3. 共享状态
+    let (events_tx, _) = tokio::sync::broadcast::channel::<(String, Value)>(2048);
+    let app_alpn = format!("{}/app", cfg.alpn_prefix.trim_end_matches('/')).into_bytes();
+    let shared = Arc::new(Shared {
+        paths: paths.clone(),
+        identity: identity.clone(),
+        policy: policy.clone(),
+        endpoint: endpoint.clone(),
+        memory_lookup: memory_lookup.clone(),
+        store: store.clone(),
+        downloader,
+        peers: std::sync::Mutex::new(HashMap::new()),
+        kv: std::sync::Mutex::new(HashMap::new()),
+        bridges: std::sync::Mutex::new(HashMap::new()),
+        handles: std::sync::Mutex::new(HashMap::new()),
+        next_handle: AtomicU64::new(0),
+        rt: tokio::runtime::Handle::current(),
+        app_alpn: app_alpn.clone(),
+        events_tx,
+        started_ms: now_ms(),
+        use_relay: cfg.use_relay,
+    });
+
+    // 4. 插件宿主 + effect 执行器
+    let (effect_tx, mut effect_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+    let initial_plugins = plugins_override.unwrap_or_else(|| cfg.enabled_plugins.clone());
+    let (plugin_host, _plugin_thread) = plugins::spawn_plugin_host(
+        PluginRuntimeCfg { paths: paths.clone(), policy: policy.clone(), shared: shared.clone(), lib_dir: lib_dir.clone(), initial: initial_plugins },
+        effect_tx,
+    );
+
+    // 5. Gossip 中心 + 事件通道
+    let (hub_evt_tx, mut hub_evt_rx) = tokio::sync::mpsc::unbounded_channel::<HubEvent>();
+    let hub = GossipHub::new(gossip.clone(), shared.clone(), hub_evt_tx);
+
+    // 6. 路由：gossip / blobs / app
+    let router = Router::builder(endpoint.clone())
+        .accept(iroh_gossip::ALPN, gossip.clone())
+        .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, None))
+        .accept(app_alpn.clone(), AppProtocol { shared: shared.clone(), plugins: plugin_host.clone() })
+        .spawn();
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let discovery_topic = Shared::derive_topic(DISCOVERY_DOMAIN, &[]);
+    let rt = Arc::new(RuntimeHandle {
+        shared: shared.clone(),
+        hub: hub.clone(),
+        plugins: plugin_host.clone(),
+        shutdown: shutdown_tx.clone(),
+        discovery_topic: discovery_topic.clone(),
+        lib_dir,
+        peers_dirty: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    // 7. effect 执行器
+    {
+        let ctx = EffectCtx { shared: shared.clone(), hub: hub.clone(), plugins: plugin_host.clone() };
+        tokio::spawn(async move {
+            while let Some((plugin, eff)) = effect_rx.recv().await {
+                let ctx = ctx.clone();
+                tokio::spawn(async move { handle_effect(ctx, plugin, eff).await });
+            }
+        });
+    }
+
+    // 8. 已知节点（持久化 + 引导节点）
+    let mut tickets: Vec<String> = {
+        let saved: HashMap<String, PeerInfo> = crate::config::load_json(&shared.peers_file());
+        saved.into_values().filter_map(|p| p.ticket).collect()
+    };
+    tickets.extend(cfg.bootstrap_peers.clone());
+    for t in tickets {
+        if let Ok(addr) = parse_node_ticket(&t) {
+            memory_lookup.add_endpoint_info(addr.clone());
+            let id = addr.id.to_string();
+            if id != identity.node_id() {
+                shared.touch_peer(&id, Some(serde_json::to_string(&addr).unwrap_or_default()));
+            }
+        } else {
+            crate::log_line("warn", &format!("忽略无效的节点票据: {}", crate::util::short(&t, 40)));
+        }
+    }
+
+    // 9. 加入发现主题
+    if let Err(e) = hub.join("", &discovery_topic).await {
+        crate::log_line("warn", &format!("加入发现主题失败: {e}"));
+    }
+
+    // 10. gossip 事件循环
+    {
+        let shared = shared.clone();
+        let hub = hub.clone();
+        let plugins = plugin_host.clone();
+        let discovery = discovery_topic.clone();
+        let rt2 = rt.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = hub_evt_rx.recv().await {
+                match ev {
+                    HubEvent::Gossip { topic, from, body } => {
+                        if from == shared.node_id() {
+                            continue;
+                        }
+                        shared.touch_peer(&from, None);
+                        if topic == discovery {
+                            handle_discovery_hello(&shared, &hub, &from, &body, &rt2).await;
+                            continue;
+                        }
+                        for plugin in hub.subscribers(&topic).await {
+                            let event = json!({"type": "gossip", "topic": topic, "from": from, "data": body});
+                            plugins.call(&plugin, json!({"op": "event", "event": event})).await;
+                        }
+                    }
+                    HubEvent::NeighborUp { topic, peer } => {
+                        shared.touch_peer(&peer, None);
+                        if topic == discovery {
+                            let addr = shared.endpoint.addr();
+                            let _ = hub.send(&discovery, &json!({"t": "hello", "addr": addr})).await;
+                            if let Ok(id) = peer.parse::<iroh::EndpointId>() {
+                                hub.join_peer_everywhere(id).await;
+                            }
+                            rt2.peers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        for plugin in hub.subscribers(&topic).await {
+                            plugins.call(&plugin, json!({"op": "event", "event": {"type": "peer", "peer": peer, "online": true}})).await;
+                        }
+                    }
+                    HubEvent::NeighborDown { topic, peer } => {
+                        for plugin in hub.subscribers(&topic).await {
+                            plugins.call(&plugin, json!({"op": "event", "event": {"type": "peer", "peer": peer, "online": false}})).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 11. 心跳：每秒向子程序发 tick；每 5 秒广播发现 hello；周期重连与落盘
+    {
+        let shared = shared.clone();
+        let hub = hub.clone();
+        let plugins = plugin_host.clone();
+        let discovery = discovery_topic.clone();
+        let mut tick: u64 = 0;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                tick += 1;
+                if let Some(names) = plugins.list().await.as_array().cloned() {
+                    for p in names {
+                        if let Some(name) = p.get("name").and_then(Value::as_str) {
+                            plugins.call(name, json!({"op": "event", "event": {"type": "tick"}})).await;
+                        }
+                    }
+                }
+                if tick % 5 == 0 {
+                    let addr = shared.endpoint.addr();
+                    let _ = hub.send(&discovery, &json!({"t": "hello", "addr": addr})).await;
+                    if tick % 15 == 0 {
+                        hub.rejoin_all().await;
+                    }
+                }
+            }
+        });
+    }
+    // 节点表落盘
+    {
+        let shared = shared.clone();
+        let rt2 = rt.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                interval.tick().await;
+                if rt2.peers_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    shared.save_peers();
+                }
+            }
+        });
+    }
+
+    // 12. IPC 服务
+    let listener = Arc::new(IpcListener::bind(&paths).map_err(|e| anyhow::anyhow!("绑定 IPC 失败: {e}"))?);
+    {
+        let rt2 = rt.clone();
+        let listener2 = listener.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener2.accept().await {
+                    Ok(stream) => {
+                        let rt3 = rt2.clone();
+                        tokio::spawn(async move { ipc::serve_conn(stream, rt3).await });
+                    }
+                    Err(e) => {
+                        crate::log_line("warn", &format!("IPC accept 失败: {e}"));
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        });
+    }
+    std::fs::write(paths.daemon_pid(), std::process::id().to_string()).ok();
+
+    // 13. 上线（relay / 地址发现）
+    if cfg.use_relay {
+        match tokio::time::timeout(Duration::from_secs(15), endpoint.online()).await {
+            Ok(()) => crate::log_line("info", "已上线（relay 与地址发现就绪）"),
+            Err(_) => crate::log_line("warn", "等待 relay 上线超时，继续以直连模式运行"),
+        }
+    }
+    crate::log_line("info", &format!("守护进程就绪，节点 ID: {}", identity.node_id()));
+
+    // 14. 信号
+    {
+        let tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut term = match signal(SignalKind::terminate()) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = term.recv() => {},
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            let _ = tx.send(true);
+        });
+    }
+
+    // 15. 等待退出信号
+    while !*shutdown_rx.borrow() {
+        if shutdown_rx.changed().await.is_err() {
+            break;
+        }
+    }
+    crate::log_line("info", "收到停止信号，正在关闭…");
+    let _ = router.shutdown().await;
+    let _ = endpoint.close().await;
+    listener.cleanup(&paths);
+    let _ = std::fs::remove_file(paths.daemon_pid());
+    crate::log_line("info", "守护进程已退出");
+    Ok(())
+}
+
+async fn handle_discovery_hello(shared: &Arc<Shared>, hub: &Arc<GossipHub>, from: &str, body: &Value, rt: &Arc<RuntimeHandle>) {
+    if body.get("t").and_then(Value::as_str) != Some("hello") {
+        return;
+    }
+    let Some(addr_v) = body.get("addr") else { return };
+    let Ok(addr) = serde_json::from_value::<EndpointAddr>(addr_v.clone()) else { return };
+    if addr.id.to_string() != from {
+        return;
+    }
+    shared.memory_lookup.add_endpoint_info(addr.clone());
+    let is_new = shared.touch_peer(from, Some(serde_json::to_string(&addr).unwrap_or_default()));
+    rt.peers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    if is_new {
+        crate::log_line("info", &format!("发现新节点 {from}"));
+        hub.join_peer_everywhere(addr.id).await;
+    }
+}
+
+/// 日志：带 UTC 时间戳写到 stderr（守护进程模式下被重定向到 daemon.log）。
+pub fn log_line(level: &str, msg: &str) {
+    eprintln!("[{}] [{}] {}", fmt_ts(now_ms()), level, msg);
+}

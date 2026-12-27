@@ -1,0 +1,35 @@
+[package]
+name = "stardust-net"
+description = "星尘之网主程序：去中心化、高匿、加密传输的 P2P 通信运行时，承载并调度各子程序（social / tunnel / sync / dedup）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "stardust_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "stardust"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake3 = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+getrandom = "0.4"
+iroh = "1.7.0"
+iroh-tickets = "1.0"
+iroh-blobs = "0.105.0"
+iroh-gossip = "0.103.0"
+libloading = "0.9"
+serde = { workspace = true }
+serde_json = { workspace = true }
+stardust-sdk = { workspace = true }
+tokio = { version = "1.55", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3"

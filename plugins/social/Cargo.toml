@@ -1,0 +1,15 @@
+[package]
+name = "stardust-plugin-social"
+description = "星尘之网子程序：高匿名社交（频道聊天、图片/视频/文件传输、公开频道发现、随机昵称与头像）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "stardust_plugin_social"
+crate-type = ["cdylib"]
+
+[dependencies]
+stardust-sdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

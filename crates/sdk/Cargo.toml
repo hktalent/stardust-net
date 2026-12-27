@@ -1,0 +1,9 @@
+[package]
+name = "stardust-sdk"
+description = "星尘之网子程序 SDK：C ABI、宿主能力调用与插件导出宏。只含薄接口层，不引入任何网络/加密实现。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }

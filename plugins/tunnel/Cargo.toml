@@ -1,0 +1,15 @@
+[package]
+name = "stardust-plugin-tunnel"
+description = "星尘之网子程序：本地服务映射与 P2P 转发（Web/SSH/RDP/数据库等 TCP 服务共享）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "stardust_plugin_tunnel"
+crate-type = ["cdylib"]
+
+[dependencies]
+stardust-sdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

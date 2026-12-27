@@ -1,0 +1,519 @@
+//! 运行时共享状态与宿主能力调用（子程序通过 `HostApi::call` 同步调用这里）。
+
+use crate::config::{save_json, Paths};
+use crate::identity::{hex_decode, hex_encode, verify_hex, Identity};
+use crate::policy::{Action, Limits, PolicyEngine};
+use crate::util::{now_ms, random_hex};
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::{Endpoint, EndpointId, SecretKey};
+use iroh_blobs::api::downloader::Downloader;
+use iroh_blobs::store::fs::FsStore;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+
+/// 已知对等节点。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct PeerInfo {
+    /// `EndpointAddr` 的 JSON（node id + relay/直连地址），用作"节点票据"。
+    pub ticket: Option<String>,
+    pub last_seen_ms: u64,
+    #[serde(skip)]
+    pub online: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BridgeEntry {
+    pub addr: String,
+    pub abort: tokio::task::AbortHandle,
+}
+
+/// 共享状态：所有组件通过 `Arc<Shared>` 访问。
+pub struct Shared {
+    pub paths: Paths,
+    pub identity: Identity,
+    pub policy: Arc<PolicyEngine>,
+    pub endpoint: Endpoint,
+    pub memory_lookup: MemoryLookup,
+    pub store: FsStore,
+    pub downloader: Downloader,
+    pub peers: Mutex<HashMap<String, PeerInfo>>,
+    pub kv: Mutex<HashMap<String, Value>>,
+    pub bridges: Mutex<HashMap<String, BridgeEntry>>,
+    pub handles: Mutex<HashMap<u64, crate::effects::StreamHandle>>,
+    pub next_handle: AtomicU64,
+    pub rt: tokio::runtime::Handle,
+    pub app_alpn: Vec<u8>,
+    /// 供 IPC 订阅者接收的推送广播（topic, payload）。
+    pub events_tx: tokio::sync::broadcast::Sender<(String, Value)>,
+    pub started_ms: u64,
+    pub use_relay: bool,
+}
+
+impl Shared {
+    pub fn node_id(&self) -> String {
+        self.identity.node_id()
+    }
+
+    pub fn app_alpn(&self) -> &[u8] {
+        &self.app_alpn
+    }
+
+    /// 域分离的 BLAKE3 topic 派生（hex 64）。
+    pub fn derive_topic(domain: &str, parts: &[&str]) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"stardust/topic/v1\0");
+        h.update(domain.as_bytes());
+        for p in parts {
+            h.update(b"\0");
+            h.update(p.as_bytes());
+        }
+        h.finalize().to_hex().to_string()
+    }
+
+    pub fn topic_bytes(hex: &str) -> Option<[u8; 32]> {
+        let v = hex_decode(hex)?;
+        if v.len() != 32 {
+            return None;
+        }
+        let mut a = [0u8; 32];
+        a.copy_from_slice(&v);
+        Some(a)
+    }
+
+    pub fn peers_snapshot(&self) -> Vec<Value> {
+        let now = now_ms();
+        let map = self.peers.lock().unwrap();
+        map.iter()
+            .map(|(id, p)| {
+                json!({
+                    "node_id": id,
+                    "online": now.saturating_sub(p.last_seen_ms) < 20_000,
+                    "last_seen_ms": p.last_seen_ms,
+                    "ticket": p.ticket,
+                })
+            })
+            .collect()
+    }
+
+    pub fn peers_file(&self) -> std::path::PathBuf {
+        self.paths.root.join("peers.json")
+    }
+
+    pub fn save_peers(&self) {
+        let map = self.peers.lock().unwrap().clone();
+        let _ = save_json(&self.peers_file(), &map);
+    }
+
+    /// 记录/刷新一个对等节点，返回是否为新节点。
+    pub fn touch_peer(&self, node_id: &str, ticket: Option<String>) -> bool {
+        let mut map = self.peers.lock().unwrap();
+        let now = now_ms();
+        match map.get_mut(node_id) {
+            Some(p) => {
+                p.last_seen_ms = now;
+                if ticket.is_some() {
+                    p.ticket = ticket;
+                }
+                false
+            }
+            None => {
+                map.insert(node_id.to_string(), PeerInfo { ticket, last_seen_ms: now, online: true });
+                true
+            }
+        }
+    }
+
+    /// 解析节点的 `EndpointAddr`（优先用已保存的票据，否则仅用 node id + 默认地址发现）。
+    pub fn peer_addr(&self, node_id: &str) -> Option<iroh::EndpointAddr> {
+        let map = self.peers.lock().unwrap();
+        if let Some(t) = map.get(node_id).and_then(|p| p.ticket.as_ref()) {
+            if let Ok(a) = serde_json::from_str::<iroh::EndpointAddr>(t) {
+                return Some(a);
+            }
+        }
+        drop(map);
+        node_id.parse::<EndpointId>().ok().map(iroh::EndpointAddr::from)
+    }
+
+    /// 在线（近 120 秒内见过）的对等节点 ID，用作 gossip bootstrap 与 blob 提供方。
+    pub fn known_peer_ids(&self) -> Vec<EndpointId> {
+        let now = now_ms();
+        let map = self.peers.lock().unwrap();
+        map.iter()
+            .filter(|(_, p)| now.saturating_sub(p.last_seen_ms) < 120_000)
+            .filter_map(|(id, _)| id.parse::<EndpointId>().ok())
+            .collect()
+    }
+
+    pub fn kv_get(&self, plugin: &str, key: &str) -> Value {
+        let mut kv = self.kv.lock().unwrap();
+        let entry = kv.entry(plugin.to_string()).or_insert_with(|| load_plugin_kv(&self.paths, plugin));
+        entry.get(key).cloned().unwrap_or(Value::Null)
+    }
+
+    pub fn kv_set(&self, plugin: &str, key: &str, value: &Value) {
+        let mut kv = self.kv.lock().unwrap();
+        let entry = kv.entry(plugin.to_string()).or_insert_with(|| load_plugin_kv(&self.paths, plugin));
+        entry[key] = value.clone();
+        let path = self.paths.kv_dir().join(format!("{plugin}.json"));
+        let _ = save_json(&path, &*entry);
+    }
+}
+
+fn load_plugin_kv(paths: &Paths, plugin: &str) -> Value {
+    let path = paths.kv_dir().join(format!("{plugin}.json"));
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}))
+}
+
+// ---------------------------------------------------------------------------
+// 签名信封（gossip 消息的发送者认证）
+// ---------------------------------------------------------------------------
+
+pub const ENVELOPE_PREFIX: &str = "stardust/envelope/v1";
+
+fn envelope_signing_input(from: &str, ts: u64, nonce: &str, body: &Value) -> Vec<u8> {
+    let body_str = serde_json::to_string(body).unwrap_or_default();
+    format!("{ENVELOPE_PREFIX}\n{from}\n{ts}\n{nonce}\n{body_str}").into_bytes()
+}
+
+/// 生成带签名的 gossip 信封 JSON 字节。
+pub fn seal_envelope(secret: &SecretKey, body: &Value) -> Vec<u8> {
+    let from = secret.public().to_string();
+    let ts = now_ms();
+    let nonce = random_hex(8);
+    let input = envelope_signing_input(&from, ts, &nonce, body);
+    let sig = hex_encode(&secret.sign(&input).to_bytes());
+    let env = json!({"v": 1, "from": from, "ts": ts, "nonce": nonce, "body": body, "sig": sig});
+    serde_json::to_vec(&env).unwrap_or_default()
+}
+
+/// 验证 gossip 信封，返回 (发送者 node_id, body)。
+pub fn open_envelope(bytes: &[u8]) -> Result<(String, Value), String> {
+    let env: Value = serde_json::from_slice(bytes).map_err(|e| format!("信封不是合法 JSON: {e}"))?;
+    let from = env.get("from").and_then(Value::as_str).ok_or("信封缺少 from")?;
+    let ts = env.get("ts").and_then(Value::as_u64).ok_or("信封缺少 ts")?;
+    let nonce = env.get("nonce").and_then(Value::as_str).ok_or("信封缺少 nonce")?;
+    let sig = env.get("sig").and_then(Value::as_str).ok_or("信封缺少 sig")?;
+    let body = env.get("body").ok_or("信封缺少 body")?;
+    let now = now_ms();
+    let skew = now.abs_diff(ts);
+    if skew > 600_000 {
+        return Err(format!("信封时间戳偏差过大（{} 秒）", skew / 1000));
+    }
+    let pk: iroh::PublicKey = from.parse().map_err(|_| "信封 from 不是合法节点 ID")?;
+    let input = envelope_signing_input(from, ts, nonce, body);
+    if !verify_hex(&pk, &input, sig) {
+        return Err("信封签名校验失败".into());
+    }
+    Ok((from.to_string(), body.clone()))
+}
+
+// ---------------------------------------------------------------------------
+// 宿主能力调用：子程序 -> 主程序（同步）
+// ---------------------------------------------------------------------------
+
+/// 子程序宿主的运行环境：完整运行时（守护进程）或本地离线模式（如 dedup 不需要网络）。
+pub enum HostEnv {
+    Runtime(Arc<Shared>),
+    Local(Arc<LocalEnv>),
+}
+
+/// 离线模式环境：只有本地能力（KV / 哈希 / 策略 / topic 派生）。
+pub struct LocalEnv {
+    pub paths: Paths,
+    pub policy: Arc<PolicyEngine>,
+    pub node_id: String,
+    pub plugin: String,
+}
+
+/// 插件线程可安全持有的宿主上下文指针目标。
+pub struct HostCtx {
+    pub plugin: String,
+    pub env: HostEnv,
+}
+
+impl HostCtx {
+    pub fn runtime(shared: Arc<Shared>, plugin: impl Into<String>) -> Self {
+        HostCtx { plugin: plugin.into(), env: HostEnv::Runtime(shared) }
+    }
+    pub fn local(local: Arc<LocalEnv>, plugin: impl Into<String>) -> Self {
+        HostCtx { plugin: plugin.into(), env: HostEnv::Local(local) }
+    }
+    fn shared(&self) -> Option<&Arc<Shared>> {
+        match &self.env {
+            HostEnv::Runtime(s) => Some(s),
+            HostEnv::Local(_) => None,
+        }
+    }
+    fn local_env(&self) -> Option<&Arc<LocalEnv>> {
+        match &self.env {
+            HostEnv::Local(l) => Some(l),
+            HostEnv::Runtime(_) => None,
+        }
+    }
+    fn paths(&self) -> &Paths {
+        match &self.env {
+            HostEnv::Runtime(s) => &s.paths,
+            HostEnv::Local(l) => &l.paths,
+        }
+    }
+    fn policy(&self) -> &PolicyEngine {
+        match &self.env {
+            HostEnv::Runtime(s) => &s.policy,
+            HostEnv::Local(l) => &l.policy,
+        }
+    }
+}
+
+pub extern "C" fn host_free_ffi(ptr: *mut std::ffi::c_char) {
+    if !ptr.is_null() {
+        unsafe {
+            drop(std::ffi::CString::from_raw(ptr));
+        }
+    }
+}
+
+pub extern "C" fn host_call_ffi(ctx: *mut std::ffi::c_void, req: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    let reply = if ctx.is_null() || req.is_null() {
+        json!({"ok": false, "error": "null ctx/req"})
+    } else {
+        let ctx = unsafe { &*(ctx as *const HostCtx) };
+        let req_str = unsafe { std::ffi::CStr::from_ptr(req) }.to_string_lossy();
+        match serde_json::from_str::<Value>(&req_str) {
+            Ok(req) => host_call(ctx, &req),
+            Err(e) => json!({"ok": false, "error": format!("bad request json: {e}")}),
+        }
+    };
+    std::ffi::CString::new(reply.to_string()).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+fn ok(data: Value) -> Value {
+    json!({"ok": true, "data": data})
+}
+fn err(msg: impl Into<String>) -> Value {
+    json!({"ok": false, "error": msg.into()})
+}
+
+fn kv_get_file(paths: &Paths, plugin: &str, key: &str) -> Value {
+    load_plugin_kv(paths, plugin).get(key).cloned().unwrap_or(Value::Null)
+}
+
+fn kv_set_file(paths: &Paths, plugin: &str, key: &str, value: &Value) {
+    let mut v = load_plugin_kv(paths, plugin);
+    v[key] = value.clone();
+    let _ = save_json(&paths.kv_dir().join(format!("{plugin}.json")), &v);
+}
+
+/// 处理子程序发来的同步能力调用。
+pub fn host_call(ctx: &HostCtx, req: &Value) -> Value {
+    let plugin = &ctx.plugin;
+    let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+    match op {
+        // ---- 本地通用能力（离线模式也可用） ----
+        "log" => {
+            let level = req.get("level").and_then(Value::as_str).unwrap_or("info");
+            let msg = req.get("msg").and_then(Value::as_str).unwrap_or("");
+            crate::log_line(level, &format!("[{plugin}] {msg}"));
+            ok(Value::Null)
+        }
+        "node_info" => {
+            let node_id = match &ctx.env {
+                HostEnv::Runtime(s) => s.node_id(),
+                HostEnv::Local(l) => l.node_id.clone(),
+            };
+            ok(json!({
+                "node_id": node_id,
+                "data_dir": ctx.paths().root.to_string_lossy(),
+                "plugin_dir": ctx.paths().plugins_dir().to_string_lossy(),
+                "offline": ctx.shared().is_none(),
+            }))
+        }
+        "now" => ok(json!(now_ms())),
+        "topic" => {
+            let domain = req.get("domain").and_then(Value::as_str).unwrap_or("");
+            let parts: Vec<String> = req
+                .get("parts")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect())
+                .unwrap_or_default();
+            let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+            ok(json!(Shared::derive_topic(domain, &refs)))
+        }
+        "kv_get" => {
+            let key = req.get("key").and_then(Value::as_str).unwrap_or("");
+            match ctx.shared() {
+                Some(s) => ok(s.kv_get(plugin, key)),
+                None => ok(kv_get_file(ctx.paths(), plugin, key)),
+            }
+        }
+        "kv_set" => {
+            let key = req.get("key").and_then(Value::as_str).unwrap_or("");
+            let value = req.get("value").cloned().unwrap_or(Value::Null);
+            match ctx.shared() {
+                Some(s) => s.kv_set(plugin, key, &value),
+                None => kv_set_file(ctx.paths(), plugin, key, &value),
+            }
+            ok(Value::Null)
+        }
+        "storage_dir" => {
+            let d = ctx.paths().plugin_data_dir(plugin);
+            let _ = std::fs::create_dir_all(&d);
+            ok(json!(d.to_string_lossy()))
+        }
+        "random_hex" => ok(json!(random_hex(req.get("n").and_then(Value::as_u64).unwrap_or(16) as usize))),
+        "hash_file" => {
+            let path = req.get("path").and_then(Value::as_str).unwrap_or("");
+            match hash_file(path) {
+                Ok((hash, size)) => ok(json!({"hash": hash, "size": size})),
+                Err(e) => err(e),
+            }
+        }
+        "limits" => ok(json!(ctx.policy().limits())),
+        "policy_check" => {
+            let action = req.get("action").and_then(Value::as_str).unwrap_or("");
+            let peer = req.get("peer").and_then(Value::as_str).unwrap_or("");
+            let act = match action {
+                "blob_serve" => Action::BlobServe,
+                "stream" => Action::Stream,
+                "gossip" => Action::Gossip,
+                "plugin_install" => Action::PluginInstall,
+                "plugin_load" => Action::PluginLoad,
+                _ => return ok(json!({"allowed": true, "reason": "unknown action default allow"})),
+            };
+            let d = ctx.policy().check(act, peer);
+            ok(json!({"allowed": d.allowed, "reason": d.reason}))
+        }
+        "trust_report" => {
+            let peer = req.get("peer").and_then(Value::as_str).unwrap_or("");
+            let delta = req.get("delta").and_then(Value::as_i64).unwrap_or(0) as i32;
+            let reason = req.get("reason").and_then(Value::as_str).unwrap_or("");
+            if peer.is_empty() || delta == 0 {
+                return err("trust_report 需要 peer 与非零 delta");
+            }
+            let score = ctx.policy().report_trust(peer, delta, reason);
+            crate::log_line("info", &format!("[{plugin}] 信任分调整 {peer} {delta:+} -> {score}（{reason}）"));
+            ok(json!({"score": score}))
+        }
+        "peers" => match ctx.shared() {
+            Some(s) => ok(json!(s.peers_snapshot())),
+            None => ok(json!([])),
+        },
+        "resolve_peer" => match ctx.shared() {
+            Some(s) => {
+                let peer = req.get("peer").and_then(Value::as_str).unwrap_or("");
+                let snap = s.peers_snapshot();
+                let found = snap.into_iter().find(|p| p.get("node_id").and_then(Value::as_str) == Some(peer));
+                ok(json!({"found": found.is_some(), "peer": found}))
+            }
+            None => ok(json!({"found": false, "peer": null})),
+        },
+        "sha256" | "blake3" => {
+            let data = req.get("data").and_then(Value::as_str).unwrap_or("");
+            ok(json!(blake3::hash(data.as_bytes()).to_hex().to_string()))
+        }
+        // ---- 需要守护进程的能力 ----
+        "bridge_listen" => {
+            let Some(shared) = ctx.shared() else {
+                return err("bridge_listen 需要守护进程运行（离线模式不支持）");
+            };
+            let req_id = req.get("req_id").and_then(Value::as_str).unwrap_or("").to_string();
+            let bind = req.get("bind").and_then(Value::as_str).unwrap_or("127.0.0.1:0").to_string();
+            let peer = req.get("peer").and_then(Value::as_str).unwrap_or("").to_string();
+            let proto = req.get("proto").and_then(Value::as_str).unwrap_or("").to_string();
+            let meta = req.get("meta").cloned().unwrap_or(json!({}));
+            if req_id.is_empty() || peer.is_empty() {
+                return err("bridge_listen 需要 req_id 与 peer");
+            }
+            match crate::effects::start_bridge(shared.clone(), req_id.clone(), bind, peer, plugin.clone(), proto, meta) {
+                Ok(addr) => ok(json!({"req_id": req_id, "addr": addr})),
+                Err(e) => err(e),
+            }
+        }
+        "bridge_close" => {
+            let Some(shared) = ctx.shared() else {
+                return err("bridge_close 需要守护进程运行");
+            };
+            let req_id = req.get("req_id").and_then(Value::as_str).unwrap_or("");
+            let removed = shared.bridges.lock().unwrap().remove(req_id);
+            match removed {
+                Some(b) => {
+                    b.abort.abort();
+                    ok(json!({"closed": req_id}))
+                }
+                None => err(format!("未找到转发监听 {req_id}")),
+            }
+        }
+        other => err(format!("未知宿主能力: {other}")),
+    }
+}
+
+/// 流式计算文件 BLAKE3 哈希，返回 (hex, size)。
+pub fn hash_file(path: &str) -> Result<(String, u64), String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("打开文件失败 {path}: {e}"))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut reader = std::io::BufReader::new(f);
+    let size = std::io::copy(&mut reader, &mut hasher).map_err(|e| format!("读取失败 {path}: {e}"))?;
+    Ok((hasher.finalize().to_hex().to_string(), size))
+}
+
+pub fn limits_snapshot(policy: &PolicyEngine) -> Limits {
+    policy.limits()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topic_derivation_is_deterministic_and_domain_separated() {
+        let a = Shared::derive_topic("social.channel.v1", &["大厅"]);
+        let b = Shared::derive_topic("social.channel.v1", &["大厅"]);
+        let c = Shared::derive_topic("social.channel.v1", &["其他"]);
+        let d = Shared::derive_topic("tunnel.services.v1", &["大厅"]);
+        assert_eq!(a.len(), 64);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert!(Shared::topic_bytes(&a).is_some());
+        assert!(Shared::topic_bytes("zz").is_none());
+    }
+
+    #[test]
+    fn envelope_sign_verify_and_tamper() {
+        let sk = SecretKey::generate();
+        let body = json!({"t": "msg", "text": "你好 星尘"});
+        let sealed = seal_envelope(&sk, &body);
+        let (from, got) = open_envelope(&sealed).unwrap();
+        assert_eq!(from, sk.public().to_string());
+        assert_eq!(got, body);
+
+        let mut v: Value = serde_json::from_slice(&sealed).unwrap();
+        v["body"]["text"] = json!("被篡改");
+        assert!(open_envelope(&serde_json::to_vec(&v).unwrap()).is_err());
+
+        // 伪造发送者
+        let mut v2: Value = serde_json::from_slice(&sealed).unwrap();
+        let other = SecretKey::generate();
+        v2["from"] = json!(other.public().to_string());
+        assert!(open_envelope(&serde_json::to_vec(&v2).unwrap()).is_err());
+    }
+
+    #[test]
+    fn envelope_rejects_stale_timestamp() {
+        let sk = SecretKey::generate();
+        let from = sk.public().to_string();
+        let ts = now_ms() - 3_600_000;
+        let nonce = "00";
+        let body = json!({});
+        let input = envelope_signing_input(&from, ts, nonce, &body);
+        let sig = hex_encode(&sk.sign(&input).to_bytes());
+        let env = json!({"v":1,"from":from,"ts":ts,"nonce":nonce,"body":body,"sig":sig});
+        assert!(open_envelope(&serde_json::to_vec(&env).unwrap()).is_err());
+    }
+}

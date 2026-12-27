@@ -1,0 +1,164 @@
+# 星尘之网 架构说明（ARCHITECTURE）
+
+## 1. 总体结构
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│ stardust（主程序，crates/core）                                          │
+│                                                                          │
+│  CLI / IPC ──► RuntimeHandle ──► PluginHost（串行插件线程）──► cdylib 子程序 │
+│                     │                    ▲             │                  │
+│                     │ effect 执行        │ 事件/tick    │ CLI 命令(JSON)   │
+│                     ▼                    │             ▼                  │
+│  iroh Endpoint(QUIC) ── Router: gossip ALPN │ blobs ALPN │ app ALPN       │
+│  GossipHub(gossip topic 管理/重播)  FsStore(iroh-blobs)  应用流双向管道       │
+│  PolicyEngine(策略/信任分)  Identity(Ed25519)  Covenant(公约)               │
+└──────────────────────────────────────────────────────────────────────────┘
+        ▲ 只依赖 stardust-sdk（HostApi C ABI，JSON over C string）+ serde_json
+┌───────┴───────┬──────────────┬──────────────┬─────────────────────────────┐
+│ social(社交)   │ tunnel(转发) │ sync(同步)    │ dedup(去重，本地离线可跑)       │
+└───────────────┴──────────────┴──────────────┴─────────────────────────────┘
+```
+
+- 主程序拥有全部重型依赖：`iroh`（端点/QUIC）、`iroh-gossip`、`iroh-blobs`、`tokio`、`blake3`、`ed25519-dalek`（经 iroh 密钥）。
+- 子程序是纯同步状态机：`command` / `on_event` / `on_start` / `on_stop` 返回 JSON，跨边界只有 C 字符串 JSON，避免 Rust ABI 不稳定问题。
+- 「共用包与引用都在主程序」：子程序不链接 tokio/iroh/加密/存储，anything 需要网络、磁盘、随机数、哈希、策略许可，都通过 `Host::call` 回调主程序，或返回 **effect** 让主程序异步执行。
+
+## 2. 子程序 ABI（`crates/sdk`）
+
+每个 `cdylib` 导出（由 `export_plugin!(Type)` 宏生成）：
+
+| 符号 | 签名 | 作用 |
+| --- | --- | --- |
+| `stardust_plugin_abi_version` | `() -> u32` | ABI 版本（当前 1），宿主不一致拒绝加载 |
+| `stardust_plugin_new` | `(*const HostApi) -> *mut c_void` | 实例化，持有宿主能力表 |
+| `stardust_plugin_dispatch` | `(inst, req_json) -> *mut c_char` | 执行命令/事件，返回 JSON |
+| `stardust_plugin_free_string` | `(*mut c_char)` | 释放返回字符串 |
+| `stardust_plugin_free` | `(*mut c_void)` | 销毁实例 |
+
+`HostApi { abi_version, ctx, call, free }`；`call(ctx, req_json)` 是同步回调，主程序在「插件线程」里执行，所以子程序线程内 `Handle::block_on` 安全可用（所有插件调用集中在单一 `stardust-plugins` 线程串行执行，见 `plugins.rs`）。
+
+### 2.1 宿主能力（`Host::call` → `host_call_ffi`）
+
+`log`、`node_info`、`now`、`topic{domain,parts}`（域分离 BLAKE3）、`kv_get` / `kv_set`、`storage_dir`、`random_hex{n}`、`hash_file{path}`（BLAKE3）、`limits`、`policy_check{action,peer}`、`trust_report{peer,delta,reason}`、`peers`、`resolve_peer`、`bridge_listen{req_id,bind,peer,plugin,proto,meta}`、`bridge_close{req_id}`。
+
+离线模式（`HostEnv::Local`，如 `stardust dedup`）只提供本地能力，不启动守护进程。
+
+### 2.2 Effect 协议（子程序 → 宿主）
+
+| effect | 说明 | 回传事件 |
+| --- | --- | --- |
+| `gossip_join{topic}` / `gossip_leave{topic}` | 加入/离开 gossip topic（自动带节点签名信封） | — |
+| `gossip_send{topic,data}` | 广播消息（Ed25519 信封封装，超限丢弃） | — |
+| `blob_add{req_id,path}` | 把本地文件加入 blob 存储（可做提供方） | `blob_added{req_id,ok,hash,size}` |
+| `blob_download{req_id,hash,dest[,peers]}` | 从对等节点拉取文件并落盘（校验哈希、限额） | `blob_downloaded{req_id,ok,path,error?}` |
+| `blob_export{req_id,hash,dest}` | 从本地 blob 存储导出 | `blob_exported{...}` |
+| `stream_open{req_id,peer,plugin,proto,meta}` | 打开到对端的应用双向流 | `stream_opened{req_id,ok,handle}` |
+| `stream_write{handle,data_b64}` / `stream_eof` / `stream_close` | 数据模式写流 | `stream_data` / `stream_closed` |
+| `stream_connect_tcp{handle,target}` | 入站流接到本地 TCP 目标（转发方用） | `stream_done` |
+| `notify{topic,payload}` | 向 IPC 订阅者推送事件 | — |
+| `trust{peer,delta,reason}` | 调整对端信任分 | — |
+
+宿主 → 子程序事件：`gossip{topic,from,data}`、`peer{peer,online}`、`tick`（每秒）、`stream_in{handle,peer,proto,meta}`、`stream_data`、`stream_closed`、`stream_done`、`blob_added`、`blob_downloaded`、`blob_exported`、`stream_opened`、`bridge_listening`、`bridge_error`。
+
+### 2.3 发现与动态库查找
+
+- 动态库文件名：macOS `libstardust_plugin_<name>.dylib`、Linux `libstardust_plugin_<name>.so`、Windows `stardust_plugin_<name>.dll`。
+- 查找顺序：`STARDUST_PLUGIN_DIR` → `--plugin-dir` / 可执行文件同级目录 → `<data_dir>/plugins/`。
+- `plugin install <file>` 把动态库复制到 `<data_dir>/plugins/`、计算 BLAKE3 校验和并写 `plugins/manifest.json`。
+- `plugin fetch <peer> <hash> <name>` 从可信节点经 blob 存储拉取子程序，要求策略 `allow_plugin_distribution=true` 且对端信任分 ≥ `min_trust_for_plugin_distribution`；安装成功后奖励对端信任分。
+- 加载前检查：策略白名单 `allowed_plugins`、策略不受信任的 `PluginLoad` 拒绝、manifest 校验和匹配、`abi_version` 一致。
+- 插件 panic 被 `catch_unwind` 拦截，转为错误 JSON，不会拖垮宿主（release profile 保留 `panic="unwind"`）。
+
+## 3. 加密传输与信任模型
+
+- **节点身份**：Ed25519（iroh `SecretKey`），节点 ID 是公钥 hex。`identity.key` 0600 权限保存。
+- **传输加密**：iroh 基于 QUIC（TLS 1.3），握手即互相认证节点公钥；relay 只转发加密包，看不到明文。
+- **应用层信封**（`state.rs::seal_envelope/open_envelope`）：
+
+  ```
+  {"v":1,"from":"<node_id>","ts":<ms>,"nonce":"<hex8>","body":{...},"sig":"<ed25519 hex>"}
+  签名输入 = "stardust/envelope/v1\n{from}\n{ts}\n{nonce}\n{body紧凑JSON}"
+  ```
+
+  gossip 本身不校验作者，核心在把消息交给子程序前统一验签，`|now - ts| > 600s` 丢弃；`from` 必须是 Envelope 内嵌公钥且与签名一致。
+- **topic 派生**（域分离，防跨用途撞车）：`blake3("stardust/topic/v1\0" + domain + "\0" + part...)`。
+  - 发现：`stardust.discovery.v1`（hello 带 `EndpointAddr`，校验 `addr.id == from` 后加入内存地址表并加入各 topic 的 peer 集合）
+  - 社交公开频道：`social.channel.v1` + 频道名；匿名频道：`social.channel.anon.v1` + 令牌；公开频道发现：`social.discover.v1`；匿名化名：`social.pseudonym.v1` + topic + node_id
+  - tunnel 服务表：`stardust.tunnel.services.v1`
+  - sync 目录：`stardust.sync.folder.v1` + 目录 id + 同步密码
+- **文件完整性**：blob 以 BLAKE3 哈希寻址（`iroh-blobs`），下载后按哈希校验；附件名清洗、大小限额；同步文件路径做穿越校验。
+
+## 4. 模块清单（crates/core）
+
+| 文件 | 职责 |
+| --- | --- |
+| `main.rs` | clap CLI：`init / covenant / daemon / stop / status / peer / policy / plugin / subscribe` + `external_subcommand` 透传子程序（自动 `ensure_daemon`；`dedup` 离线直跑） |
+| `config.rs` | `Paths`（数据目录布局）、`NodeConfig`、JSON 读写 |
+| `covenant.rs` | 公约文本、版本、BLAKE3 摘要、校验 |
+| `identity.rs` | 身份加载/生成、签名验签、`init.json` 记录 |
+| `state.rs` | `Shared` 共享态、信封、topic 派生、宿主回调 `host_call`（含离线模式）、`BridgeEntry` |
+| `policy.rs` | `PolicyEngine`：策略快照、动作检查、信任账本（奖惩）、封禁、限额 |
+| `gossip_hub.rs` | gossip topic 订阅表、发送（自动封装信封）、事件广播、重播/rejoin |
+| `effects.rs` | effect 执行器、出站/入站应用流、`bridge_listen`/`bridge_one`（TCP↔QUIC 双向管道）、blob 上传/下载/导出 |
+| `plugins.rs` | 插件宿主线程、动态库加载（libloading）、安装/清单、查找 |
+| `ipc.rs` | 本地 IPC（unix socket；Windows 本地 TCP 端口）、`ensure_daemon` 自动拉起、订阅推送、`serve_conn` |
+| `runtime.rs` | `run_daemon`：端点构建（N0 / Minimal+禁 relay）、Router（gossip/blobs/app ALPN）、发现主题、gossip 事件循环、每秒 tick、节点表落盘、信号与优雅退出、`dispatch_ipc` 全部命令 |
+
+## 5. 数据目录
+
+```
+~/.stardust/
+├── identity.key         # Ed25519 私钥（hex，0600）
+├── init.json            # node_id / covenant_version / covenant_hash / agreed_at_ms
+├── config.json          # use_relay / enabled_plugins / bootstrap_peers / alpn_prefix ...
+├── policy.json, trust.json, peers.json
+├── kv/<plugin>.json     # 子程序持久化状态
+├── data/<plugin>/       # 子程序专属目录（social/received、social/avatars、dedup/trash、sync 临时）
+├── plugins/             # 已安装子程序动态库 + manifest.json
+├── blobs/               # iroh-blobs FsStore
+├── downloads/, trash/
+├── daemon.log, daemon.pid, ipc.sock (Windows: ipc.port)
+```
+
+## 6. 协议细节
+
+### 6.1 应用流（`/stardust/1/app` ALPN）
+
+- 打开双向 QUIC 流后先写一行 JSON 头：`{"plugin":"tunnel","proto":"tunnel","meta":{...}}\n`，之后是原始字节。
+- 入站连接先过策略 `Action::Stream`；子程序在 `stream_in` 事件中决定 `stream_connect_tcp`（转发到本机服务）或 `stream_close`。
+- 出站流为数据模式：读到的数据以 `stream_data`（base64）推给子程序，子程序 `stream_write/stream_eof/stream_close` 回写。
+
+### 6.2 tunnel
+
+- 服务名：`自定义(1~20 位小写字母数字).数字(1~10 位)`；未指定数字时主机本地生成 6 位随机数（100000~999999）。`txxx://` 前缀在 CLI 解析时去掉。
+- 广播体：`{"t":"svc","name","title","kind","node","ts"}`；下线 `svc_off`；每 10 tick 重播；接收方 45s TTL 过期并校验收到的通告 `node == gossip.from`。
+- `kind` 由端口推断（8000~8999/80/443 等 → web，22 → ssh，3389 → rdp，1433/3306/5432/6379/27017 等 → db，其余 tcp），可用 `--kind` 覆盖；web 类型 `open` 时自动调用系统浏览器（macOS `open` / Windows `cmd /C start` / Linux `xdg-open`）。
+
+### 6.3 social
+
+- 频道成员表靠 `hi` 心跳（每 12 tick）与消息到达续期，45s 无活动判离线；其他成员全部离线超过 60s 宽限期 → 本地删除频道、`gossip_leave`、广播 `bye`、推 `social/channels auto_deleted` 通知；公开频道同时停止发现公告。
+- 消息体：`{"t":"msg","ch":频道名(匿名为空),"text","nick","gender","ts","att":[{"hash","name","mime","size","kind"}]}`。
+- 附件接收按频道 `receive` 过滤，落盘 `<download_dir 或 storage_dir/received>/<频道>/<发送者前6位>-<清洗后的文件名>`。
+- 匿名频道：`ch=""`，`nick` 使用 `匿·<8hex>` 化名（由 topic + node_id 派生），`gender="n"`，不上传头像哈希。
+
+### 6.4 sync
+
+- 目录配置：`{id, path, topic, enabled, ignore[]}`；密码仅用于 `topic = KDF(id, secret)`，不落盘。
+- 索引消息：`{"t":"idx","folder","device","seq","part","total","clock","files":[[rel,{size,mtime_ms,hash,deleted}],...]}`，按 24KB 分片，重组后合并。
+- 合并：见 `plugins/sync/src/lib.rs::decide` 与单元测试；删除墓碑、冲突副本、新者胜。
+- 文件传输：变更文件先 `blob_add`，对端 `blob_download` 到目标路径（失败最多重试 5 次，间隔 1.5s）；落盘后回填 mtime 与索引。
+
+### 6.5 dedup
+
+- 计划生成：`plan(entries, hashes, keep_policy)` 输出 `Trash`（空文件/临时文件）与 `Link`（硬链接到真身）；`apply_action` 执行：`fs::hard_link` 或移入回收站。
+- 保留策略：`oldest`（默认）/`newest`/`path`（最短路径优先）。
+
+## 7. 未完成 / 已知限制（如实记录）
+
+1. 移动端（Android / iOS / 鸿蒙）为第二阶段；当前 IPC 基于本地 socket，移动端需要进程内调用或平台 IPC 适配。
+2. `txxx://` 的系统级 URL 协议注册只提供示例脚本，未自动写入浏览器/系统注册表。
+3. 远程桌面仅完成 TCP 转发；Aspia 集成未开始。
+4. 社交二期（有偿服务/分享）未实现。
+5. 公网模式下依赖 iroh 公共 relay / DNS 发现；纯离线无 relay 时需手动交换节点票据（`peer add`）。
+6. 同步的冲突判定基于 mtime 与哈希，不保存文件历史版本（类似 Syncthing 的最简版 + 冲突副本）。

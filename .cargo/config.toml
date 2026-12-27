@@ -1,0 +1,6 @@
+# 国内网络使用 rsproxy 稀疏索引镜像加速依赖下载；如不需要可删除本文件（或改成自己的镜像）。
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"

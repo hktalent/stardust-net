@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sdk",
+    "crates/core",
+    "plugins/social",
+    "plugins/sync",
+    "plugins/tunnel",
+    "plugins/dedup",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+stardust-sdk = { path = "crates/sdk" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+# 保留 unwind：插件跨 FFI 边界的 panic 需要被 catch_unwind 拦截，不能中止主程序
+panic = "unwind"
