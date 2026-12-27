@@ -1,0 +1,51 @@
+        <div class="grid g2" style="margin-bottom:16px">
+          <div class="card">
+            <h3><span data-i="tunnel.expose">暴露本地服务</span> <span class="sub" data-i="tunnel.exposeSub">把内网服务映射为 自定义字符.唯一数字（txxx://…）</span></h3>
+            <div class="grid" style="gap:10px">
+              <label class="f"><span data-i="tunnel.target">目标地址 host:port</span><input type="text" id="tn-target" placeholder="127.0.0.1:8080"></label>
+              <div class="row">
+                <label class="f" style="flex:1"><span data-i="tunnel.name">自定义字符</span><input type="text" id="tn-name" placeholder="xnxbbhsf"></label>
+                <label class="f" style="width:130px"><span data-i="tunnel.kind">类型</span>
+                  <select id="tn-kind">
+                    <option value="" data-i="tunnel.kindAuto">按端口自动</option>
+                    <option value="web">web</option><option value="ssh">ssh</option><option value="rdp">rdp</option><option value="db">db</option><option value="tcp">tcp</option>
+                  </select>
+                </label>
+              </div>
+              <label class="f"><span data-i="tunnel.title">标题（展示给其他人）</span><input type="text" id="tn-title" data-i-ph="tunnel.titlePh" placeholder="例如：A 的内网 Web"></label>
+              <div class="row">
+                <label class="check"><input type="checkbox" id="tn-private"><span data-i="tunnel.private">不广播（仅知道完整服务名 + 节点 ID 的人可访问）</span></label>
+                <span class="spacer"></span>
+                <button class="primary" onclick="exposeService()" data-i="tunnel.exposeBtn">暴露服务</button>
+              </div>
+              <div class="hint" id="tn-result"></div>
+            </div>
+          </div>
+          <div class="card">
+            <h3><span data-i="tunnel.open">通过 P2P 访问服务</span> <span class="sub" data-i="tunnel.openSub">本机建立本地转发端口 → 经加密 QUIC 隧道直达对方内网</span></h3>
+            <div class="grid" style="gap:10px">
+              <div class="row">
+                <input type="text" id="tn-open-name" data-i-ph="tunnel.openNamePh" placeholder="服务名或 txxx://服务名" style="flex:1">
+                <button class="primary" onclick="openService()" data-i="tunnel.openBtn">打开转发</button>
+              </div>
+              <div class="row">
+                <label class="f" style="flex:1"><span data-i="tunnel.peerOpt">对方节点 ID（仅私有服务需要）</span><input type="text" id="tn-open-peer" data-i-ph="tunnel.peerPh" placeholder="留空表示使用发现到的公开服务"></label>
+                <label class="f" style="width:190px"><span data-i="tunnel.listen">本地监听地址</span><input type="text" id="tn-open-listen" value="127.0.0.1:0"></label>
+              </div>
+              <div class="hint" id="tn-open-result"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px">
+          <h3><span data-i="tunnel.own">本机暴露的服务</span> <span class="sub" data-i="tunnel.ownSub">下线后其他节点 45 秒内自动移除</span></h3>
+          <div id="tn-own"></div>
+        </div>
+        <div class="card" style="margin-bottom:16px">
+          <h3><span data-i="tunnel.remote">发现的公开服务</span> <span class="sub" data-i="tunnel.remoteSub">来自其他在线节点</span> <span class="spacer"></span><button class="sm ghost" onclick="refreshTunnel()" data-i="btn.refresh">刷新</button></h3>
+          <div id="tn-remote"></div>
+        </div>
+        <div class="card">
+          <h3 data-i="tunnel.bridges">活动中的本地转发</h3>
+          <div id="tn-bridges"></div>
+        </div>

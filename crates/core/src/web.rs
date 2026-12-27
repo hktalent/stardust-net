@@ -373,7 +373,8 @@ async fn handle_social_send_file<W: AsyncWriteExt + Unpin>(
             return respond(wr, 413, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;
         }
     }
-    let dir = paths.plugin_data_dir("social").join("uploads");
+    // 上传暂存放在插件临时目录 tmp/ 下：子模块卸载时连同临时数据一并清理
+    let dir = paths.plugin_data_dir("social").join("tmp").join("uploads");
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         let v = err(500, &format!("创建上传目录失败: {e}"));
         return respond(wr, 500, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;

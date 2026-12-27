@@ -1,0 +1,27 @@
+        <div class="grid g2" style="margin-bottom:16px">
+          <div class="card">
+            <h3><span data-i="dedup.title">重复 / 空 / 临时文件清理</span> <span class="sub" data-i="dedup.sub">相同内容只留一个真身，其余硬链接；空文件与临时文件进回收站</span></h3>
+            <div class="grid" style="gap:10px">
+              <label class="f"><span data-i="dedup.dirs">要清理的目录（每行一个，绝对路径）</span><textarea id="dd-dirs" rows="3"></textarea></label>
+              <div class="row">
+                <label class="f" style="flex:1"><span data-i="dedup.keep">保留策略</span>
+                  <select id="dd-keep">
+                    <option value="oldest" data-i="dedup.keepOldest">保留最旧的（默认）</option>
+                    <option value="newest" data-i="dedup.keepNewest">保留最新的</option>
+                    <option value="path" data-i="dedup.keepPath">保留路径最短的</option>
+                  </select>
+                </label>
+                <label class="f" style="flex:1"><span data-i="dedup.trash">回收站目录（留空 = 默认）</span><input type="text" id="dd-trash"></label>
+              </div>
+              <div class="row">
+                <button onclick="dedupScan(false)" data-i="dedup.dry">预演扫描（不改动文件）</button>
+                <button class="primary" onclick="dedupScan(true)" data-i="dedup.apply">执行清理</button>
+              </div>
+              <div class="hint" data-i="dedup.hint"></div>
+            </div>
+          </div>
+          <div class="card">
+            <h3><span data-i="dedup.result">扫描结果</span> <span class="sub" id="dd-summary"></span></h3>
+            <div id="dd-result"><div class="empty" data-i="dedup.notYet">尚未扫描</div></div>
+          </div>
+        </div>

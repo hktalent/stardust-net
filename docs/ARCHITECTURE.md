@@ -104,8 +104,9 @@
 | `plugins.rs` | 插件宿主线程、动态库加载（libloading）、安装/清单、查找 |
 | `ipc.rs` | 本地 IPC（unix socket；Windows 本地 TCP 端口）、`ensure_daemon` 自动拉起、订阅推送、`serve_conn` |
 | `runtime.rs` | `run_daemon`：端点构建（N0 / Minimal+禁 relay）、Router（gossip/blobs/app ALPN）、发现主题、gossip 事件循环、每秒 tick、节点表落盘、信号与优雅退出、`dispatch_ipc` 全部命令 |
-| `web.rs` | 本地 Web 控制台：仅回环 HTTP/1.1 服务（手写，无新 crate）、令牌校验、`POST /api/rpc` 转发守护进程 IPC、`GET /api/events` 把 `ipc::subscribe` 转 SSE、`GET /` 返回内嵌页面、`GET /footer.js` 返回公共页脚脚本、`POST /api/social/send-file` 流式接收浏览器上传的文件（暂存到 `<data>/data/social/uploads/<随机>/<原文件名>`，24 小时后在下次上传时清理）并转调 `call social send-file`、`open` 调系统浏览器 |
-| `web_ui.html` | 控制台单页界面（暗色，纯 HTML/CSS/JS，零外部依赖，经 `include_str!` 编入二进制）：仪表盘 / 社交 / 转发 / 同步 / 去重 / 策略库 / 节点参数；SSE 实时事件；**双语 zh/en**，默认按 `navigator.languages` 选择系统语言，顶栏按钮切换并写入 `localStorage.sd_lang` |
+| `web.rs` | 本地 Web 控制台：仅回环 HTTP/1.1 服务（手写，无新 crate）、令牌校验、`POST /api/rpc` 转发守护进程 IPC、`GET /api/events` 把 `ipc::subscribe` 转 SSE、`GET /` 返回内嵌页面、`GET /footer.js` 返回公共页脚脚本、`POST /api/social/send-file` 流式接收浏览器上传的文件（暂存到 `<data>/data/social/tmp/uploads/<随机>/<原文件名>`，24 小时后在下次上传时清理；放在 `tmp/` 下以便子模块卸载时一并清除）并转调 `call social send-file`、`open` 调系统浏览器 |
+| `web_ui.html` | 控制台**外壳**（暗色，纯 HTML/CSS/JS，零外部依赖，经 `include_str!` 编入二进制）：侧栏、顶栏、仪表盘 / 策略库 / 节点参数、公共页脚、SSE 实时事件；**双语 zh/en**，默认按 `navigator.languages` 选择系统语言，顶栏按钮切换并写入 `localStorage.sd_lang`。四个子模块的界面不在此文件内：外壳在运行时调 `ui_list` 拉取各子模块自带的界面包并注入（`#plugin-nav` / `#plugin-views` / `<style id="ui-css-<id>">`），子模块卸载时整块移除（DOM、样式、文案、`state.<id>`、`localStorage` 的 `sd.<id>.*` 键）并重建 SSE 订阅范围 |
+| `plugins/<name>/ui/ui.{html,css,js,i18n.json}` | 各子模块自带的界面包（视图 HTML 片段 / 样式 / 脚本 / 文案），由子程序 `ui` 命令以 `{id,order,icon,title:{zh,en},html,css,js,i18n}` 返回；`ui.js` 通过 `SD.on({show,hide,lang,event,destroy})` 注册生命周期钩子，在主程序外壳的词法作用域内执行（可用外壳的 `t/esc/q/state/call/toast/$` 等），私有状态放在外壳加载时创建的 `state.<id>` 上 |
 | `web_footer.js` | **生成物**（勿手改）：由 `site-links/sync.py` 从 `site-links/links.json` 的 `targets.stardust-net` 生成，`web.rs` 通过 `include_str!` 内嵌并经 `GET /footer.js` 提供；页面底部 `footer.app-footer` 由该脚本渲染，`position: fixed` 始终可见，`syncChrome()` 量测高度写回 `--footer-h`，`app` 高度与 toast 据此留位 |
 
 ### 4.1 控制台相关 IPC 命令（`runtime.rs::dispatch_ipc`）
@@ -114,7 +115,8 @@
 | --- | --- |
 | `plugin_list` | 列出每个子程序：`name / loaded / in_whitelist / installed / lib / manifest / local_only`，以及 `plugins_dir` |
 | `plugin_load {name}` | 加载并启动子程序，同时把名称持久化进 `config.json.enabled_plugins` |
-| `plugin_unload {name}` | 调用子程序 `on_stop` → 从宿主表移除（drop 实例与动态库引用）→ `hub.leave_all` 退订其全部主题 → 从 `enabled_plugins` 移除 |
+| `plugin_unload {name}` | 调用子程序 `on_stop` → 从宿主表移除（drop 实例与动态库引用）→ `hub.leave_all` 退订其全部主题 → 从 `enabled_plugins` 移除 → 清理该子模块的临时/缓存目录 `data/<name>/tmp`、`data/<name>/cache`（返回 `purged` 列表；用户数据保留） |
+| `ui_list` | 遍历已加载子程序，逐个调用其 `ui` 命令，按 `order` 排序返回 `{plugins:[{id,order,icon,title,html,css,js,i18n}]}`；控制台外壳据此注入/移除子模块界面 |
 | `config_show` | 返回 `config.json`、`data_dir`、`config_path`、实际 ALPN |
 | `config_set {use_relay?, enabled_plugins?, bootstrap_peers?, alpn_prefix?}` | 校验后写回 `config.json`，返回 `restart_required`（`use_relay / alpn_prefix / ipc_port` 改动需重启守护进程） |
 | `policy_set {…}` | 部分更新策略：`allowed_plugins`（不可为空）、`allow_plugin_distribution`、`min_trust_for_plugin_distribution`、`ban_below`、`initial_trust`、`accept_inbound_streams`、`limits{…}`；任何非法值整体拒绝且不落盘 |

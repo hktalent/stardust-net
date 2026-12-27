@@ -1,0 +1,22 @@
+        <div class="grid g2" style="margin-bottom:16px">
+          <div class="card">
+            <h3><span data-i="sync.add">添加同步目录</span> <span class="sub" data-i="sync.addSub">同一 id + 同一密码的设备互相同步（密码不落盘）</span></h3>
+            <div class="grid" style="gap:10px">
+              <label class="f"><span data-i="sync.path">本地目录路径</span><input type="text" id="sy-path" placeholder="/Users/you/work/project"></label>
+              <div class="row">
+                <label class="f" style="flex:1"><span data-i="sync.id">目录 ID（其他设备需一致）</span><input type="text" id="sy-id" placeholder="work"></label>
+                <label class="f" style="flex:1"><span data-i="sync.secret">同步密码（≥6 位，其他设备需一致）</span><input type="password" id="sy-secret"></label>
+              </div>
+              <label class="f"><span data-i="sync.ignore">额外忽略规则（逗号分隔，如 *.log,cache/）</span><input type="text" id="sy-ignore"></label>
+              <div class="row"><button class="primary" onclick="addFolder()" data-i="sync.addBtn">添加并开始同步</button><span class="hint" data-i="sync.addHint">添加后立即扫描并广播索引；对端在线时自动拉取文件。</span></div>
+            </div>
+          </div>
+          <div class="card">
+            <h3><span data-i="sync.events">同步事件</span> <span class="sub" data-i="sync.eventsSub">下载完成 / 删除 / 对端上线 / 失败</span></h3>
+            <div class="log" id="sync-log"><div class="empty" data-i="ev.empty">暂无事件</div></div>
+          </div>
+        </div>
+        <div class="card">
+          <h3><span data-i="sync.folders">同步目录</span> <span class="sub" id="sync-summary"></span><span class="spacer"></span><button class="sm ghost" onclick="refreshSync()" data-i="btn.refresh">刷新</button></h3>
+          <div id="sync-list"></div>
+        </div>

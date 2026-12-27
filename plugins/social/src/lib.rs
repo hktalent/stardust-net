@@ -1300,6 +1300,7 @@ impl Plugin for SocialPlugin {
 
     fn command(&mut self, cmd: &str, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         match cmd {
+            "ui" => Ok(ui_bundle()),
             "whoami" => Ok(self.cmd_whoami()),
             "profile" => self.cmd_profile(args, cx),
             "channel" | "channels" => {
@@ -1465,4 +1466,20 @@ mod tests {
         assert_eq!(v[0].text, "10");
         assert_eq!(v.last().unwrap().text, (MAX_MESSAGES_PER_CHANNEL + 9).to_string());
     }
+}
+/// 本子模块自带的界面包（HTML 片段 / CSS / JS / 文案）。主程序壳通过 `ui` 命令获取后渲染，
+/// 子模块被卸载时整块移除，因此界面天然随子模块存在与消失。
+pub fn ui_bundle() -> Value {
+    let i18n: Value = serde_json::from_str(include_str!("../ui/ui.i18n.json"))
+        .unwrap_or_else(|_| json!({"zh": {}, "en": {}}));
+    json!({
+        "id": "social",
+        "order": 10,
+        "icon": "💬",
+        "title": {"zh": "高匿名社交", "en": "Anonymous Social"},
+        "html": include_str!("../ui/ui.html"),
+        "css": include_str!("../ui/ui.css"),
+        "js": include_str!("../ui/ui.js"),
+        "i18n": i18n,
+    })
 }

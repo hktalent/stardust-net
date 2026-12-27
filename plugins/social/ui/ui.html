@@ -1,0 +1,99 @@
+        <div class="social">
+          <div class="col">
+            <div class="card">
+              <h3><span data-i="social.profile">个人资料</span> <span class="sub" data-i="social.profileSub">无需注册 · 随机身份</span></h3>
+              <div class="grid" style="gap:10px">
+                <label class="f"><span data-i="social.nick">昵称</span><input type="text" id="pf-nick" maxlength="24"></label>
+                <label class="f"><span data-i="social.gender">性别</span>
+                  <select id="pf-gender">
+                    <option value="n" data-i="gender.n">保密</option>
+                    <option value="m" data-i="gender.m">男</option>
+                    <option value="f" data-i="gender.f">女</option>
+                    <option value="o" data-i="gender.o">其他</option>
+                  </select>
+                </label>
+                <label class="f"><span data-i="social.avatar">头像文件（本机路径）</span><input type="text" id="pf-avatar" placeholder="/Users/you/Pictures/avatar.png"></label>
+                <label class="f"><span data-i="social.dl">接收文件保存目录（留空 = 数据目录/data/social/received）</span><input type="text" id="pf-dl" placeholder="~/Downloads/StardustNet"></label>
+                <div class="row">
+                  <button class="primary" id="btn-save-profile" onclick="saveProfile()">保存资料</button>
+                  <button class="ghost sm" onclick="loadSocial()" data-i="btn.refresh">刷新</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3><span data-i="social.rules">发现规则</span> <span class="sub" data-i="social.rulesSub">匹配昵称 / 频道名 / 简介</span></h3>
+              <div class="row">
+                <input type="text" id="pf-rule" data-i-ph="social.rulePh" placeholder="例如：星尘 或 alice" style="flex:1">
+                <button class="sm" onclick="setRule()" data-i="social.setRule">设为规则</button>
+                <button class="sm ghost" onclick="setRule(true)" data-i="social.clear">清空</button>
+              </div>
+              <div class="hint" id="rule-hint" style="margin-top:6px"></div>
+            </div>
+
+            <div class="card">
+              <h3><span data-i="social.channels">频道</span> <span class="sub" id="ch-count"></span></h3>
+              <div class="chlist" id="channel-list"></div>
+              <hr style="border:none;border-top:1px solid var(--line);margin:12px 0">
+              <div class="grid" style="gap:8px">
+                <div class="row">
+                  <input type="text" id="new-ch-name" data-i-ph="social.newChPh" placeholder="公开频道名" style="flex:1">
+                  <select id="new-ch-recv" style="width:auto">
+                    <option value="image,video,file" data-i="social.recvAll">全部</option>
+                    <option value="image,file" data-i="social.recvNoVideo">不含视频</option>
+                    <option value="image" data-i="social.recvImage">仅图片</option>
+                    <option value="none" data-i="social.recvNone">不接收附件</option>
+                  </select>
+                </div>
+                <div class="row">
+                  <input type="text" id="new-ch-desc" data-i-ph="social.descPh" placeholder="简介（可选）" style="flex:1">
+                  <button class="primary sm" onclick="createChannel(false)" data-i="social.createPublic">创建公开</button>
+                  <button class="sm" onclick="createChannel(true)" data-i="social.createAnon">创建匿名</button>
+                </div>
+                <div class="row">
+                  <input type="text" id="anon-token" data-i-ph="social.anonTokenPh" placeholder="匿名频道令牌" style="flex:1">
+                  <input type="text" id="anon-name" data-i-ph="social.anonLabelPh" placeholder="本地标签" style="width:110px">
+                  <button class="sm" onclick="joinAnon()" data-i="social.joinAnon">加入匿名</button>
+                </div>
+                <div class="hint" data-i="social.chanHint"></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h3><span data-i="social.discover">发现公开频道</span> <span class="sub" data-i="social.discoverSub">仅公开频道可被检索</span></h3>
+              <div class="row" style="margin-bottom:8px"><button class="sm primary" onclick="discoverChannels()" data-i="social.discoverBtn">检索附近公开频道</button></div>
+              <div id="discover-list"></div>
+            </div>
+          </div>
+
+          <div class="col chatcol">
+            <div class="card chat" id="chat-card">
+              <div class="chat-head">
+                <b id="chat-title" data-i="social.chat.none">未选择频道</b>
+                <span id="chat-badges"></span>
+                <span class="spacer"></span>
+                <span class="sm muted" id="chat-members"></span>
+                <button class="sm ghost" onclick="loadMessages()" data-i="social.chat.refresh">刷新消息</button>
+              </div>
+              <div class="chat-tools">
+                <label class="check sm" id="ttl-label"><input type="checkbox" id="ttl-on" checked onchange="applyTtlSetting()"> <span data-i="social.ttlLabel">收到后自动删除</span></label>
+                <input type="number" id="ttl-secs" min="1" max="86400" step="1" value="60" onchange="applyTtlSetting()">
+                <span class="sm muted" data-i="social.ttlUnit">秒后（默认 60）</span>
+                <span class="spacer"></span>
+                <button class="sm danger" onclick="clearMessages()" data-i="social.clearMsgs">清空消息</button>
+              </div>
+              <div class="msgs" id="msgs"><div class="empty" data-i="social.chat.pick">从左侧选择一个频道，或先创建 / 加入频道</div></div>
+              <div class="chat-input" id="chat-input">
+                <div id="attach-list" class="attach-list hidden"></div>
+                <div class="row composer">
+                  <button id="btn-attach" class="attach-btn" data-i-title="social.attach" title="添加文件" onclick="$('msg-file-pick').click()">＋</button>
+                  <input type="file" id="msg-file-pick" multiple class="hidden" onchange="onPickFiles(this.files); this.value='';">
+                  <input type="text" id="msg-text" data-i-ph="social.chat.textPh" placeholder="输入消息，回车发送" style="flex:1;min-width:0" onkeydown="if(event.key==='Enter')sendText()">
+                  <button class="primary" onclick="sendText()" data-i="social.send">发送</button>
+                </div>
+                <div class="hint" data-i="social.attachHint">点击 ＋ 选择文件，也可把文件拖放到聊天框或直接粘贴发送</div>
+              </div>
+              <div class="drop-hint" data-i="social.dropHint">松开即可添加文件</div>
+            </div>
+          </div>
+        </div>

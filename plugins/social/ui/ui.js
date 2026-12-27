@@ -1,0 +1,308 @@
+/* ---------------- 社交 ---------------- */
+async function loadSocial(){
+  const info = await call('social','whoami');
+  state.social.profile = info.profile;
+  const ttl = info.profile.auto_delete_secs == null ? 60 : Number(info.profile.auto_delete_secs);
+  state.social.ttl = ttl;
+  $('ttl-on').checked = ttl > 0;
+  $('ttl-secs').value = ttl > 0 ? ttl : 60;
+  $('ttl-secs').disabled = !(ttl > 0);
+  $('ttl-label').title = t('social.ttlTip');
+  $('pf-nick').value = info.profile.nickname || '';
+  $('pf-gender').value = info.profile.gender || 'n';
+  $('pf-avatar').value = info.profile.avatar || '';
+  $('pf-dl').value = info.profile.download_dir || '';
+  const rules = info.profile.discover_rules || [];
+  $('rule-hint').textContent = rules.length ? t('social.rulesCur') + rules.join(', ') : t('social.rulesNone');
+  if(rules.length) $('pf-rule').value = rules.join(',');
+  await loadChannels();
+  if(state.social.sel) await loadMessages(); else renderMessages();
+}
+window.saveProfile = async () => {
+  const args = ['set','--nick',$('pf-nick').value.trim(),'--gender',$('pf-gender').value];
+  const av = $('pf-avatar').value.trim(); if(av) args.push('--avatar', av);
+  args.push('--download-dir', $('pf-dl').value.trim());
+  try{ await call('social','profile',...args); toast(t('social.profileSaved'),'ok'); await loadSocial(); }catch(e){ toast(e.message,'err'); }
+};
+window.applyTtlSetting = async () => {
+  const on = $('ttl-on').checked;
+  $('ttl-secs').disabled = !on;
+  let secs = on ? Math.floor(Number($('ttl-secs').value)) : 0;
+  if (on && !(secs >= 1 && secs <= 86400)) { secs = 60; $('ttl-secs').value = 60; }
+  try{
+    await call('social','profile','set','--auto-delete', String(secs));
+    state.social.ttl = secs;
+    toast(on ? t('social.ttlOn',{s:secs}) : t('social.ttlOff'), 'ok');
+    if(state.social.sel) await loadMessages(); else renderMessages();
+  }catch(e){ toast(e.message,'err'); }
+};
+window.clearMessages = async () => {
+  if(!confirm(t('social.clearTitle'))) return;
+  const sel = state.social.sel;
+  try{
+    const r = sel ? await call('social','clear', sel) : await call('social','clear','--all');
+    toast(t('social.cleared',{n:r.cleared||0}), 'ok');
+    state.social.messages = [];
+    renderMessages();
+    if(sel) await loadMessages();
+  }catch(e){ toast(e.message,'err'); }
+};
+window.setRule = async (clear) => {
+  try{
+    if(clear) await call('social','profile','set','--clear-rules');
+    else {
+      const rules = $('pf-rule').value.split(',').map(s=>s.trim()).filter(Boolean);
+      await call('social','profile','set','--clear-rules');
+      for(const r of rules) await call('social','profile','set','--rule', r);
+    }
+    toast(clear?t('social.rulesCleared'):t('social.rulesSaved'),'ok'); await loadSocial();
+  }catch(e){ toast(e.message,'err'); }
+};
+async function loadChannels(){
+  const out = await call('social','channels');
+  state.social.channels = out.channels || [];
+  renderChannels();
+}
+function renderChannels(){
+  const chs = state.social.channels;
+  $('ch-count').textContent = chs.length ? t('social.joinedN',{n:chs.length}) : '';
+  $('channel-list').innerHTML = chs.length ? chs.map(c => {
+    const sel = state.social.sel === c.name ? 'sel' : '';
+    const badges = (c.public ? `<span class="badge v">${t('social.public')}</span>` : `<span class="badge a">${t('social.anon')}</span>`) + (c.creator ? `<span class="badge">${t('social.mine')}</span>` : '');
+    const others = (c.members||[]).filter(m=>!m.self).map(m=>m.nickname);
+    return `<div class="item ${sel}" onclick="selectChannel(decodeURIComponent('${q(c.name)}'))">
+      <div style="flex:1;min-width:0"><div class="row" style="gap:6px"><b>${esc(c.name)}</b>${badges}</div>
+      <div class="sm muted" style="margin-top:2px">${esc(t('social.onlineN',{n: c.members_online||0, names: others.join(', ') || t('social.noOther')}))}</div></div>
+    </div>`;
+  }).join('') : `<div class="empty">${t('social.noChannels')}</div>`;
+  renderChatHead();
+}
+window.selectChannel = async (name) => { state.social.sel = name; await loadChannels(); await loadMessages(); };
+async function loadMessages(){
+  const sel = state.social.sel;
+  if(!sel){ renderMessages(); return; }
+  try{
+    const out = await call('social','recv', sel, '--limit','100');
+    state.social.messages = out.messages || [];
+    if(out.auto_delete_secs != null) state.social.ttl = Number(out.auto_delete_secs);
+    if(out.now_ms) state.social.clockSkew = Number(out.now_ms) - Date.now();
+    renderMessages();
+  }catch(e){
+    if(String(e.message).includes('未加入频道') || /not.*join/i.test(String(e.message))){ state.social.sel = null; toast(t('social.channelGone'),'err'); await loadChannels(); }
+    else toast(e.message,'err');
+  }
+}
+window.loadMessages = loadMessages;
+function attHtml(a){
+  let ico = a.kind === 'image' ? '🖼' : a.kind === 'video' ? '🎞' : '📎';
+  let sub = '';
+  if(a.kind==='image' && a.path) sub = `<img src="file://${encodeURI(a.path)}" alt="" style="max-width:220px;max-height:160px;border-radius:8px;display:block;margin-top:4px" onerror="this.style.display='none'">`;
+  return `<div class="att"><span>${ico}</span><div style="min-width:0"><div><b>${esc(a.name)}</b> <span class="dim">${fmtSize(a.size)}</span></div><div class="mono">${esc(a.path||'…')}</div>${sub}</div></div>`;
+}
+function renderMessages(){
+  const box = $('msgs'); if(!box) return;
+  if(!state.social.sel){ box.innerHTML = `<div class="empty">${t('social.chat.pick')}</div>`; return; }
+  const msgs = state.social.messages;
+  const ttl = state.social.ttl || 0;
+  box.innerHTML = msgs.length ? msgs.map(m => {
+    const exp = ttl > 0 ? ((m.received_ms || m.ts_ms) + ttl * 1000) : 0;
+    return `<div class="msg ${m.mine?'mine':''}">
+      <div class="meta"><span>${esc(m.nickname||'')}</span><span>${fmtTs(m.ts_ms)}</span>${exp?`<span class="ttl" data-exp="${exp}"></span>`:''}</div>
+      ${m.text?`<div class="txt">${esc(m.text)}</div>`:''}
+      ${(m.attachments||[]).map(attHtml).join('')}
+    </div>`;
+  }).join('') : `<div class="empty">${t('social.chat.empty')}</div>`;
+  box.scrollTop = box.scrollHeight;
+  tickCountdowns();
+}
+/** 每秒刷新每条消息的剩余倒计时；到期后向守护进程重新拉取（服务端 tick 负责真正删除）。 */
+function tickCountdowns(){
+  const els = document.querySelectorAll('#msgs [data-exp]');
+  if(!els.length) return;
+  const now = Date.now() + (state.social.clockSkew || 0);
+  let expired = false;
+  els.forEach(el => {
+    const left = Math.ceil((Number(el.dataset.exp) - now) / 1000);
+    if(left <= 0){ el.textContent = t('social.ttlGone'); expired = true; }
+    else el.textContent = '⏳ ' + (left >= 60 ? Math.floor(left/60) + 'm' + String(left%60).padStart(2,'0') + 's' : left + 's');
+  });
+  if(expired && !tickCountdowns._pending){
+    tickCountdowns._pending = true;
+    setTimeout(() => { tickCountdowns._pending = false; if(state.view==='social' && state.social.sel) loadMessages().catch(()=>{}); }, 400);
+  }
+}
+function renderChatHead(){
+  const c = state.social.channels.find(x => x.name === state.social.sel);
+  $('chat-title').textContent = c ? c.name : t('social.chat.none');
+  $('chat-badges').innerHTML = c ? ((c.public?`<span class="badge v">${t('social.public')}</span>`:`<span class="badge a">${t('social.anon')}</span>`) + ' <span class="badge">' + t('social.recvTag',{x: (c.receive||[]).join('/')||t('social.recvNone')}) + '</span>') : '';
+  const others = c ? (c.members||[]).filter(m=>!m.self).map(m=>m.nickname) : [];
+  $('chat-members').textContent = c ? t('social.chat.online',{names: others.length ? others.join(', ') : t('social.onlyMe')}) : '';
+}
+window.createChannel = async (anon) => {
+  const name = $('new-ch-name').value.trim();
+  try{
+    if(anon){
+      const args = ['create','--anon']; const tok = $('anon-token').value.trim(); if(tok) args.push('--token', tok);
+      const r = await call('social','channel',...args);
+      toast(t('social.anonCreated',{ch:r.channel, tok:r.token}), 'ok');
+      $('anon-token').value = r.token; state.social.sel = r.channel;
+    } else {
+      if(!name){ toast(t('social.needName'),'err'); return; }
+      const args = ['create', name, '--receive', $('new-ch-recv').value, '--desc', $('new-ch-desc').value.trim()];
+      await call('social','channel',...args);
+      toast(t('social.publicCreated',{name}), 'ok'); state.social.sel = name; $('new-ch-name').value=''; $('new-ch-desc').value='';
+    }
+    await loadChannels(); await loadMessages();
+  }catch(e){ toast(e.message,'err'); }
+};
+window.joinAnon = async () => {
+  const token = $('anon-token').value.trim(); const label = $('anon-name').value.trim();
+  if(!token){ toast(t('social.needToken'),'err'); return; }
+  try{
+    const args = ['join','--token',token]; if(label) args.push('--name', label);
+    const r = await call('social','channel',...args);
+    toast(t('social.joinedAnon',{name:r.joined}), 'ok'); state.social.sel = r.joined; await loadChannels(); await loadMessages();
+  }catch(e){ toast(e.message,'err'); }
+};
+window.joinPublic = async (name) => {
+  try{ const r = await call('social','channel','join', name); toast(t('social.joinedPublic',{name:r.joined}), 'ok'); state.social.sel = r.joined; await loadChannels(); await loadMessages(); }
+  catch(e){ toast(e.message,'err'); }
+};
+window.discoverChannels = async (quiet) => {
+  try{
+    const out = await call('social','discover','--all');
+    state.social.discovered = out.channels || [];
+    renderDiscover();
+  }catch(e){ if(!quiet) toast(e.message,'err'); }
+};
+function renderDiscover(){
+  const ds = state.social.discovered;
+  $('discover-list').innerHTML = ds.length ? `<table><thead><tr><th>${t('social.channels')}</th><th>${t('social.creator')}</th><th>${t('social.descCol')}</th><th>${t('social.members')}</th><th></th></tr></thead><tbody>${
+    ds.map(d => {
+      const joined = state.social.channels.some(c=>c.name===d.name);
+      return `<tr><td><b>${esc(d.name)}</b></td><td>${esc(d.owner_nick)}</td><td class="sm muted">${esc(d.desc||'')}</td><td>${d.members}</td>
+      <td>${joined?`<span class="badge g">${t('social.alreadyIn')}</span>`:`<button class="sm primary" onclick="joinPublic(decodeURIComponent('${q(d.name)}'))">${t('social.join')}</button>`}</td></tr>`;
+    }).join('')}</tbody></table>` : `<div class="empty">${t('social.discoverEmpty')}</div>`;
+}
+window.sendText = async () => {
+  const sel = state.social.sel;
+  if(!sel){ toast(t('social.pickChannelFirst'),'err'); return; }
+  if(state.social.pending.length){ await sendPendingFiles(); return; }
+  const text = $('msg-text').value.trim();
+  if(!text){ return; }
+  try{ await call('social','send', sel, text); $('msg-text').value=''; await loadMessages(); }
+  catch(e){ toast(e.message,'err'); }
+};
+
+/* ---- 附件：＋ 选择 / 拖放 / 粘贴 → 流式上传到本机控制台 → social send-file ---- */
+function addFiles(fileList){
+  if(!fileList || !fileList.length) return;
+  const sel = state.social.sel;
+  if(!sel){ toast(t('social.pickChannelFirst'),'err'); return; }
+  let added = 0;
+  for(const f of fileList){
+    state.social.pending.push({file:f, name:f.name || 'file.bin', size:f.size || 0, pct:null});
+    added++;
+  }
+  if(added){ renderAttachList(); toast(t('social.queued',{n: state.social.pending.length}), 'ok'); }
+}
+window.onPickFiles = (fl) => addFiles(fl);
+window.removePending = (idx) => { state.social.pending.splice(idx,1); renderAttachList(); };
+function renderAttachList(){
+  const box = $('attach-list'); if(!box) return;
+  const list = state.social.pending || [];
+  box.classList.toggle('hidden', !list.length);
+  box.innerHTML = list.map((f,i) => `<span class="attach-chip" title="${esc(t('social.pendingTip'))}"><span>${/^image\//.test(f.file.type)?'🖼':/^video\//.test(f.file.type)?'🎞':'📎'}</span><span class="nm">${esc(f.name)}</span><span class="dim">${fmtSize(f.size)}</span>${f.pct!=null?`<span class="pct">${f.pct}%</span>`:''}<button title="${esc(t('social.remove'))}" onclick="removePending(${i})" ${f.pct!=null?'disabled':''}>×</button></span>`).join('');
+}
+function uploadFileChunked(file, channel, caption, onProgress){
+  return new Promise((resolve, reject) => {
+    const qs = 'channel=' + q(channel) + '&name=' + q(file.name || 'file.bin') + (caption ? '&text=' + q(caption) : '');
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/social/send-file?' + qs);
+    xhr.setRequestHeader('X-Stardust-Token', TOKEN);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = e => { if(e.lengthComputable && onProgress) onProgress(Math.round(e.loaded / e.total * 100)); };
+    xhr.onload = () => {
+      let j = null; try{ j = JSON.parse(xhr.responseText); }catch(e){}
+      if(j && j.ok) resolve(j.output || {});
+      else reject(new Error((j && j.error) || ('HTTP ' + xhr.status)));
+    };
+    xhr.onerror = () => reject(new Error(t('toast.connectFail')));
+    xhr.onabort = () => reject(new Error('aborted'));
+    xhr.send(file);
+  });
+}
+async function sendPendingFiles(){
+  const sel = state.social.sel;
+  if(!sel){ toast(t('social.pickChannelFirst'),'err'); return; }
+  const list = state.social.pending.slice();
+  const text = $('msg-text').value.trim();
+  const input = $('msg-text');
+  let done = 0;
+  for(let i=0;i<list.length;i++){
+    const f = list[i];
+    f.pct = 0; renderAttachList();
+    try{
+      const r = await uploadFileChunked(f.file, sel, i===0 ? text : '', pct => { f.pct = pct; renderAttachList(); });
+      done++;
+      toast(t('social.uploading',{file:r.file||f.name, size:fmtSize(r.size||f.size), kind:r.kind||''}), 'ok');
+    }catch(e){ toast(f.name + ': ' + e.message, 'err'); }
+    f.pct = null;
+  }
+  // 已成功的从待发列表移除；全部结束则清空输入框
+  state.social.pending = [];
+  if(done && text) input.value = '';
+  renderAttachList();
+  if(done) toast(t('social.sentFiles',{n:done}), 'ok');
+  await loadMessages();
+}
+
+/* ================= 子模块界面生命周期（由主程序壳在加载/切换/卸载时调用） ================= */
+let __sdAlive = true;
+let __sdInited = false;
+SD.on({
+  show: async () => {
+    const c = document.querySelector('.content'); if (c) c.classList.add('content-fixed');
+    if (!__sdInited) {
+      __sdInited = true;
+      const chatCard = $('chat-card');
+      if (chatCard) {
+        ['dragenter','dragover'].forEach(ev => chatCard.addEventListener(ev, e => { e.preventDefault(); e.stopPropagation(); chatCard.classList.add('dragging'); }));
+        chatCard.addEventListener('dragleave', e => { if(!e.relatedTarget || !chatCard.contains(e.relatedTarget)) chatCard.classList.remove('dragging'); });
+        chatCard.addEventListener('drop', e => { e.preventDefault(); e.stopPropagation(); chatCard.classList.remove('dragging'); if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) addFiles(e.dataTransfer.files); });
+        chatCard.addEventListener('paste', e => { const fs = e.clipboardData && e.clipboardData.files; if(fs && fs.length){ e.preventDefault(); addFiles(fs); } });
+      }
+      setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'social' || !state.social.sel) return; loadMessages().catch(()=>{}); }, 4000);
+      setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'social') return; tickCountdowns(); }, 1000);
+    }
+    await loadSocial();
+  },
+  hide: () => { const c = document.querySelector('.content'); if (c) c.classList.remove('content-fixed'); },
+  destroy: () => { __sdAlive = false; },
+  lang: () => {
+    const bs = $('btn-save-profile'); if (bs) bs.textContent = t('social.saveProfile');
+    if (!state.social.channels) return;   // 频道数据还没加载时无需重绘（首次加载后 loadSocial 会渲染）
+    renderAttachList(); renderMessages(); renderChatHead(); renderChannels(); renderDiscover();
+  },
+  event: (topic, P) => {
+    const inView = state.view === 'social';
+    if (topic.startsWith('social/message')) {
+      const ch = P.channel;
+      if (inView) { if (ch === state.social.sel && !P.mine) loadMessages(); else if (ch && !P.mine) toast(`[${ch}] ${P.nickname||''}: ${P.text||t('ev.att')}`, 'ok'); }
+      else if (!P.mine) toast(`[${ch}] ${P.nickname||''}: ${P.text||t('ev.att')}`, 'ok');
+    } else if (topic.startsWith('social/channels')) {
+      if (inView) loadChannels(); else if (P.auto_deleted) toast(t('ev.channelAutoDeleted',{name:P.auto_deleted}), 'ok');
+    } else if (topic.startsWith('social/discover')) {
+      if (inView) discoverChannels(true);
+    } else if (topic.startsWith('social/members')) {
+      if (inView) loadChannels();
+    } else if (topic.startsWith('social/file')) {
+      if (P.ok) toast(t('ev.fileReceived',{name:P.name, path:P.path}), 'ok'); else if (P.name) toast(t('ev.fileFailed',{name:P.name, error:P.error||''}), 'err');
+      if (inView) loadMessages();
+    } else if (topic.startsWith('social/upload_failed')) {
+      toast(t('ev.uploadFailed',{error:P.error||''}), 'err');
+    } else if (topic.startsWith('social/expired')) {
+      if (inView && state.social.sel) loadMessages();
+    }
+  },
+});

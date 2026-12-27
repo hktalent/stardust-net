@@ -371,6 +371,7 @@ impl Plugin for TunnelPlugin {
 
     fn command(&mut self, cmd: &str, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         match cmd {
+            "ui" => Ok(ui_bundle()),
             "expose" => self.cmd_expose(args, cx),
             "unexpose" => self.cmd_unexpose(args, cx),
             "services" | "list" => Ok(self.cmd_services()),
@@ -513,4 +514,20 @@ mod tests {
             assert!((100000..=999999).contains(&d), "{d}");
         }
     }
+}
+/// 本子模块自带的界面包（HTML 片段 / CSS / JS / 文案）。主程序壳通过 `ui` 命令获取后渲染，
+/// 子模块被卸载时整块移除，因此界面天然随子模块存在与消失。
+pub fn ui_bundle() -> Value {
+    let i18n: Value = serde_json::from_str(include_str!("../ui/ui.i18n.json"))
+        .unwrap_or_else(|_| json!({"zh": {}, "en": {}}));
+    json!({
+        "id": "tunnel",
+        "order": 20,
+        "icon": "⇄",
+        "title": {"zh": "本地服务转发", "en": "Service Tunnel"},
+        "html": include_str!("../ui/ui.html"),
+        "css": include_str!("../ui/ui.css"),
+        "js": include_str!("../ui/ui.js"),
+        "i18n": i18n,
+    })
 }

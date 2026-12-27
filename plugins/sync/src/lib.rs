@@ -961,6 +961,7 @@ impl Plugin for SyncPlugin {
 
     fn command(&mut self, cmd: &str, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         match cmd {
+            "ui" => Ok(ui_bundle()),
             "add" => self.cmd_add(args, cx),
             "remove" | "rm" => self.cmd_remove(args, cx),
             "list" | "ls" => Ok(self.cmd_list()),
@@ -1112,4 +1113,20 @@ mod tests {
         assert_eq!(decide(Some(&tomb(500)), &a), MergeDecision::Keep);
         assert_eq!(decide(None, &tomb(1)), MergeDecision::Keep);
     }
+}
+/// 本子模块自带的界面包（HTML 片段 / CSS / JS / 文案）。主程序壳通过 `ui` 命令获取后渲染，
+/// 子模块被卸载时整块移除，因此界面天然随子模块存在与消失。
+pub fn ui_bundle() -> Value {
+    let i18n: Value = serde_json::from_str(include_str!("../ui/ui.i18n.json"))
+        .unwrap_or_else(|_| json!({"zh": {}, "en": {}}));
+    json!({
+        "id": "sync",
+        "order": 30,
+        "icon": "⟳",
+        "title": {"zh": "工作成果同步", "en": "Work Sync"},
+        "html": include_str!("../ui/ui.html"),
+        "css": include_str!("../ui/ui.css"),
+        "js": include_str!("../ui/ui.js"),
+        "i18n": i18n,
+    })
 }

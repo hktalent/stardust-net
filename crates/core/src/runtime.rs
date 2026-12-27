@@ -101,6 +101,32 @@ impl RuntimeHandle {
                     _ => json!({"ok": false, "error": resp.get("error").cloned().unwrap_or(json!("子程序执行失败"))}),
                 }
             }
+            // 汇总所有已加载子模块自带的界面包（HTML/CSS/JS/文案/标题）。
+            // 界面归子模块所有：子模块没加载就没有它的界面。
+            "ui_list" => {
+                let mut uis = Vec::new();
+                if let Some(list) = self.plugins.list().await.as_array().cloned() {
+                    for p in list {
+                        let name = p.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let resp = self
+                            .plugins
+                            .call(&name, json!({"op": "command", "cmd": "ui", "args": []}))
+                            .await;
+                        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                            if let Some(u) = resp.get("output") {
+                                if u.is_object() {
+                                    uis.push(u.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                uis.sort_by_key(|u| u.get("order").and_then(Value::as_i64).unwrap_or(0));
+                json!({"ok": true, "output": {"plugins": uis}})
+            }
             "status" => {
                 let peers = self.shared.peers_snapshot();
                 let online = peers.iter().filter(|p| p["online"] == json!(true)).count();
@@ -165,7 +191,17 @@ impl RuntimeHandle {
                         let mut cfg = NodeConfig::load(&cfg_path);
                         cfg.enabled_plugins.retain(|x| x != &name);
                         let _ = cfg.save(&cfg_path);
-                        json!({"ok": true, "output": {"name": name, "loaded": false, "left_topics": left.len(), "enabled_plugins": cfg.enabled_plugins, "detail": v}})
+                        // 卸载即清理该子模块的临时/缓存数据（上传暂存、下载中转、缓存目录）；
+                        // 用户数据（频道/资料/同步目录等 kv）保留，重新加载后可继续使用。
+                        let mut purged: Vec<String> = Vec::new();
+                        let base = self.shared.paths.plugin_data_dir(&name);
+                        for sub in ["tmp", "cache"] {
+                            let d = base.join(sub);
+                            if d.exists() && std::fs::remove_dir_all(&d).is_ok() {
+                                purged.push(d.to_string_lossy().to_string());
+                            }
+                        }
+                        json!({"ok": true, "output": {"name": name, "loaded": false, "left_topics": left.len(), "enabled_plugins": cfg.enabled_plugins, "purged": purged, "detail": v}})
                     }
                     Err(e) => json!({"ok": false, "error": e}),
                 }
