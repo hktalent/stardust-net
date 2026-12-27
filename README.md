@@ -8,6 +8,25 @@ A decentralized, anonymous, end-to-end encrypted P2P communication network. **No
 
 ---
 
+## Live demo & Docker
+
+- **Demo site:** <https://sdn.51pwn.com> — a real node running in Docker behind the project's public submodule distribution index, hosted through the `startAllSs-admin` service registry (`sdn` service, Cloudflare tunnel ingress `sdn.51pwn.com` → `127.0.0.1:9788`).
+  - Landing page: `https://sdn.51pwn.com/` (bilingual, shared site-links footer, lists available submodule builds per platform).
+  - Live web console: `https://sdn.51pwn.com/console?token=<STARDUST_DEMO_TOKEN>` (isolated demo node, demo-only token — see `deploy/demo/docker-compose.yml`).
+  - Submodule distribution API consumed by every node: `https://sdn.51pwn.com/stardust/plugins/{name}/{platform}.json` (descriptor `{name, platform, version, blake3, size, url}`) plus the library binary next to it.
+- **Run it yourself:**
+
+```bash
+docker compose -f deploy/demo/docker-compose.yml up -d --build
+# landing + distribution : http://127.0.0.1:9788/
+# web console            : http://127.0.0.1:9788/console?token=<STARDUST_DEMO_TOKEN>
+./scripts/build-demo.sh   # rebuild the image, extract linux libs, re-stage descriptors + index.json for both platforms
+```
+
+The stack is two containers sharing a network namespace: `stardust-demo-web` (Rust core + embedded console, loopback-only `127.0.0.1:9787`) and `stardust-demo-site` (nginx: landing page, `/stardust/plugins/*` distribution files, proxy for `/console` and `/api/*`). The host port is bound to `127.0.0.1:9788` and published by the Cloudflare tunnel.
+
+---
+
 ## 1. Design Highlights
 
 | Requirement | How it is done |

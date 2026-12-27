@@ -1,13 +1,13 @@
 # Stardust Net — Feature Breakdown & Verification Report
 
-Version under test: 0.8.0 (workspace release build, macOS arm64; also built/tested for the iroh P2P stack shared by Windows/Linux)
+Version under test: 0.8.0 (workspace release build, macOS x86_64; also built/tested for the iroh P2P stack shared by Windows/Linux)
 Date: 2026-12-27
 Result: **101 / 101 verification items PASS** (core 25, social 21, tunnel 13, sync 17, dedup 11, web console UI 14); `cargo test --workspace --release` **42 / 42 pass**.
 
 ## Method
 
 - Every check drives the real release binary (`stardust`) and the real plugin dylibs, not mocks.
-- The P2P modules use two fresh nodes (N1/N2, `use_relay=false`, mutually added by ticket) on loopback, with no relay server: all traffic is direct encrypted iroh QUIC; `sdn.51pwn.com` (HTTP 526) and GitHub raw (404/timeout) were unreachable from the test network, so the P2P update source and the graceful fallback were exercised against the real network conditions.
+- The P2P modules use two fresh nodes (N1/N2, `use_relay=false`, mutually added by ticket) on loopback, with no relay server: all traffic is direct encrypted iroh QUIC; `sdn.51pwn.com` (HTTP 526 before the public demo was deployed) and GitHub raw (404/timeout) were unreachable from the test network, so the P2P update source and the graceful fallback were exercised against the real network conditions.
 - The web console is verified by driving headless Chrome over CDP against a fresh node (`stardust web --listen 127.0.0.1:<port>`), asserting DOM state and screenshots.
 - A verification case is PASS only when the observable result (JSON output, peer state, file hash/inode, DOM state, exit code) matches the expected behaviour; each case records the command used and the observed evidence.
 
@@ -180,4 +180,5 @@ stardust --data-dir /tmp/sd-demo web --listen 127.0.0.1:9471 --no-open --token <
 
 - Sizes in this build: core binary ≈ 9.2 MB; submodule dylibs social ≈ 604 KB, tunnel ≈ 437 KB, sync ≈ 506 KB, dedup ≈ 391 KB; no submodule links iroh/tokio/rustls/reqwest.
 - All names, tickets, passwords and paths in this report are synthetic test values.
-- Platform scope: stage 1 is Windows/macOS/Linux on the shared Rust + iroh codebase (verified on macOS arm64 here); mobile targets are stage 2.
+- Platform scope: stage 1 is Windows/macOS/Linux on the shared Rust + iroh codebase (verified on macOS x86_64 here); mobile targets are stage 2.
+- Post-verification: `https://sdn.51pwn.com` now serves the live demo (landing page, console, and the `/stardust/plugins/{name}/{platform}.json` distribution index). A fresh node configured with only that source downloaded, verified (BLAKE3) and loaded `social`; the demo stack is `deploy/demo/docker-compose.yml`.

@@ -1,13 +1,13 @@
 # 星尘之网 — 功能细化与逐条验证报告
 
-被测版本：0.8.0（release 工作区构建，macOS arm64；Windows/Linux 共用同一套 iroh P2P 栈与核心代码）
+被测版本：0.8.0（release 工作区构建，macOS x86_64；Windows/Linux 共用同一套 iroh P2P 栈与核心代码）
 验证日期：2026-12-27
 总体结论：**101 / 101 项验证全部 PASS**（主程序 core 25、高匿社交 social 21、本地服务转发 tunnel 13、工作成果同步 sync 17、重复文件清理 dedup 11、桌面控制台界面 ui 14）；`cargo test --workspace --release` **42 / 42 通过**。
 
 ## 验证方法
 
 - 所有条目直接驱动真实 release 二进制（`stardust`）与真实子程序动态库，不使用 mock。
-- P2P 类条目使用两个全新节点（N1/N2，`use_relay=false`，通过票据互加），回环网络、无中继服务器：流量全部走直连加密 iroh QUIC；测试网络内 `sdn.51pwn.com`（HTTP 526）与 GitHub raw（404/超时）不可达，因此 P2P 更新源与三源降级回退是在真实网络条件下验证的。
+- P2P 类条目使用两个全新节点（N1/N2，`use_relay=false`，通过票据互加），回环网络、无中继服务器：流量全部走直连加密 iroh QUIC；测试网络内 `sdn.51pwn.com`（部署公开 Demo 前返回 HTTP 526）与 GitHub raw（404/超时）不可达，因此 P2P 更新源与三源降级回退是在真实网络条件下验证的。
 - 控制台界面通过 headless Chrome + CDP 驱动全新节点（`stardust web --listen 127.0.0.1:<port>`），断言 DOM 状态并截图。
 - 只有可观测结果（JSON 输出、对端状态、文件哈希/inode、DOM 状态、退出码）符合预期才算 PASS；每条记录命令与实测证据。
 
@@ -180,4 +180,5 @@ stardust --data-dir /tmp/sd-demo web --listen 127.0.0.1:9471 --no-open --token <
 
 - 体积：主程序 ≈ 9.2 MB；子程序 social ≈ 604 KB、tunnel ≈ 437 KB、sync ≈ 506 KB、dedup ≈ 391 KB；子程序均不链接 iroh/tokio/rustls/reqwest。
 - 报告中所有昵称、票据、密码、路径均为合成测试值。
-- 平台范围：第一阶段 Windows/macOS/Linux 共用同一套 Rust + iroh 代码（本次在 macOS arm64 上实测），移动端为第二阶段。
+- 平台范围：第一阶段 Windows/macOS/Linux 共用同一套 Rust + iroh 代码（本次在 macOS x86_64 上实测），移动端为第二阶段。
+- 验证后补充：`https://sdn.51pwn.com` 现已上线本项目的在线 Demo（落地页、控制台、`/stardust/plugins/{name}/{platform}.json` 分发索引）。全新节点仅配置该来源即可下载、校验（BLAKE3）并加载 `social`；演示栈见 `deploy/demo/docker-compose.yml`。

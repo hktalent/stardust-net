@@ -199,3 +199,13 @@
 4. 社交二期（有偿服务/分享）未实现。
 5. 公网模式下依赖 iroh 公共 relay / DNS 发现；纯离线无 relay 时需手动交换节点票据（`peer add`）。
 6. 同步的冲突判定基于 mtime 与哈希，不保存文件历史版本（类似 Syncthing 的最简版 + 冲突副本）。
+
+---
+
+## Public demo deployment (`deploy/demo`)
+
+- `Dockerfile` (repo root): multi-stage build — Debian bookworm + Rust (rsproxy) compiles `stardust` and the four submodule `.so` files; runtime image runs the console on loopback only.
+- `deploy/demo/docker-compose.yml`: `stardust` service (`stardust-demo-web`, data volume, `127.0.0.1:9788→8080`) + `site` service (`stardust-demo-site`, nginx sharing the `stardust` network namespace).
+- `deploy/demo/nginx.conf`: `/` → static landing page; `/stardust/*` → submodule descriptors and binaries (`stardust/plugins/{name}/{platform}.json`, `libstardust_plugin_{name}-{platform}.{so,dylib}`); `/console` and `/api/*` → the console backend; `/healthz` → liveness.
+- `scripts/build-demo.sh`: rebuilds the image, extracts linux submodule libraries, and stages descriptors + `index.json` for the host (macOS) and linux builds into `deploy/demo/site/stardust/plugins/` (git-ignored).
+- Hosting: `startAllSs-admin` service `sdn` (docker-compose, health `/healthz`, public subdomain `sdn.51pwn.com`) → Cloudflare tunnel ingress → `http://host.docker.internal:9788`.

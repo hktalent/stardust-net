@@ -8,6 +8,25 @@
 
 ---
 
+## 在线 Demo 与 Docker
+
+- **演示站点：** <https://sdn.51pwn.com> —— 一个真实运行在 Docker 中的节点，同时作为本项目的公开子程序分发索引；通过 `startAllSs-admin` 的服务配置托管（服务 `sdn`，Cloudflare 隧道 ingress `sdn.51pwn.com` → `127.0.0.1:9788`）。
+  - 落地页：`https://sdn.51pwn.com/`（中英双语、公共 site-links 浮动页脚、按平台列出可用的子程序构建）。
+  - 在线 Web 控制台：`https://sdn.51pwn.com/console?token=<STARDUST_DEMO_TOKEN>`（隔离的演示节点，令牌仅用于 Demo，见 `deploy/demo/docker-compose.yml`）。
+  - 所有节点加载子程序时查询的分发接口：`https://sdn.51pwn.com/stardust/plugins/{name}/{platform}.json`（描述符 `{name, platform, version, blake3, size, url}`）及同目录动态库。
+- **自己运行：**
+
+```bash
+docker compose -f deploy/demo/docker-compose.yml up -d --build
+# 落地页 + 分发索引 : http://127.0.0.1:9788/
+# Web 控制台         : http://127.0.0.1:9788/console?token=<STARDUST_DEMO_TOKEN>
+./scripts/build-demo.sh   # 重建镜像、提取 linux 动态库、重新生成两个平台的描述符与 index.json
+```
+
+该栈由两个共享网络命名空间的容器组成：`stardust-demo-web`（Rust 主程序 + 内嵌控制台，仅监听 `127.0.0.1:9787`）与 `stardust-demo-site`（nginx：落地页、`/stardust/plugins/*` 分发文件、反代 `/console` 与 `/api/*`）。宿主端口只绑定 `127.0.0.1:9788`，由 Cloudflare 隧道对外发布。
+
+---
+
 ## 一、设计要点
 
 | 要求 | 落地方式 |

@@ -1,0 +1,39 @@
+# Stardust Net public demo (https://sdn.51pwn.com)
+#
+#   docker compose -f deploy/demo/docker-compose.yml up -d --build
+#
+# Container names are referenced by startAllSs-admin (service key `sdn`).
+name: stardust-demo
+
+services:
+  stardust:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: runtime
+    image: stardust-net-demo:local
+    container_name: stardust-demo-web
+    restart: unless-stopped
+    environment:
+      STARDUST_DATA_DIR: /data
+      # Demo-only console token (this node holds no real identity or data).
+      STARDUST_DEMO_TOKEN: "${STARDUST_DEMO_TOKEN:-sd-demo-7f3a9c1e5b2d4a60}"
+    volumes:
+      - stardust-demo-data:/data
+    # nginx (service `site`) shares this network namespace and listens on 8080.
+    ports:
+      - "127.0.0.1:9788:8080"
+
+  site:
+    image: nginx:1.27
+    container_name: stardust-demo-site
+    restart: unless-stopped
+    depends_on:
+      - stardust
+    network_mode: "service:stardust"
+    volumes:
+      - ./site:/usr/share/nginx/html:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+volumes:
+  stardust-demo-data:

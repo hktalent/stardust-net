@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stardust Net · 星尘之网 — Decentralized P2P Workspace</title>
+<meta name="description" content="Stardust Net — decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust + iroh. Live demo of the web console and submodule distribution index.">
+<style>
+:root{
+  --bg:#0b0d17;--panel:#121627;--panel2:#171c31;--line:#232a45;--text:#e8ebf7;--muted:#8b93b0;
+  --accent:#7c6cff;--accent2:#22d3a6;--danger:#ff6b7a;--radius:14px;--footer-h:44px;--header-h:56px;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:radial-gradient(1200px 600px at 80% -10%,rgba(124,108,255,.18),transparent 60%),
+             radial-gradient(900px 500px at -10% 30%,rgba(34,211,166,.10),transparent 60%),var(--bg);
+  color:var(--text);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  min-height:100vh;padding-bottom:calc(var(--footer-h) + 20px);
+}
+a{color:#b7a8ff;text-decoration:none}
+a:hover{text-decoration:underline}
+header.topbar{
+  position:fixed;top:0;left:0;right:0;height:var(--header-h);z-index:60;
+  display:flex;align-items:center;gap:14px;padding:0 22px;
+  background:rgba(11,13,23,.82);backdrop-filter:blur(10px);border-bottom:1px solid var(--line);
+}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.3px}
+.logo{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;font-size:16px;
+  background:linear-gradient(135deg,#7c6cff,#22d3a6);color:#0b0d17;box-shadow:0 6px 18px rgba(124,108,255,.35)}
+.brand small{font-weight:500;color:var(--muted);margin-left:4px}
+.spacer{flex:1}
+.btn{
+  display:inline-flex;align-items:center;gap:8px;padding:9px 16px;border-radius:10px;cursor:pointer;
+  border:1px solid var(--line);background:var(--panel);color:var(--text);font-size:14px;font-weight:600;
+  transition:.15s;text-decoration:none!important;
+}
+.btn:hover{border-color:#3a4675;background:var(--panel2)}
+.btn.primary{background:linear-gradient(135deg,#7c6cff,#5b4bff);border-color:transparent;color:#fff;box-shadow:0 8px 26px rgba(124,108,255,.35)}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.small{padding:5px 10px;font-size:12px;border-radius:8px}
+main{max-width:1120px;margin:0 auto;padding:calc(var(--header-h) + 42px) 22px 40px}
+.hero{text-align:center;padding:26px 0 10px}
+.hero .kicker{display:inline-block;font-size:12px;letter-spacing:1.4px;text-transform:uppercase;color:var(--accent2);
+  border:1px solid rgba(34,211,166,.35);background:rgba(34,211,166,.08);padding:4px 12px;border-radius:999px;margin-bottom:16px}
+.hero h1{font-size:46px;line-height:1.12;margin:0 0 8px;letter-spacing:-.5px}
+.hero h1 span{background:linear-gradient(120deg,#a99bff,#22d3a6);-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero .sub{color:#aeb6d6;font-size:17px;max-width:760px;margin:12px auto 0}
+.hero .cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin:26px 0 6px}
+.token-note{color:var(--muted);font-size:12.5px;margin-top:8px}
+.token-note code{background:var(--panel);border:1px solid var(--line);padding:1px 6px;border-radius:6px;color:#cfd4ee}
+section{margin-top:44px}
+h2{font-size:22px;margin:0 0 6px;display:flex;align-items:center;gap:10px}
+h2 .dot{width:8px;height:8px;border-radius:50%;background:var(--accent2);box-shadow:0 0 12px rgba(34,211,166,.8)}
+.lead{color:var(--muted);margin:0 0 18px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.card{background:linear-gradient(180deg,rgba(124,108,255,.07),rgba(124,108,255,0)),var(--panel);
+  border:1px solid var(--line);border-radius:var(--radius);padding:18px 18px 16px}
+.card h3{margin:0 0 6px;font-size:16px;display:flex;align-items:center;gap:8px}
+.card p{margin:0;color:#a7aecb;font-size:13.5px}
+.card .tag{display:inline-block;margin-top:10px;font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:2px 7px;background:var(--bg)}
+.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel)}
+table{border-collapse:collapse;width:100%;font-size:13.5px}
+th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--muted);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.6px;background:rgba(255,255,255,.02)}
+tr:last-child td{border-bottom:none}
+code.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#c9cff0}
+.pill{display:inline-block;font-size:11.5px;padding:2px 8px;border-radius:999px;border:1px solid rgba(34,211,166,.35);background:rgba(34,211,166,.08);color:#7cf0d0}
+.pill.purple{border-color:rgba(124,108,255,.4);background:rgba(124,108,255,.1);color:#c3b8ff}
+pre{background:#0d1020;border:1px solid var(--line);border-radius:12px;padding:14px 16px;overflow:auto;font-size:12.5px;line-height:1.6;color:#cdd3f0;margin:12px 0 0}
+.muted{color:var(--muted)}
+.kv{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:14px}
+.kv .card{padding:14px}
+.kv b{display:block;font-size:20px;color:#fff;margin-bottom:2px}
+.kv span{font-size:12px;color:var(--muted)}
+/* shared site-links footer: always visible, fixed to the bottom */
+footer.app-footer{position:fixed;left:0;right:0;bottom:0;z-index:80;display:flex;align-items:center;gap:12px;padding:0 16px;min-height:40px;flex-wrap:wrap;
+  background:rgba(11,13,23,.92);backdrop-filter:blur(10px);border-top:1px solid var(--line);font-size:12.5px}
+footer.app-footer .foot-links{display:flex;flex-wrap:wrap;align-items:center;gap:2px 2px;flex:1;min-width:0;padding:6px 0}
+footer.app-footer .foot-extras{display:flex;align-items:center;gap:4px;padding:6px 0}
+footer.app-footer a{color:var(--muted);text-decoration:none;padding:2px 7px;border-radius:6px;white-space:nowrap;transition:.15s}
+footer.app-footer a:hover{color:#fff;background:rgba(124,108,255,.22)}
+footer.app-footer .foot-extras a{color:#b7a8ff}
+/* about fallback modal (used by the shared footer) */
+.mask{position:fixed;inset:0;z-index:90;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:20px}
+.detail-panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;max-width:620px;width:100%;padding:18px 20px;box-shadow:0 20px 60px rgba(0,0,0,.5)}
+.detail-head{display:flex;align-items:center;justify-content:space-between;font-weight:700;margin-bottom:8px}
+.detail-panel p{color:#b8bed8;font-size:13.5px}
+@media (max-width:820px){
+  .grid,.kv{grid-template-columns:1fr}
+  .hero h1{font-size:34px}
+  header.topbar{padding:0 14px}
+  main{padding-top:calc(var(--header-h) + 24px)}
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><div class="logo">✦</div><span>Stardust Net</span><small data-i18n="brandSub">星尘之网</small></div>
+  <div class="spacer"></div>
+  <a class="btn small" href="https://github.com/hktalent/stardust-net" target="_blank" rel="noopener noreferrer">GitHub</a>
+  <button class="btn small" id="langBtn" type="button">中文</button>
+</header>
+
+<main>
+  <section class="hero">
+    <span class="kicker" data-i18n="kicker">Live demo · decentralized · no server</span>
+    <h1><span data-i18n="heroA">Stardust Net</span> <span class="muted" style="-webkit-text-fill-color:var(--muted);color:var(--muted)" data-i18n="heroB">星尘之网</span></h1>
+    <p class="sub" data-i18n="heroSub">A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat &amp; file transfer, LAN service tunneling, Syncthing-style folder sync and duplicate cleanup, all as pluggable submodules.</p>
+    <div class="cta">
+      <a class="btn primary" id="consoleLink" href="/console?token=sd-demo-7f3a9c1e5b2d4a60" target="_blank" rel="noopener">▶ <span data-i18n="openConsole">Open the live console demo</span></a>
+      <a class="btn" href="#distribution" data-i18n="viewDist">Submodule distribution index</a>
+      <a class="btn" href="https://github.com/hktalent/stardust-net" target="_blank" rel="noopener noreferrer" data-i18n="viewSource">Source code</a>
+    </div>
+    <div class="token-note"><span data-i18n="tokenNote">The console token is already in the link above (demo node only, isolated in Docker). Endpoint:</span> <code>https://sdn.51pwn.com/console?token=…</code></div>
+  </section>
+
+  <section>
+    <h2><span class="dot"></span><span data-i18n="modTitle">Four submodules, one core</span></h2>
+    <p class="lead" data-i18n="modLead">The core owns networking, encryption, storage, policy and the plugin host. Submodules are cdylib libraries that cannot run on their own — they are downloaded/updated from sdn · GitHub · P2P peers when you click “Load”, and ship their own UI.</p>
+    <div class="grid">
+      <div class="card">
+        <h3>💬 <span data-i18n="m1t">Anonymous Social</span></h3>
+        <p data-i18n="m1d">Random nickname and gender, public or anonymous channels, discovery rules, inline images/voice/video, drag-and-drop &amp; paste file sending, per-message auto-delete countdown, one-click clear. Channel self-destructs when every member is offline.</p>
+        <span class="tag">social</span>
+      </div>
+      <div class="card">
+        <h3>⇄ <span data-i18n="m2t">Local Service Tunnel</span></h3>
+        <p data-i18n="m2d">Expose a LAN web, SSH, RDP or database service as a name.number (txxx://) address. Public or private broadcast; any peer can discover and open it, traffic is relayed end-to-end encrypted over P2P.</p>
+        <span class="tag">tunnel</span>
+      </div>
+      <div class="card">
+        <h3>⟳ <span data-i18n="m3t">Work Sync</span></h3>
+        <p data-i18n="m3d">Syncthing-class folder sync between home and office machines. Password-derived topic (never stored), ignore rules, tombstones, conflict copies, pause/resume, large files over iroh blobs, event stream.</p>
+        <span class="tag">sync</span>
+      </div>
+      <div class="card">
+        <h3>✦ <span data-i18n="m4t">Duplicate Cleanup</span></h3>
+        <p data-i18n="m4d">Dry-run by default. Identical files keep one real copy and the rest become hard links; zero-byte, temp/backup files and broken symlinks go to trash. Hashes only size-colliding groups; re-runs are idempotent.</p>
+        <span class="tag">dedup</span>
+      </div>
+    </div>
+  </section>
+
+  <section id="distribution">
+    <h2><span class="dot"></span><span data-i18n="distTitle">Submodule distribution (SDN)</span></h2>
+    <p class="lead" data-i18n="distLead">The core checks this index when a submodule is loaded: <code class="mono">https://sdn.51pwn.com/stardust/plugins/{name}/{platform}.json</code>, in parallel with GitHub Releases and P2P peers. Highest version wins; the download is verified by BLAKE3 before install.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th data-i18n="thPlugin">Submodule</th><th data-i18n="thPlatform">Platform</th><th data-i18n="thVersion">Version</th>
+          <th data-i18n="thSize">Size</th><th>BLAKE3</th><th data-i18n="thBin">Library</th><th data-i18n="thDesc">Descriptor</th>
+        </tr></thead>
+        <tbody id="distBody"><tr><td colspan="7" class="muted" data-i18n="loading">Loading distribution index…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="kv" id="kv"></div>
+  </section>
+
+  <section>
+    <h2><span class="dot"></span><span data-i18n="runTitle">Run it yourself with Docker</span></h2>
+    <p class="lead" data-i18n="runLead">The whole demo (node + console + this landing page + distribution index) is a two-container compose stack using the repository’s Dockerfile.</p>
+<pre>docker compose -f deploy/demo/docker-compose.yml up -d --build
+# landing + distribution : http://127.0.0.1:9788/
+# live web console       : http://127.0.0.1:9788/console?token=&lt;STARDUST_DEMO_TOKEN&gt;
+
+# or build a node directly
+docker build -t stardust-net:local .
+docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
+  </section>
+</main>
+
+<footer class="app-footer"></footer>
+<script src="/footer.js"></script>
+<script>
+(function(){
+  var TOKEN = 'sd-demo-7f3a9c1e5b2d4a60';
+  var I18N = {
+    en: {
+      brandSub:'Stardust Net', kicker:'Live demo · decentralized · no server', heroA:'Stardust Net', heroB:'星尘之网',
+      heroSub:'A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat & file transfer, LAN service tunneling, Syncthing-style folder sync and duplicate cleanup, all as pluggable submodules.',
+      openConsole:'Open the live console demo', viewDist:'Submodule distribution index', viewSource:'Source code',
+      tokenNote:'The console token is already in the link above (demo node only, isolated in Docker). Endpoint:',
+      modTitle:'Four submodules, one core',
+      modLead:'The core owns networking, encryption, storage, policy and the plugin host. Submodules are cdylib libraries that cannot run on their own — they are downloaded/updated from sdn · GitHub · P2P peers when you click “Load”, and ship their own UI.',
+      m1t:'Anonymous Social', m1d:'Random nickname and gender, public or anonymous channels, discovery rules, inline images/voice/video, drag-and-drop & paste file sending, per-message auto-delete countdown, one-click clear. Channel self-destructs when every member is offline.',
+      m2t:'Local Service Tunnel', m2d:'Expose a LAN web, SSH, RDP or database service as a name.number (txxx://) address. Public or private broadcast; any peer can discover and open it, traffic is relayed end-to-end encrypted over P2P.',
+      m3t:'Work Sync', m3d:'Syncthing-class folder sync between home and office machines. Password-derived topic (never stored), ignore rules, tombstones, conflict copies, pause/resume, large files over iroh blobs, event stream.',
+      m4t:'Duplicate Cleanup', m4d:'Dry-run by default. Identical files keep one real copy and the rest become hard links; zero-byte, temp/backup files and broken symlinks go to trash. Hashes only size-colliding groups; re-runs are idempotent.',
+      distTitle:'Submodule distribution (SDN)',
+      distLead:'The core checks this index when a submodule is loaded: https://sdn.51pwn.com/stardust/plugins/{name}/{platform}.json, in parallel with GitHub Releases and P2P peers. Highest version wins; the download is verified by BLAKE3 before install.',
+      thPlugin:'Submodule', thPlatform:'Platform', thVersion:'Version', thSize:'Size', thBin:'Library', thDesc:'Descriptor', loading:'Loading distribution index…',
+      runTitle:'Run it yourself with Docker',
+      runLead:'The whole demo (node + console + this landing page + distribution index) is a two-container compose stack using the repository’s Dockerfile.',
+      noData:'Distribution index is empty — run scripts/build-demo.sh to publish builds.'
+    },
+    zh: {
+      brandSub:'星尘之网', kicker:'在线演示 · 去中心化 · 无服务器', heroA:'星尘之网', heroB:'Stardust Net',
+      heroSub:'用 Rust + iroh（QUIC）打造的去中心化、高匿名、端到端加密 P2P 工作台。无需注册、没有中心服务器——高匿名聊天与文件传输、本地服务映射转发、类 Syncthing 的工作目录同步、重复文件清理，全部以可插拔子程序提供。',
+      openConsole:'打开在线控制台 Demo', viewDist:'子程序分发索引', viewSource:'源代码',
+      tokenNote:'令牌已包含在上方链接中（仅演示节点，隔离运行于 Docker）。地址：',
+      modTitle:'一个主程序，四个子程序',
+      modLead:'主程序负责网络、加密、存储、策略与插件宿主；子程序是 cdylib 动态库，不能独立运行——点击“加载”时才从 sdn · GitHub · P2P 节点检查并获取最新版本，且各自携带界面。',
+      m1t:'高匿名社交', m1d:'随机昵称与性别、公开或匿名频道、发现规则、图片/语音/视频内联播放、拖放与粘贴发送文件、按条自动删除倒计时、一键清空；所有其他成员下线后频道自动销毁。',
+      m2t:'本地服务转发', m2d:'把内网 Web、SSH、远程桌面、数据库映射为 名称.数字（txxx://）地址，公开或私有广播；任意节点可发现并打开，流量经加密 P2P 端到端转发。',
+      m3t:'工作成果同步', m3d:'家庭与公司电脑之间类 Syncthing 的目录同步：密码派生 topic（不落盘）、忽略规则、删除墓碑、冲突副本、暂停恢复、大文件分块传输、事件订阅。',
+      m4t:'重复文件清理', m4d:'默认演练不改文件。相同内容保留一份真身，其余变硬链接；0 字节、临时/备份文件与失效符号链接进回收站；仅对大小重复组按需哈希；重复执行幂等。',
+      distTitle:'子程序分发（SDN）',
+      distLead:'主程序在加载子程序时并发查询本索引：https://sdn.51pwn.com/stardust/plugins/{name}/{platform}.json、GitHub Releases 与 P2P 节点；版本高者胜出，下载后校验 BLAKE3 再安装。',
+      thPlugin:'子程序', thPlatform:'平台', thVersion:'版本', thSize:'体积', thBin:'动态库', thDesc:'描述符', loading:'正在加载分发索引…',
+      runTitle:'用 Docker 自行运行',
+      runLead:'整个演示（节点 + 控制台 + 本落地页 + 分发索引）是基于仓库 Dockerfile 的双容器 compose 栈。',
+      noData:'分发索引为空——请运行 scripts/build-demo.sh 发布构建产物。'
+    }
+  };
+  var savedLang = localStorage.getItem('sdn.lang');
+  var lang = savedLang || ((navigator.language || '').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en');
+  if (!I18N[lang]) lang = 'en';
+  function applyLang(){
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    document.title = lang === 'zh' ? '星尘之网 Stardust Net — 去中心化加密 P2P 工作台（在线 Demo）' : 'Stardust Net — Decentralized Encrypted P2P Workspace (Live Demo)';
+    document.querySelectorAll('[data-i18n]').forEach(function(el){
+      var k = el.getAttribute('data-i18n'); if (I18N[lang][k]) el.textContent = I18N[lang][k];
+    });
+    document.getElementById('langBtn').textContent = lang === 'zh' ? 'EN' : '中文';
+    document.getElementById('consoleLink').setAttribute('href', '/console?token=' + encodeURIComponent(TOKEN));
+    renderDist();
+  }
+  document.getElementById('langBtn').addEventListener('click', function(){
+    lang = lang === 'zh' ? 'en' : 'zh'; localStorage.setItem('sdn.lang', lang); applyLang();
+  });
+
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  function fmtSize(n){ n = Number(n)||0; var u=['B','KB','MB','GB'], i=0; while(n>=1024 && i<u.length-1){ n/=1024; i++; } return (i? n.toFixed(1):n)+' '+u[i]; }
+  var distData = null;
+  function renderDist(){
+    if (!distData) return;
+    var body = document.getElementById('distBody');
+    var rows = distData.rows || [];
+    if (!rows.length){ body.innerHTML = '<tr><td colspan="7" class="muted">' + esc(I18N[lang].noData) + '</td></tr>'; return; }
+    body.innerHTML = rows.map(function(r){
+      return '<tr><td><span class="pill purple">' + esc(r.name) + '</span></td><td><code class="mono">' + esc(r.platform) + '</code></td>' +
+        '<td>' + esc(r.version) + '</td><td>' + fmtSize(r.size) + '</td><td><code class="mono" title="' + esc(r.blake3) + '">' + esc(String(r.blake3).slice(0,16)) + '…</code></td>' +
+        '<td><a href="' + esc(r.url) + '" target="_blank" rel="noopener">' + esc(r.file) + '</a></td>' +
+        '<td><a href="/stardust/plugins/' + esc(r.name) + '/' + esc(r.platform) + '.json" target="_blank" rel="noopener">' + esc(r.platform) + '.json</a></td></tr>';
+    }).join('');
+  }
+  function loadDist(){
+    fetch('/stardust/plugins/index.json', {cache:'no-store'}).then(function(r){ return r.ok ? r.json() : null; }).then(function(d){
+      distData = d || null;
+      var kv = document.getElementById('kv');
+      if (d && kv){
+        kv.innerHTML = '<div class="card"><b>' + (d.plugins||[]).length + '</b><span>submodules</span></div>' +
+          '<div class="card"><b>' + (d.platforms||[]).length + '</b><span>platform builds</span></div>' +
+          '<div class="card"><b>' + esc(d.updated || '—') + '</b><span>index updated</span></div>';
+      }
+      renderDist();
+    }).catch(function(){ renderDist(); });
+  }
+  applyLang(); loadDist();
+})();
+</script>
+</body>
+</html>

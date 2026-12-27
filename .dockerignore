@@ -1,0 +1,8 @@
+.git
+.gitignore
+target
+deploy/demo/site/stardust
+deploy/demo/site/.DS_Store
+**/.DS_Store
+**/*.log
+docs
