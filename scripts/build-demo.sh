@@ -21,7 +21,7 @@ cd "$ROOT"
 SITE="$ROOT/deploy/demo/site/stardust/plugins"
 VERSION="0.1.0"
 PUBLIC_BASE="https://sdn.51pwn.com/stardust/plugins"
-PLUGINS=(social tunnel sync dedup)
+PLUGINS=(social tunnel sync dedup rcm mplay)
 
 hash_file() {
   if command -v b3sum >/dev/null 2>&1; then
@@ -74,7 +74,7 @@ JSON
 }
 
 echo "[1/4] host build of submodules"
-cargo build --release -p stardust-plugin-social -p stardust-plugin-tunnel -p stardust-plugin-sync -p stardust-plugin-dedup >/dev/null
+cargo build --release -p stardust-plugin-social -p stardust-plugin-tunnel -p stardust-plugin-sync -p stardust-plugin-dedup -p stardust-plugin-rcm -p stardust-plugin-mplay >/dev/null
 
 echo "[2/4] docker build of the demo image"
 docker compose -f deploy/demo/docker-compose.yml build stardust

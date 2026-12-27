@@ -1,6 +1,6 @@
 # 星尘之网 — 深度设计审查
 
-> English version: [DESIGN_REVIEW.md](DESIGN_REVIEW.md) · 范围：主程序（`stardust`）、子模块（`social / tunnel / sync / dedup / rcm`）、命令行 / 桌面版（Windows / macOS / Linux）/ Docker 局域网版 / Web 入口 `https://sdn.51pwn.com/` 的联动、同步更新与交付。
+> English version: [DESIGN_REVIEW.md](DESIGN_REVIEW.md) · 范围：主程序（`stardust`）、子模块（`social / tunnel / sync / dedup / rcm / mplay`）、命令行 / 桌面版（Windows / macOS / Linux）/ Docker 局域网版 / Web 入口 `https://sdn.51pwn.com/` 的联动、同步更新与交付。
 
 状态标记：**[已实现]** 已落地并验证 · **[本轮]** 本轮实现 · **[待办]** 已设计未实现。
 
@@ -104,6 +104,7 @@
 | **tunnel** | 每个服务的鉴权（口令/共享令牌）、可选 TLS 终止、RDP 配置提示、单隧道限速、滥用上报；新映射默认“私有”。 | 用流效果 `stream_open/write/close` + `proto` 标签；桌面版注册 `txxx://` 协议处理；控制台 Net 视图展示活动隧道。 |
 | **sync** | 版本历史（保留最近 N 个版本为 blob）、`.stardustignore`、限速、冲突界面、按目录暂停、口令 KDF 升级（Argon2id）与按设备密钥。 | 复用 blob store（内容寻址天然去重）；用 `eff_notify("sync", …)` 推进度；遵守策略白名单与存储配额。 |
 | **dedup** | 定时扫描、回收站保留策略（天数/大小）、先预览后硬链接、系统目录排除、跨平台重解析点/符号链接安全提示。 | 纯本地子模块（CLI 可离线直接执行，是“可选本地模块”的参考实现）；扫描报告经 `call dedup …` 暴露给控制台。 |
+| **mplay**（新增） | 以按需加载子模块内嵌 mplay 自托管媒体库（默认 `http://127.0.0.1:8737`）；下一步：校验下载 mplay 二进制、经 `tunnel` 访问时可选认证头。 |
 | **rcm**（新增） | 内置固定版本的 RCM 服务端二进制下载（校验和验证，或 docker run 助手）；经 `tunnel` 转发时可选认证头；深链 `stardust rcm open <conn-id>`；按用户的 endpoint 白名单策略。 | 按需模块：以可配置 `http(s)` 地址渲染 iframe，`endpoint` 存宿主 KV，严格校验 URL scheme；与所有模块共用 GitHub 清单加载；卸载后标签页彻底消失。 |
 
 **子模块开发通用规范**见双语指南 [PLUGIN_DEV_GUIDE.zh-CN.md](PLUGIN_DEV_GUIDE.zh-CN.md) / [PLUGIN_DEV_GUIDE.md](PLUGIN_DEV_GUIDE.md)。铁律：只写状态机（不引运行时）、校验所有输入、遵守策略、使用宿主 topic/效果指令、中英文案齐全、界面包自包含且作用域隔离。

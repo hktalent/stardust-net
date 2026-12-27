@@ -394,6 +394,7 @@ const I18N = {
   "plugin.sync.desc": "工作成果同步：类 Syncthing 的多设备目录同步，密码派生加密频道，冲突保留副本。",
   "plugin.dedup.desc": "重复文件清理：相同文件只留一个真身，其余硬链接；空文件与临时文件进回收站（本地执行）。",
   "plugin.rcm.desc": "Remote Connect Manager：在控制台内嵌 SSH/VNC/RDP/Telnet 连接管理台（连接卡片、历史截图、Netcat 等），按需加载。",
+  "plugin.mplay.desc": "mplay 媒体库：自托管音视频媒体库与播放器（歌词字幕、DLNA / OpenSubsonic、多用户、P2P 曲库共享），在控制台内嵌，按需加载。",
   "plugin.third.desc": "第三方子模块",
   "toast.ticketCopied": "票据已复制",
   "toast.copied": "已复制",
@@ -598,6 +599,7 @@ const I18N = {
   "plugin.sync.desc": "Work sync: Syncthing-style multi-device folder sync, encrypted topic derived from a password, conflicts kept as copies.",
   "plugin.dedup.desc": "Duplicate cleanup: keep one real copy and hard-link the rest; empty and temp files go to trash (runs locally).",
   "plugin.rcm.desc": "Remote Connect Manager: SSH/VNC/RDP/Telnet connection console (connection cards, screenshot history, Netcat…) embedded in the console, loaded on demand.",
+  "plugin.mplay.desc": "mplay media library: self-hosted audio/video library and player (lyrics & subtitles, DLNA / OpenSubsonic, multi-user, P2P library sharing), embedded in the console, loaded on demand.",
   "plugin.third.desc": "Third-party submodule",
   "toast.ticketCopied": "Ticket copied",
   "toast.copied": "Copied",
@@ -966,13 +968,17 @@ const pluginMeta = {
   tunnel:{icon:'⇄', color:'#35d0e0'},
   sync:{icon:'⟳', color:'#3ddc97'},
   dedup:{icon:'✦', color:'#ffb454'},
-  rcm:{icon:'🖥️', color:'#ff7ab6'}
+  rcm:{icon:'🖥️', color:'#ff7ab6'},
+  mplay:{icon:'🎵', color:'#4ad6a5'}
 };
 function renderPlugins(){
   const box = $('plugin-cards');
   box.innerHTML = state.plugins.map(p => {
     const meta = pluginMeta[p.name] || {icon:'🧩', color:'#8b96b0'};
-    const desc = pluginMeta[p.name] ? t('plugin.' + p.name + '.desc') : t('plugin.third.desc');
+    // 子模块元数据（p.meta）自带介绍/描述属性，优先展示；旧插件回退到 i18n / 通用第三方描述
+    const langKey = (state.lang === 'en') ? 'en' : 'zh';
+    const desc = (p.meta && p.meta.description && (p.meta.description[langKey] || p.meta.description.zh))
+      || (pluginMeta[p.name] ? t('plugin.' + p.name + '.desc') : t('plugin.third.desc'));
     let badge = '';
     if (p.loaded) badge = `<span class="badge g">${t('plugin.running')}</span>`;
     else if (!p.installed) badge = p.available
@@ -1101,7 +1107,7 @@ function restartEvents(){
 
 /* plugin UI modules (served by the plugins themselves) are loaded at runtime */
 /* ---------------- 策略库 ---------------- */
-const PLUGINS_ALL = ['social','tunnel','sync','dedup'];
+const PLUGINS_ALL = ['social','tunnel','sync','dedup','rcm','mplay'];
 async function loadPolicy(){
   const out = await ipc({cmd:'policy_show'});
   state.policy = out;

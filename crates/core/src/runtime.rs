@@ -47,6 +47,92 @@ pub fn addr_to_ticket(addr: &EndpointAddr) -> String {
     iroh_tickets::endpoint::EndpointTicket::new(addr.clone()).to_string()
 }
 
+/// 内置子模块目录（按需加载，默认全部不加载）。
+pub const BUILTIN_PLUGINS: [&str; 6] = ["social", "tunnel", "sync", "dedup", "rcm", "mplay"];
+
+/// 内置子模块的元数据定义。每个子模块**至少**包含介绍/描述属性：
+/// `name` / `title{zh,en}` / `description{zh,en}` / `icon` / `category` / `version` / `upstream` / `tags` / `default_loaded`。
+/// 控制台卡片、`stardust plugin list`、以及各子模块的 `meta` 命令返回同一份描述。
+pub fn builtin_meta(name: &str) -> Option<Value> {
+    let v = match name {
+        "social" => json!({
+            "name": "social",
+            "title": {"zh": "高匿社交", "en": "Anonymous Social"},
+            "description": {
+                "zh": "高匿名社交：公开/匿名频道聊天，图片、视频、文件 P2P 传输，发现规则、头像，消息定时自动删除。",
+                "en": "Anonymous social: public/anonymous channels, P2P text, image, video and file transfer, discovery rules, avatars, timed message auto-delete."
+            },
+            "icon": "💬", "category": "social", "version": env!("CARGO_PKG_VERSION"),
+            "upstream": "https://github.com/hktalent/stardust-net",
+            "tags": ["chat", "p2p", "social", "channels"], "default_loaded": false, "local_only": false,
+            "needs_external_service": false,
+        }),
+        "tunnel" => json!({
+            "name": "tunnel",
+            "title": {"zh": "本地服务转发", "en": "Local Service Tunnel"},
+            "description": {
+                "zh": "P2P 反向/正向代理：把内网 Web/SSH/远程桌面/数据库服务映射为 txxx://名.数字，任何对等节点可访问。",
+                "en": "P2P reverse/forward proxy: map LAN web/SSH/RDP/database services to txxx://name.number, reachable by any peer."
+            },
+            "icon": "⇄", "category": "network", "version": env!("CARGO_PKG_VERSION"),
+            "upstream": "https://github.com/hktalent/stardust-net",
+            "tags": ["tunnel", "proxy", "ssh", "web", "rdp"], "default_loaded": false, "local_only": false,
+            "needs_external_service": false,
+        }),
+        "sync" => json!({
+            "name": "sync",
+            "title": {"zh": "工作成果同步", "en": "Work Sync"},
+            "description": {
+                "zh": "类 Syncthing 的多设备目录同步：公司/家里工作目录自动双向同步，口令派生加密频道，冲突保留副本。",
+                "en": "Syncthing-style multi-device folder sync: bidirectional work-directory sync between office and home, password-derived encrypted topic, conflicts kept as copies."
+            },
+            "icon": "⟳", "category": "sync", "version": env!("CARGO_PKG_VERSION"),
+            "upstream": "https://github.com/hktalent/stardust-net",
+            "tags": ["sync", "files", "folders", "backup"], "default_loaded": false, "local_only": false,
+            "needs_external_service": false,
+        }),
+        "dedup" => json!({
+            "name": "dedup",
+            "title": {"zh": "重复文件清理", "en": "Duplicate Cleanup"},
+            "description": {
+                "zh": "重复文件清理：相同文件只留一个真身、其余硬链接；0 字节文件与临时文件移入回收站（纯本地执行）。",
+                "en": "Duplicate cleanup: keep one real copy and hard-link the rest; zero-byte and temp files go to trash (runs locally)."
+            },
+            "icon": "✦", "category": "storage", "version": env!("CARGO_PKG_VERSION"),
+            "upstream": "https://github.com/hktalent/stardust-net",
+            "tags": ["dedup", "hardlink", "cleanup", "local"], "default_loaded": false, "local_only": true,
+            "needs_external_service": false,
+        }),
+        "rcm" => json!({
+            "name": "rcm",
+            "title": {"zh": "远程连接管理（RCM）", "en": "Remote Connect Manager"},
+            "description": {
+                "zh": "Remote Connect Manager 连接管理台：SSH / VNC / RDP / Telnet 连接卡片、历史截图幻灯、Web Netcat 与在线工具集，在控制台内嵌并可配置 RCM 地址。",
+                "en": "Remote Connect Manager console: SSH / VNC / RDP / Telnet connection cards, screenshot history slideshow, Web Netcat and online tools, embedded in the console with a configurable RCM endpoint."
+            },
+            "icon": "🖥️", "category": "remote-access", "version": env!("CARGO_PKG_VERSION"),
+            "upstream": "https://github.com/hktalent/remote-connect-manager",
+            "tags": ["ssh", "vnc", "rdp", "telnet", "remote", "console"], "default_loaded": false, "local_only": false,
+            "needs_external_service": true, "default_endpoint": "http://127.0.0.1:8088",
+        }),
+        "mplay" => json!({
+            "name": "mplay",
+            "title": {"zh": "mplay 媒体库", "en": "mplay Media Library"},
+            "description": {
+                "zh": "自托管音视频媒体库与播放器：扫描本地曲库、歌词与字幕匹配、DLNA / OpenSubsonic、多用户、P2P 曲库共享。",
+                "en": "Self-hosted audio/video media library and player: library scanning, lyrics/subtitles, DLNA / OpenSubsonic, multi-user, P2P library sharing."
+            },
+            "icon": "🎵", "category": "media", "version": env!("CARGO_PKG_VERSION"),
+            "upstream": "https://github.com/hktalent/mplay",
+            "homepage": "https://m.51pwn.com/",
+            "tags": ["media", "music", "video", "player", "dlna", "subsonic", "self-hosted"], "default_loaded": false, "local_only": false,
+            "needs_external_service": true, "default_endpoint": "http://127.0.0.1:8737",
+        }),
+        _ => return None,
+    };
+    Some(v)
+}
+
 #[derive(Clone)]
 pub struct AppProtocol {
     shared: Arc<Shared>,
@@ -334,7 +420,7 @@ impl RuntimeHandle {
                     .unwrap_or_default();
                 let pol = self.shared.policy.snapshot();
                 // 内置子模块目录：未安装也会列出，点击「加载」时按需从 GitHub 校验清单 / sdn / P2P 获取
-                let builtin = ["social", "tunnel", "sync", "dedup", "rcm"];
+                let builtin = BUILTIN_PLUGINS;
                 let mut names: Vec<String> = builtin.iter().map(|s| s.to_string()).collect();
                 if let Some(obj) = manifest.get("plugins").and_then(Value::as_object) {
                     for k in obj.keys() {
@@ -361,6 +447,13 @@ impl RuntimeHandle {
                             "lib": lib.map(|p| p.to_string_lossy().to_string()),
                             "manifest": manifest.pointer(&format!("/plugins/{n}")).cloned().unwrap_or(Value::Null),
                             "local_only": n == "dedup",
+                            // 模块定义元数据：每个子模块至少包含介绍/描述属性（title/description/icon/upstream/tags…）
+                            "meta": builtin_meta(n).unwrap_or_else(|| json!({
+                                "name": n,
+                                "title": {"zh": n, "en": n},
+                                "description": {"zh": "第三方子模块", "en": "Third-party submodule"},
+                                "icon": "🧩", "category": "third-party", "default_loaded": false,
+                            })),
                         })
                     })
                     .collect();
@@ -1033,4 +1126,44 @@ async fn handle_discovery_hello(shared: &Arc<Shared>, hub: &Arc<GossipHub>, from
 /// 日志：带 UTC 时间戳写到 stderr（守护进程模式下被重定向到 daemon.log）。
 pub fn log_line(level: &str, msg: &str) {
     eprintln!("[{}] [{}] {}", fmt_ts(now_ms()), level, msg);
+}
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+
+    /// 每个内置子模块的定义都必须至少包含介绍/描述属性，且默认不加载。
+    #[test]
+    fn every_builtin_plugin_has_descriptive_meta() {
+        assert_eq!(BUILTIN_PLUGINS.len(), 6);
+        assert!(BUILTIN_PLUGINS.contains(&"rcm") && BUILTIN_PLUGINS.contains(&"mplay"));
+        for name in BUILTIN_PLUGINS {
+            let m = builtin_meta(name).unwrap_or_else(|| panic!("missing meta for {name}"));
+            assert_eq!(m["name"], name);
+            for lang in ["zh", "en"] {
+                assert!(!m["title"][lang].as_str().unwrap_or("").is_empty(), "{name} title.{lang}");
+                assert!(m["description"][lang].as_str().unwrap_or("").len() >= 12, "{name} description.{lang}");
+            }
+            assert!(!m["icon"].as_str().unwrap_or("").is_empty(), "{name} icon");
+            assert!(!m["category"].as_str().unwrap_or("").is_empty(), "{name} category");
+            assert!(!m["version"].as_str().unwrap_or("").is_empty(), "{name} version");
+            assert!(m["upstream"].as_str().unwrap_or("").starts_with("https://github.com/"), "{name} upstream");
+            assert!(m["tags"].as_array().map(|a| !a.is_empty()).unwrap_or(false), "{name} tags");
+            assert_eq!(m["default_loaded"], false, "{name} must default to not loaded");
+        }
+        assert_eq!(builtin_meta("rcm").unwrap()["upstream"], "https://github.com/hktalent/remote-connect-manager");
+        assert_eq!(builtin_meta("mplay").unwrap()["upstream"], "https://github.com/hktalent/mplay");
+        assert_eq!(builtin_meta("mplay").unwrap()["default_endpoint"], "http://127.0.0.1:8737");
+        assert!(builtin_meta("unknown").is_none());
+    }
+
+    /// 默认配置不加载任何子模块；子模块目录默认全部在白名单里可一键按需加载。
+    #[test]
+    fn default_plugins_empty_but_catalog_whitelisted() {
+        let cfg = crate::config::NodeConfig::default();
+        assert!(cfg.enabled_plugins.is_empty(), "no submodule may be loaded by default");
+        let pol = crate::policy::Policy::default();
+        for name in BUILTIN_PLUGINS {
+            assert!(pol.allowed_plugins.iter().any(|p| p == name), "{name} should be whitelisted");
+        }
+    }
 }

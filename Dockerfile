@@ -42,7 +42,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       -p stardust-plugin-tunnel \
       -p stardust-plugin-sync \
       -p stardust-plugin-dedup \
-      -p stardust-plugin-rcm
+      -p stardust-plugin-rcm \
+      -p stardust-plugin-mplay
 
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
@@ -61,6 +62,7 @@ COPY --from=builder /src/target/release/libstardust_plugin_tunnel.so /opt/stardu
 COPY --from=builder /src/target/release/libstardust_plugin_sync.so /opt/stardust/plugins/
 COPY --from=builder /src/target/release/libstardust_plugin_dedup.so /opt/stardust/plugins/
 COPY --from=builder /src/target/release/libstardust_plugin_rcm.so /opt/stardust/plugins/
+COPY --from=builder /src/target/release/libstardust_plugin_mplay.so /opt/stardust/plugins/
 COPY deploy/demo/entrypoint.sh /usr/local/bin/stardust-entrypoint
 RUN chmod 0755 /usr/local/bin/stardust-entrypoint
 

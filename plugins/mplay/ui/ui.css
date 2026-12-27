@@ -1,0 +1,3 @@
+/* mplay 子模块界面样式（iframe 自适应卡片） */
+#mplay-frame { display: block; }
+#mplay-status-row .badge { font-size: 12px; }

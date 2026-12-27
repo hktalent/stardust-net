@@ -85,7 +85,7 @@ pub struct Policy {
 }
 
 fn default_allowed_plugins() -> Vec<String> {
-    vec!["social".into(), "tunnel".into(), "sync".into(), "dedup".into(), "rcm".into()]
+    vec!["social".into(), "tunnel".into(), "sync".into(), "dedup".into(), "rcm".into(), "mplay".into()]
 }
 fn default_dist_trust() -> i32 {
     50

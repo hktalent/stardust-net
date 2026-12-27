@@ -975,6 +975,18 @@ impl Plugin for SyncPlugin {
 
     fn command(&mut self, cmd: &str, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         match cmd {
+            "meta" => Ok(serde_json::json!({
+                "name": "sync",
+                "title": {"zh": "工作成果同步", "en": "Work Sync"},
+                "description": {
+                    "zh": "类 Syncthing 的多设备目录同步：公司/家里工作目录自动双向同步，口令派生加密频道，冲突保留副本。",
+                    "en": "Syncthing-style multi-device folder sync: bidirectional work-directory sync between office and home, password-derived encrypted topic, conflicts kept as copies."
+                },
+                "icon": "⟳", "category": "sync",
+                "version": env!("CARGO_PKG_VERSION"),
+                "upstream": "https://github.com/hktalent/stardust-net",
+                "tags": ["sync", "files", "folders", "backup"], "default_loaded": false,
+            })),
             "ui" => Ok(ui_bundle()),
             "add" => self.cmd_add(args, cx),
             "remove" | "rm" => self.cmd_remove(args, cx),

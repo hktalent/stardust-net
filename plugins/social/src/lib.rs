@@ -1574,6 +1574,18 @@ impl Plugin for SocialPlugin {
 
     fn command(&mut self, cmd: &str, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         match cmd {
+            "meta" => Ok(serde_json::json!({
+                "name": "social",
+                "title": {"zh": "高匿社交", "en": "Anonymous Social"},
+                "description": {
+                    "zh": "高匿名社交：公开/匿名频道聊天，图片、视频、文件 P2P 传输，发现规则、头像，消息定时自动删除。",
+                    "en": "Anonymous social: public/anonymous channels, P2P text, image, video and file transfer, discovery rules, avatars, timed message auto-delete."
+                },
+                "icon": "💬", "category": "social",
+                "version": env!("CARGO_PKG_VERSION"),
+                "upstream": "https://github.com/hktalent/stardust-net",
+                "tags": ["chat", "p2p", "social", "channels"], "default_loaded": false,
+            })),
             "ui" => Ok(ui_bundle()),
             "whoami" => Ok(self.cmd_whoami()),
             "profile" => self.cmd_profile(args, cx),

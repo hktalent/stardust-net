@@ -59,7 +59,7 @@ plugins/<name>/
 cargo build --release -p stardust-plugin-<name>
 cargo test --release -p stardust-plugin-<name>
 cargo run --release -p stardust-net -- --data-dir /tmp/sd-dev --plugin-dir target/release plugin load <name>
-cargo run --release -p stardust-net -- --data-dir /tmp/sd-dev call <name> info
+cargo run --release -p stardust-net -- --data-dir /tmp/sd-dev <name> meta
 ```
 
 ---
@@ -104,8 +104,26 @@ pub trait Plugin: Sized + Send + 'static {
 
 ### 4.1 Commands
 
-- `stardust call <name> <cmd> [args...]` (CLI) or `{"cmd":"call","plugin":"<name>","args":["<cmd>", ...]}` over `/api/rpc` / IPC. `args[0]` is the command name, the rest are strings.
-- Required by convention: `ui` (return the UI bundle, see §5) and `info` (name/title/version + human-readable status). Put the heavy logic in pure helper functions so they can be unit-tested without a host.
+- `stardust <name> <cmd> [args...]` (CLI) or `{"cmd":"call","plugin":"<name>","args":["<cmd>", ...]}` over `/api/rpc` / IPC. `args[0]` is the command name, the rest are strings.
+- **Required commands:** `meta`, `ui`, `info`.
+  - `meta` — **module descriptor; every submodule definition must at least carry an introduction/description attribute.** It returns a static JSON object (same shape as the core catalog entry shown on the console card and in `stardust plugin list` → `plugins[].meta`). Minimum fields: `name`, `title{zh,en}`, `description{zh,en}` (required, both languages, one clear sentence of what the module does), `icon`, `category`, `version`, `upstream`, `tags[]`, `default_loaded` (must be `false`: submodules are loaded on demand); service-backed modules also set `needs_external_service: true` and `default_endpoint` (see `plugins/rcm`, `plugins/mplay`).
+  - `ui` — returns the UI bundle (see §5).
+  - `info` — name/title/version + human-readable live status.
+  Put the heavy logic in pure helper functions so they can be unit-tested without a host.
+
+Descriptor example (also replicate it in `crates/core/src/runtime.rs::builtin_meta` so the card shows the description before the module is installed):
+
+```json
+{
+  "name": "hello",
+  "title": {"zh": "示例子模块", "en": "Hello Submodule"},
+  "description": {"zh": "至少一句话说明这个子模块做什么。", "en": "At least one sentence describing what this submodule does."},
+  "icon": "🧩", "category": "tools", "version": "0.1.0",
+  "upstream": "https://github.com/<you>/<repo>", "tags": ["hello", "example"],
+  "default_loaded": false,
+  "needs_external_service": false
+}
+```
 - Return JSON (`Value`) on success, `Err(String)` with a **user-facing zh message** on failure. Never `panic!` on user input — the host catches panics per call, but a panic aborts that command.
 - Validate every argument: lengths, characters, URL schemes (see `sanitize_endpoint` in `plugins/rcm/src/lib.rs`).
 
@@ -183,7 +201,7 @@ The `ui` command returns:
 - **JS** runs once when the module is loaded (wrapped in an IIFE to avoid globals leaking; expose only `window.<name>…` handlers referenced by `onclick`). Available helpers inside the console page:
   - `$(id)` — `document.getElementById`; `esc(s)` — HTML escape; `t(key, vars)` — i18n lookup (your `i18n` bundle is merged with the console dictionary; `data-i="key"` attributes are auto-translated and re-rendered on language switch);
   - `toast(msg, kind)` — `kind` ∈ `ok|err|''`; `fmtSize(n)`; `short(id)`;
-  - `ipc({cmd, ...})` — raw console RPC; `call('<name>', cmd, ...args)` — invoke your own `command` (same as `stardust call`);
+  - `ipc({cmd, ...})` — raw console RPC; `call('<name>', cmd, ...args)` — invoke your own `command` (same as `stardust <name> <cmd>`);
   - `SD.on({show: async () => {...}})` — register a callback that runs every time the tab is opened. Use it to fetch state and (re)load data.
 - Always set `data-i="<name>.key"` for visible text and provide both `zh` and `en` strings.
 - Do not use external CDNs, inline `<script>` tags or `eval`; the console enforces a strict CSP. `iframe` to a local/remote service is allowed (see `plugins/rcm`).
@@ -254,11 +272,11 @@ On-demand distribution test (what CI produces): build artifacts with `bash scrip
 
 ## 9. Pull-request checklist
 
-1. `cargo fmt --all` and `cargo clippy --workspace --release` clean (no new warnings).
+1. `cargo fmt --all` and `cargo clippy --workspace --release` clean (no new warnings). `meta` returns `title` + `description` in both zh and en, `default_loaded: false`, and the same descriptor exists in the core catalog.
 2. `cargo test --release --workspace` passes; new commands covered by unit tests.
 3. Docs: short paragraph in `README.md` + `README.zh-CN.md` module list, i18n entries for both languages.
 4. All registries updated (§2.3) and `cargo build --release --workspace` produces `libstardust_plugin_<name>.<ext>`.
 5. No secrets, no personal paths, no hard-coded production URLs in tests.
 6. Module loads and unloads cleanly in the console; tab appears/disappears; unload clears temporary data.
 
-Questions / design discussion: open a GitHub issue on `hktalent/stardust-net` with the `submodule` label. Example reference implementation: `plugins/rcm` (remote-connect-manager) — it shows argument validation, KV config, on-demand loading and a self-contained iframe UI in ~150 lines.
+Questions / design discussion: open a GitHub issue on `hktalent/stardust-net` with the `submodule` label. Reference implementations: `plugins/mplay` (mplay media library) and `plugins/rcm` (remote-connect-manager) — they show `meta` descriptors, argument validation, KV config, on-demand loading and a self-contained iframe UI in ~160 lines.

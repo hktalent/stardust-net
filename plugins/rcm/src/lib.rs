@@ -18,6 +18,27 @@ use stardust_sdk::{Ctx, Host, Plugin};
 pub const PLUGIN_NAME: &str = "rcm";
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8088";
 
+/// 子模块元数据（模块定义至少包含介绍/描述属性）：控制台、`stardust plugin list`、`stardust rcm meta` 共用。
+pub fn meta() -> Value {
+    json!({
+        "name": PLUGIN_NAME,
+        "title": {"zh": "远程连接管理（RCM）", "en": "Remote Connect Manager"},
+        "description": {
+            "zh": "Remote Connect Manager 连接管理台：SSH / VNC / RDP / Telnet 连接卡片、历史截图幻灯、Web Netcat 与在线工具集，在控制台内嵌并可配置 RCM 地址。",
+            "en": "Remote Connect Manager console: SSH / VNC / RDP / Telnet connection cards, screenshot history slideshow, Web Netcat and online tools, embedded in the console with a configurable RCM endpoint."
+        },
+        "icon": "🖥️",
+        "category": "remote-access",
+        "version": env!("CARGO_PKG_VERSION"),
+        "upstream": "https://github.com/hktalent/remote-connect-manager",
+        "license": "MIT",
+        "tags": ["ssh", "vnc", "rdp", "telnet", "remote", "console"],
+        "default_loaded": false,
+        "needs_external_service": true,
+        "default_endpoint": DEFAULT_ENDPOINT,
+    })
+}
+
 /// 校验并规范化 RCM 地址：只允许 http/https，去掉末尾 `/`。
 pub fn sanitize_endpoint(raw: &str) -> Result<String, String> {
     let s = raw.trim().trim_end_matches('/').to_string();
@@ -80,6 +101,7 @@ impl Plugin for RcmPlugin {
     fn command(&mut self, cmd: &str, args: &[String], _cx: &mut Ctx) -> Result<Value, String> {
         match cmd {
             "ui" => Ok(ui_bundle()),
+            "meta" => Ok(meta()),
             "info" => Ok(self.info()),
             "status" => Ok(json!({
                 "endpoint": self.endpoint,
@@ -101,7 +123,7 @@ impl Plugin for RcmPlugin {
                 self.save_endpoint(&self.endpoint);
                 Ok(json!({"endpoint": self.endpoint, "saved": true}))
             }
-            other => Err(format!("RCM 子模块未知命令: {other}（支持 ui / info / status / endpoint [url] / reset）")),
+            other => Err(format!("RCM 子模块未知命令: {other}（支持 meta / info / status / endpoint [url] / reset / ui）")),
         }
     }
 
@@ -147,6 +169,19 @@ mod tests {
         assert!(sanitize_endpoint("http://a b/c").is_err());
         assert!(sanitize_endpoint("http://x\"><script>").is_err());
         assert!(sanitize_endpoint(&format!("http://h/{}", "a".repeat(400))).is_err());
+    }
+
+    #[test]
+    fn meta_has_description() {
+        let m = meta();
+        assert_eq!(m["name"], "rcm");
+        assert!(m["description"]["zh"].as_str().unwrap().contains("Remote Connect Manager"));
+        assert!(m["description"]["en"].as_str().unwrap().contains("Remote Connect Manager"));
+        assert_eq!(m["upstream"], "https://github.com/hktalent/remote-connect-manager");
+        assert_eq!(m["default_loaded"], false);
+        for k in ["title", "icon", "category", "tags", "version", "license"] {
+            assert!(!m[k].is_null(), "missing meta field {k}");
+        }
     }
 
     #[test]

@@ -72,6 +72,7 @@ cargo build --release --workspace
 #   target/release/libstardust_plugin_sync.*
 #   target/release/libstardust_plugin_dedup.*
 #   target/release/libstardust_plugin_rcm.*      （远程连接管理 RCM 子模块）
+#   target/release/libstardust_plugin_mplay.*    （mplay 媒体库子模块）
 ```
 
 **一键远程安装**（下载后先按 GitHub Release 的 `checksums.json` 校验 SHA-256 / BLAKE3 再安装）：
@@ -94,6 +95,7 @@ stardust plugin install target/release/libstardust_plugin_tunnel.dylib
 stardust plugin install target/release/libstardust_plugin_sync.dylib
 stardust plugin install target/release/libstardust_plugin_dedup.dylib
 stardust plugin install target/release/libstardust_plugin_rcm.dylib
+stardust plugin install target/release/libstardust_plugin_mplay.dylib
 ```
 
 > **所有子模块默认都不加载。** `enabled_plugins` 初始为空；在控制台点「加载」或执行 `stardust plugin load <名称>` 才会加载。首次加载时主程序会从 GitHub Release（以 `checksums.json` 校验）、sdn 或 P2P 节点取最快的来源下载，只有哈希与 GitHub 清单一致才执行；用户选过的模块会记住，下次启动自动加载。
@@ -164,7 +166,7 @@ stardust web-user remove alice
 
 | 页面 | 能做的事 |
 | --- | --- |
-| 仪表盘 | 节点 ID / 票据（一键复制）、运行指标、**五个子模块卡片开关**——启动时不加载任何模块，点「加载」时按需获取并验真，选择写入 `enabled_plugins`，加载/卸载同时增删该模块界面；添加对等节点（粘贴票据）、实时事件流 |
+| 仪表盘 | 节点 ID / 票据（一键复制）、运行指标、**六个子模块卡片开关**——启动时不加载任何模块，点「加载」时按需获取并验真，选择写入 `enabled_plugins`，加载/卸载同时增删该模块界面；添加对等节点（粘贴票据）、实时事件流 |
 | 高匿名社交 | 左侧是一条**小图标栏**（👤 个人资料、🏷 发现规则、#️⃣ 频道、🔍 发现公开频道），默认全部收起；点击图标弹出**浮动图层**（× / Esc / 点遮罩关闭）进行修改与保存。**频道**（创建公开 / 创建匿名、令牌加入匿名、已加入列表与切换频道）都在 #️⃣ 浮动图层中。编辑昵称/性别/头像/下载目录、发现规则；创建公开/匿名频道、加入、离开、检索公开频道；聊天（文本、图片、视频、文件）。消息列表滚动时输入框与「发送」行始终锁定在聊天框底部（桌面宽度下聊天区铺满视口）；点 **＋** 选文件，或把文件**拖放 / 粘贴**到聊天框，文件先以待发标签列出（可移除、显示上传进度），输入框文字作为首个文件的附言，点「发送」统一发出；选频道看消息与附件路径。**创建 / 发起聊天**：各输入项（频道名、简介、本地标签、匿名令牌）都预填随机默认值（🎲 一键换一组）；**在任一输入框直接回车即可开启聊天**——频道名/简介里回车创建并进入公开频道，本地标签/匿名令牌里回车开启匿名频道（若先粘贴别人的令牌再回车则加入对方频道）；匿名频道令牌可在聊天顶部一键复制 |
 | 本地服务转发 | 暴露本机/内网服务（`host:port` → `txxx://自定义字符.唯一数字`，公开广播或私有）；查看发现的公开服务并一键打开本地转发；管理活动中的本地转发（点开即用浏览器访问） |
 | 工作成果同步 | 添加同步目录（目录 ID + 共享密码，密码不落盘）、查看每个目录的文件数/大小/在线设备/待下载数、立即同步、暂停/恢复、移除、实时同步事件 |
@@ -286,6 +288,23 @@ stardust rcm endpoint http://127.0.0.1:8088
 stardust rcm reset
 ```
 
+### 5.6 `mplay` —— mplay 媒体库（按需加载子模块）
+
+把 <https://github.com/hktalent/mplay>（自托管音视频媒体库与播放器：歌词与字幕、DLNA / OpenSubsonic、多用户、P2P 曲库共享）封装为按需加载的子模块：只保存一项配置 `endpoint`（默认 `http://127.0.0.1:8737`，仅允许 http/https，最长 300 字符，存宿主 KV），在星尘之网控制台内以 iframe 嵌入 mplay 的 Web 界面，并提供「新窗口打开」。mplay 服务端独立运行（本机 `mplay -addr 127.0.0.1:8737 -media ~/Music`、`docker run -p 8737:8737 -v ~/Music:/media hktalent/mplay`，或经 `tunnel` 暴露的远端实例）。
+
+```bash
+stardust plugin load mplay               # 默认不加载；点击加载时按需获取并验真
+stardust mplay meta                      # 描述属性：title / description（中英）/ icon / category / upstream / tags
+stardust mplay info                      # 名称/版本/endpoint/上游仓库/描述
+stardust mplay status
+stardust mplay endpoint http://127.0.0.1:8737
+stardust mplay reset
+```
+
+### 子模块描述属性（`meta`）——每个子模块定义至少包含介绍/描述
+
+每个子模块的定义都带描述性元数据，三处等价可见：主程序目录（`stardust plugin list` 的 `plugins[].meta`，控制台卡片也用它显示）、子模块自身的 `stardust <name> meta` 命令、以及开发指南。最小字段：`name`、`title{zh,en}`、`description{zh,en}`（必需）、`icon`、`category`、`version`、`upstream`、`tags[]`、`default_loaded`；带外部服务的模块（rcm、mplay）另声明 `needs_external_service` 与 `default_endpoint`。运行 `stardust plugin list` 可查看全部六个子模块的描述。
+
 ### 5. 主程序命令
 
 ```bash
@@ -383,7 +402,7 @@ stardust quality --json                  # 原始快照（控制台使用）
 
 数据文件 `~/.stardust/policy.json`，可用 `stardust policy ...` 查看与修改：
 
-- `allowed_plugins`：允许加载的子程序白名单（默认 `social,tunnel,sync,dedup,rcm`）；
+- `allowed_plugins`：允许加载的子程序白名单（默认 `social,tunnel,sync,dedup,rcm,mplay`）；
 - `allow_plugin_distribution` / `min_trust_for_plugin_distribution` / `ban_below` / `initial_trust`：子程序 P2P 分发开关、信任分门槛、低于阈值封禁；
 - `limits`：`max_blob_bytes`、`max_gossip_bytes`、`max_streams_per_peer`、`max_attachment_bytes`、`max_sync_file_bytes`、`max_streams_opens_per_min`；
 - `blocked_peers`、`trust_overrides`、`peer_overrides` 与信任账本 `trust.json`（每次 `trust_report` 记录原因与时间）；
@@ -413,7 +432,7 @@ stardust quality --json                  # 原始快照（控制台使用）
 ```bash
 cargo test --workspace          # 34 个单元测试：策略/公约/信封/子程序纯函数/计划生成
 ./scripts/e2e_smoke.sh          # 双节点端到端冒烟：社交文本+文件、tunnel 转发、sync 双向、dedup
-bash scripts/build_plugins.sh   # release 构建并把五个子程序登记到数据目录
+bash scripts/build_plugins.sh   # release 构建并把六个子程序登记到数据目录
 ```
 
 架构、子程序 ABI、协议与 Web 控制台 API 见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。深度设计审查（架构、安全、性能与缓存、按模块升级、易用性、桌面 × Docker × Web 联动与交付、路线图）见 [docs/DESIGN_REVIEW.zh-CN.md](docs/DESIGN_REVIEW.zh-CN.md)（[English](docs/DESIGN_REVIEW.md)）；双语子模块开发指南见 [docs/PLUGIN_DEV_GUIDE.zh-CN.md](docs/PLUGIN_DEV_GUIDE.zh-CN.md)（[English](docs/PLUGIN_DEV_GUIDE.md)）。主程序与各子程序的功能逐条验证矩阵（core / social / tunnel / sync / dedup / 控制台共 101 项，及验证中发现并修复的缺陷）见 [docs/VERIFICATION.zh-CN.md](docs/VERIFICATION.zh-CN.md)（[English](docs/VERIFICATION.md)）。

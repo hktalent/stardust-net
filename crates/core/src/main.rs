@@ -17,7 +17,7 @@ use std::path::PathBuf;
     version,
     about = "星尘之网 —— 去中心化、高匿名、端到端加密的 P2P 通信网络（主程序）",
     long_about = "星尘之网主程序：底层实现加密 P2P、文件传输、策略库与子程序分发/奖惩/限制。\n\
-子程序（social 社交 / tunnel 本地服务转发 / sync 工作成果同步 / dedup 重复文件清理）以库的形式由主程序加载，\n\
+子程序（social 社交 / tunnel 本地服务转发 / sync 工作成果同步 / dedup 重复文件清理 / rcm 远程连接管理 / mplay 媒体库）以库的形式由主程序加载，\n\
 不能独立运行。直接运行 `stardust social ...` 等命令时会自动拉起守护进程。"
 )]
 struct Cli {
@@ -411,7 +411,7 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
                     json!([])
                 };
                 println!("{}", serde_json::to_string_pretty(&json!({
-                    "catalog": ["social", "tunnel", "sync", "dedup", "rcm"],
+                    "catalog": runtime::BUILTIN_PLUGINS,
                     "manifest": manifest,
                     "loaded": loaded,
                     "plugins": plugins,

@@ -3399,6 +3399,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stardust-plugin-mplay"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "stardust-sdk",
+]
+
+[[package]]
 name = "stardust-plugin-rcm"
 version = "0.1.0"
 dependencies = [

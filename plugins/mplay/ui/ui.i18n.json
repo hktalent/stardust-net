@@ -1,0 +1,32 @@
+{
+  "zh": {
+    "mplay.title": "mplay 媒体库（mplay Media Library）",
+    "mplay.sub": "自托管音视频媒体库与播放器：歌词字幕、DLNA / OpenSubsonic、P2P 曲库共享 —— 按需加载的子模块",
+    "mplay.endpoint": "mplay 服务地址",
+    "mplay.save": "保存并连接",
+    "mplay.reload": "重新加载",
+    "mplay.reset": "恢复默认",
+    "mplay.openNew": "新窗口打开",
+    "mplay.hint": "mplay 服务端独立运行（默认端口 8737）。可本机运行 mplay -addr 127.0.0.1:8737 -media ~/Music，或 Docker：docker run -p 8737:8737 -v ~/Music:/media hktalent/mplay；也可经「本地服务转发」访问远端实例。本模块负责在星尘之网控制台内嵌与配置它。",
+    "mplay.frameTitle": "mplay 媒体库",
+    "mplay.frameHint": "若下方空白，说明该地址上没有运行 mplay 服务：请先启动 mplay，或把地址改成已运行的实例后点击「保存并连接」。",
+    "mplay.loaded": "已读取配置",
+    "mplay.saved": "地址已保存并生效",
+    "mplay.empty": "请填写 mplay 服务地址"
+  },
+  "en": {
+    "mplay.title": "mplay Media Library",
+    "mplay.sub": "Self-hosted audio/video media library and player: lyrics & subtitles, DLNA / OpenSubsonic, P2P library sharing — loaded on demand",
+    "mplay.endpoint": "mplay server endpoint",
+    "mplay.save": "Save & connect",
+    "mplay.reload": "Reload",
+    "mplay.reset": "Reset to default",
+    "mplay.openNew": "Open in new window",
+    "mplay.hint": "Run the mplay server separately (default port 8737): mplay -addr 127.0.0.1:8737 -media ~/Music locally, or Docker: docker run -p 8737:8737 -v ~/Music:/media hktalent/mplay; a remote instance exposed via Local Service Tunnel works too. This module embeds and configures it inside the Stardust Net console.",
+    "mplay.frameTitle": "mplay media library",
+    "mplay.frameHint": "If the frame is blank, no mplay server is reachable at this endpoint: start mplay first, or change the address and click “Save & connect”.",
+    "mplay.loaded": "Configuration loaded",
+    "mplay.saved": "Endpoint saved and applied",
+    "mplay.empty": "Enter the mplay server endpoint"
+  }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "stardust-plugin-mplay"
+description = "星尘之网子程序：mplay 自托管媒体库（音乐/视频播放、歌词字幕、DLNA/Subsonic），按需加载"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "stardust_plugin_mplay"
+crate-type = ["cdylib"]
+
+[dependencies]
+stardust-sdk = { workspace = true }
+serde_json = { workspace = true }

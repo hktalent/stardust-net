@@ -72,6 +72,7 @@ cargo build --release --workspace
 #   target/release/libstardust_plugin_sync.*
 #   target/release/libstardust_plugin_dedup.*
 #   target/release/libstardust_plugin_rcm.*      (Remote Connect Manager submodule)
+#   target/release/libstardust_plugin_mplay.*    (mplay media library submodule)
 ```
 
 **One-line remote install** (verifies SHA-256 / BLAKE3 against the GitHub Release `checksums.json` before installing):
@@ -94,6 +95,7 @@ stardust plugin install target/release/libstardust_plugin_tunnel.dylib
 stardust plugin install target/release/libstardust_plugin_sync.dylib
 stardust plugin install target/release/libstardust_plugin_dedup.dylib
 stardust plugin install target/release/libstardust_plugin_rcm.dylib
+stardust plugin install target/release/libstardust_plugin_mplay.dylib
 ```
 
 > **No submodule is loaded by default.** `enabled_plugins` starts empty; load one from the console ("Load") or with `stardust plugin load <name>`. On first load the core fetches the submodule from the GitHub Release (verified against `checksums.json`), sdn or P2P peers — whichever is fastest — and only executes it after the hash matches the GitHub manifest. User-selected modules are remembered for the next start.
@@ -164,7 +166,7 @@ Layout: the sidebar contains Dashboard + Policy + Node Settings plus **one entry
 
 | Page | What you can do |
 | --- | --- |
-| Dashboard | Node ID / ticket (one-click copy), runtime metrics, **on/off cards for the five submodules** — none loaded at startup; clicking **Load** fetches and verifies the module on demand and persists your choice to `enabled_plugins`; loading/unloading adds/removes the module's UI, add peers (paste a ticket), live event stream |
+| Dashboard | Node ID / ticket (one-click copy), runtime metrics, **on/off cards for the six submodules** — none loaded at startup; clicking **Load** fetches and verifies the module on demand and persists your choice to `enabled_plugins`; loading/unloading adds/removes the module's UI, add peers (paste a ticket), live event stream |
 | Anonymous Social | The left side is a slim **icon rail** (👤 profile, 🏷 discovery rules, #️⃣ channels, 🔍 discover public channels) — nothing is expanded by default; clicking an icon opens a **floating panel** (close with ×, Esc or a click on the backdrop) for editing and saving. **Channels** (create public / create anonymous, join by token, the joined-channel list, switch channel) live in the #️⃣ floating panel. Edit nickname / gender / avatar / download folder and discovery rules; create public or anonymous channels, join, leave, search public channels; chat with text, images, videos and files. The composer stays pinned to the bottom while messages scroll (the panel fills the viewport on desktop). Click **＋** to pick files, or **drag & drop / paste** them into the chat card — files are staged as chips (removable, with upload progress), the text box becomes the caption of the first file, and Send delivers everything; open a channel to read messages and attachment paths. **Create / start a chat:** every creation input is pre-filled with a random default (channel name, description, local label, anonymous token — 🎲 re-rolls them); **press Enter in any of them to start chatting at once** — Enter in name/description creates and enters a public channel, Enter in label/token starts an anonymous channel (if you paste someone else's token first, Enter joins theirs); an anonymous channel's token can be copied from the chat header |
 | Service Tunnel | Expose a local/LAN service (`host:port` → `txxx://label.number`, broadcast or private); browse discovered public services and open a local forward in one click; manage active local forwards (click the URL to open it in the browser) |
 | Work Sync | Add sync folders (folder ID + shared password, never stored), see file count / size / online devices / pending downloads per folder, sync now, pause/resume, remove, live sync events |
@@ -286,7 +288,24 @@ stardust rcm endpoint http://127.0.0.1:8088
 stardust rcm reset
 ```
 
-### 5.5 Submodule update on load (three sources, verified against GitHub Releases)
+### 5.6 `mplay` — mplay Media Library (on-demand submodule)
+
+Wraps <https://github.com/hktalent/mplay> (self-hosted audio/video media library and player: lyrics & subtitles, DLNA / OpenSubsonic, multi-user, P2P library sharing) as an on-demand submodule. The module stores one setting (`endpoint`, default `http://127.0.0.1:8737`, http/https only, max 300 chars) in host KV, embeds the mplay web UI in an iframe inside the Stardust Net console, and offers a "new window" link. The mplay server runs separately (local binary `mplay -addr 127.0.0.1:8737 -media ~/Music`, `docker run -p 8737:8737 -v ~/Music:/media hktalent/mplay`, or a remote instance exposed via `tunnel`).
+
+```bash
+stardust plugin load mplay               # not loaded by default; fetched + verified on demand
+stardust mplay meta                      # descriptor: title / description (zh+en) / icon / category / upstream / tags
+stardust mplay info                      # name/version/endpoint/upstream/description
+stardust mplay status
+stardust mplay endpoint http://127.0.0.1:8737
+stardust mplay reset
+```
+
+### Submodule descriptors (`meta`) — every submodule has at least a description
+
+Each submodule definition carries descriptive metadata, available in three equivalent places: the core catalog (`stardust plugin list` → `plugins[].meta`, also shown on the console cards), the plugin's own `stardust <name> meta` command, and the dev guide. Minimum fields: `name`, `title{zh,en}`, `description{zh,en}` (required), `icon`, `category`, `version`, `upstream`, `tags[]`, `default_loaded`; service-backed modules (rcm, mplay) also declare `needs_external_service` and `default_endpoint`. Run `stardust plugin list` to see all six descriptors.
+
+### 5.6 Submodule update on load (three sources, verified against GitHub Releases)
 
 > **Trust anchor:** every remote update (submodule or host) must match the `checksums.json` published in the GitHub Release of `hktalent/stardust-net`. The `sdn` / P2P descriptors are only *hints about where to download from*; a candidate whose version or `blake3` is not listed in the GitHub manifest is discarded, and if the manifest cannot be fetched no remote update is installed at all. See §5.8.
 
@@ -383,7 +402,7 @@ Settings live in `config.json → quality`: `enabled`, `min_score`, `force_quali
 
 Stored in `~/.stardust/policy.json`, inspectable and editable with `stardust policy ...` (or the Policy page in the console):
 
-- `allowed_plugins`: whitelist of submodules that may load (default `social,tunnel,sync,dedup,rcm`);
+- `allowed_plugins`: whitelist of submodules that may load (default `social,tunnel,sync,dedup,rcm,mplay`);
 - `allow_plugin_distribution` / `min_trust_for_plugin_distribution` / `ban_below` / `initial_trust`: P2P submodule distribution switch, trust threshold, ban threshold, starting trust;
 - `limits`: `max_blob_bytes`, `max_gossip_bytes`, `max_streams_per_peer`, `max_attachment_bytes`, `max_sync_file_bytes`, `max_streams_opens_per_min`;
 - `blocked_peers`, `trust_overrides`, `peer_overrides`, and the trust ledger `trust.json` (every `trust_report` records reason and time);
@@ -415,7 +434,7 @@ Stored in `~/.stardust/policy.json`, inspectable and editable with `stardust pol
 ```bash
 cargo test --workspace          # 34 unit tests: policy / covenant / envelope / submodule pure functions / plan generation
 ./scripts/e2e_smoke.sh          # two-node end-to-end smoke: social text+file, tunnel forwarding, bidirectional sync, dedup
-bash scripts/build_plugins.sh   # release build and register the five submodules in the data directory
+bash scripts/build_plugins.sh   # release build and register the six submodules in the data directory
 ```
 
 Architecture, submodule ABI, protocols and the web console API are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The deep design review (architecture, security, performance/caching, per-module upgrades, usability, desktop × Docker × web delivery, roadmap) is in [docs/DESIGN_REVIEW.md](docs/DESIGN_REVIEW.md) ([中文版](docs/DESIGN_REVIEW.zh-CN.md)); the bilingual submodule developer guide is [docs/PLUGIN_DEV_GUIDE.md](docs/PLUGIN_DEV_GUIDE.md) ([中文版](docs/PLUGIN_DEV_GUIDE.zh-CN.md)). The feature-by-feature verification matrix (101 items across core, social, tunnel, sync, dedup and the web console, plus the defects fixed during verification) is in [docs/VERIFICATION.md](docs/VERIFICATION.md) ([中文版](docs/VERIFICATION.zh-CN.md)).

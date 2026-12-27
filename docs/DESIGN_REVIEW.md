@@ -1,6 +1,6 @@
 # Stardust Net — Deep Design Review
 
-> 中文版：[DESIGN_REVIEW.zh-CN.md](DESIGN_REVIEW.zh-CN.md) · Scope: core (`stardust`), submodules (`social / tunnel / sync / dedup / rcm`), delivery across CLI, desktop (Windows / macOS / Linux), Docker LAN edition and the web entry `https://sdn.51pwn.com/`.
+> 中文版：[DESIGN_REVIEW.zh-CN.md](DESIGN_REVIEW.zh-CN.md) · Scope: core (`stardust`), submodules (`social / tunnel / sync / dedup / rcm / mplay`), delivery across CLI, desktop (Windows / macOS / Linux), Docker LAN edition and the web entry `https://sdn.51pwn.com/`.
 
 This review lists what the system gets right, what is missing, and what was implemented in this round versus what remains on the roadmap. Status tags: **[done]** implemented & verified · **[this round]** implemented in this round · **[backlog]** designed, not yet implemented.
 
@@ -104,6 +104,7 @@ This review lists what the system gets right, what is missing, and what was impl
 | **tunnel** | Per-service auth (password / shared token), TLS termination option, RDP profile hints, bandwidth cap per tunnel, abuse reporting; "private by default" toggle for new mappings. | Use stream effects `stream_open/write/close` with `proto` tags; register `txxx://` handler in desktop builds; show active tunnels in the console's Net view. |
 | **sync** | Version history (keep last N versions as blobs), `.stardustignore`, bandwidth limits, conflict UI, sync pause per folder, password KDF upgrade (Argon2id) and per-device keys. | Reuse blob store (dedup already content-addressed); emit progress via `eff_notify("sync", …)`; respect policy `allowed_plugins` and storage quota. |
 | **dedup** | Scheduled scan, trash retention policy (days/size), preview-before-link mode, exclusions for system dirs, cross-platform reparse-point/symlink safety warnings. | Runs locally, no daemon required for CLI; expose scan reports to the console via `call dedup …`; keep it the reference for "optional local-only submodule". |
+| **mplay** (new) | Embed the mplay self-hosted media library (default `http://127.0.0.1:8737`) as an on-demand submodule; next: verified mplay binary bootstrap, optional auth/header injection when reached through `tunnel`. |
 | **rcm** (new) | Bundle a pinned, checksum-verified RCM server binary download (or docker run helper); optional auth header support when RCM is proxied via `tunnel`; deep-link `stardust rcm open <conn-id>`; per-user endpoint allowlist policy. | On-demand module: renders an iframe to a configurable `http(s)` endpoint, stores `endpoint` in host KV, validates URL schemes; loads from the same GitHub manifest as all modules; removing the module removes the tab entirely. |
 
 **Cross-cutting guidance for submodule authors:** see the bilingual guide [PLUGIN_DEV_GUIDE.md](PLUGIN_DEV_GUIDE.md) / [PLUGIN_DEV_GUIDE.zh-CN.md](PLUGIN_DEV_GUIDE.zh-CN.md). Golden rules: state machine only (no runtime), validate all inputs, respect policy, use host topics/effects, ship i18n for both languages, keep the UI bundle self-contained and scoped.

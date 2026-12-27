@@ -1,0 +1,28 @@
+<div class="grid" style="gap:14px">
+  <div class="card">
+    <h3>🎵 <span data-i="mplay.title">mplay 媒体库（mplay Media Library）</span>
+      <span class="sub" data-i="mplay.sub">自托管音视频媒体库与播放器：歌词字幕、DLNA / OpenSubsonic、P2P 曲库共享 —— 按需加载的子模块</span></h3>
+    <div class="grid" style="gap:10px">
+      <div class="row" style="gap:8px;flex-wrap:wrap;align-items:flex-end">
+        <label class="f" style="flex:1;min-width:240px"><span data-i="mplay.endpoint">mplay 服务地址</span>
+          <input type="text" id="mplay-endpoint" placeholder="http://127.0.0.1:8737" spellcheck="false" autocomplete="off">
+        </label>
+        <button class="primary" onclick="mplaySaveEndpoint()" data-i="mplay.save">保存并连接</button>
+        <button onclick="mplayReload()" data-i="mplay.reload">重新加载</button>
+        <button onclick="mplayResetEndpoint()" data-i="mplay.reset">恢复默认</button>
+        <a class="btn" id="mplay-open" href="#" target="_blank" rel="noopener" data-i="mplay.openNew">新窗口打开</a>
+      </div>
+      <div class="hint" data-i="mplay.hint">mplay 服务端独立运行（默认端口 8737）。可本机运行 <code>mplay -addr 127.0.0.1:8737 -media ~/Music</code>，或 Docker：<code>docker run -p 8737:8737 -v ~/Music:/media hktalent/mplay</code>；也可经「本地服务转发」访问远端实例。本模块负责在星尘之网控制台内嵌与配置它。</div>
+      <div class="row" id="mplay-status-row" style="gap:8px;flex-wrap:wrap"></div>
+    </div>
+  </div>
+  <div class="card" style="padding:10px">
+    <div class="row" style="justify-content:space-between;margin-bottom:6px">
+      <b data-i="mplay.frameTitle">mplay 媒体库</b>
+      <span class="sub" id="mplay-current"></span>
+    </div>
+    <iframe id="mplay-frame" title="mplay" referrerpolicy="no-referrer"
+      style="width:100%;height:76vh;min-height:480px;border:1px solid var(--line);border-radius:10px;background:#0d1020"></iframe>
+    <div class="hint" id="mplay-frame-hint" style="margin-top:8px" data-i="mplay.frameHint">若下方空白，说明该地址上没有运行 mplay 服务：请先启动 mplay，或把地址改成已运行的实例后点击「保存并连接」。</div>
+  </div>
+</div>

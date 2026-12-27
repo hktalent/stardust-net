@@ -59,7 +59,7 @@ plugins/<name>/
 cargo build --release -p stardust-plugin-<name>
 cargo test --release -p stardust-plugin-<name>
 cargo run --release -p stardust-net -- --data-dir /tmp/sd-dev --plugin-dir target/release plugin load <name>
-cargo run --release -p stardust-net -- --data-dir /tmp/sd-dev call <name> info
+cargo run --release -p stardust-net -- --data-dir /tmp/sd-dev <name> meta
 ```
 
 ---
@@ -104,8 +104,26 @@ pub trait Plugin: Sized + Send + 'static {
 
 ### 4.1 命令约定
 
-- 调用方式：命令行 `stardust call <name> <cmd> [args...]`；`/api/rpc` 或 IPC：`{"cmd":"call","plugin":"<name>","args":["<cmd>", ...]}`。`args[0]` 是命令名，其余为字符串参数。
-- 约定必须提供：`ui`（返回界面包，见第五节）与 `info`（名称、标题、版本、可读状态）。复杂逻辑抽成纯函数便于单元测试。
+- 调用方式：命令行 `stardust <name> <cmd> [args...]`（如 `stardust mplay meta`）；`/api/rpc` 或 IPC：`{"cmd":"call","plugin":"<name>","args":["<cmd>", ...]}`。`args[0]` 是命令名，其余为字符串参数。
+- **必须提供：`meta`、`ui`、`info`。**
+  - `meta` —— **模块定义，至少包含介绍/描述属性**。返回静态 JSON 描述（与主程序目录、控制台卡片、`stardust plugin list` 的 `plugins[].meta` 同构）。最小字段：`name`、`title{zh,en}`、`description{zh,en}`（必需，中英各一句清楚说明模块做什么）、`icon`、`category`、`version`、`upstream`、`tags[]`、`default_loaded`（必须为 `false`：子模块按需加载）；依赖外部服务的模块（如 rcm、mplay）另加 `needs_external_service: true` 与 `default_endpoint`。
+  - `ui` —— 返回界面包（见第五节）。
+  - `info` —— 名称、标题、版本与可读的实时状态。
+  复杂逻辑抽成纯函数便于单元测试。
+
+描述示例（同时在 `crates/core/src/runtime.rs::builtin_meta` 登记一份，这样未安装时控制台卡片也能显示描述）：
+
+```json
+{
+  "name": "hello",
+  "title": {"zh": "示例子模块", "en": "Hello Submodule"},
+  "description": {"zh": "至少一句话说明这个子模块做什么。", "en": "At least one sentence describing what this submodule does."},
+  "icon": "🧩", "category": "tools", "version": "0.1.0",
+  "upstream": "https://github.com/<you>/<repo>", "tags": ["hello", "example"],
+  "default_loaded": false,
+  "needs_external_service": false
+}
+```
 - 成功返回 JSON（`Value`），失败返回 `Err(String)`（面向用户的中文提示）。用户输入绝不能触发 `panic!`。
 - 每个参数都要校验：长度、字符集、URL scheme（参考 `plugins/rcm/src/lib.rs` 的 `sanitize_endpoint`）。
 
@@ -177,7 +195,7 @@ cx.effect(eff_trust(&peer, -10, "spam"));                        // 调整信任
 - **JS** 在模块加载时执行一次（用 IIFE 包裹，避免污染全局；只暴露 `onclick` 需要的 `window.<name>…` 处理函数）。控制台页面内可用：
   - `$(id)` 取元素；`esc(s)` HTML 转义；`t(key, vars)` 取文案（你的 `i18n` 会与主词典合并；`data-i="key"` 会自动翻译并在切换语言时刷新）；
   - `toast(msg, kind)`（`kind` ∈ `ok|err|''`）、`fmtSize(n)`、`short(id)`；
-  - `ipc({cmd, ...})` 原始控制台 RPC；`call('<name>', cmd, ...args)` 调用你自己的 `command`（等价于 `stardust call`）；
+  - `ipc({cmd, ...})` 原始控制台 RPC；`call('<name>', cmd, ...args)` 调用你自己的 `command`（等价于 `stardust <name> <cmd>`）；
   - `SD.on({show: async () => {...}})` 注册每次打开标签页都会执行的回调，用于拉取状态、加载数据。
 - 所有可见文字都用 `data-i="<name>.key"`，并同时提供 `zh` 与 `en`。
 - 禁止外链 CDN、内联 `<script>` 与 `eval`（控制台启用严格 CSP）。允许 `iframe` 嵌入本地/远端服务（见 `plugins/rcm`）。
@@ -243,11 +261,11 @@ bash scripts/e2e_smoke.sh target/release/stardust    # 双节点 P2P 回归（�
 
 ## 九、PR 检查表
 
-1. `cargo fmt --all`、`cargo clippy --workspace --release` 无新增告警。
+1. `cargo fmt --all`、`cargo clippy --workspace --release` 无新增告警；`meta` 的 `title`/`description` 中英齐全、`default_loaded: false`，且主程序目录中有同一条描述。
 2. `cargo test --release --workspace` 通过；新命令有单元测试覆盖。
 3. 文档：在 `README.md` 与 `README.zh-CN.md` 模块列表中补一段简介，补齐中英文案。
 4. 已按第二节第 3 条完成全部登记，`cargo build --release --workspace` 产出 `libstardust_plugin_<name>.<ext>`。
 5. 无密钥、无个人路径、测试中不写死生产地址。
 6. 控制台内加载/卸载干净：标签页出现/消失，卸载清理临时数据。
 
-问题与设计讨论：在 `hktalent/stardust-net` 提 issue 并加 `submodule` 标签。参考实现：`plugins/rcm`（remote-connect-manager）——约 150 行代码覆盖参数校验、KV 配置、按需加载与自包含 iframe 界面。
+问题与设计讨论：在 `hktalent/stardust-net` 提 issue 并加 `submodule` 标签。参考实现：`plugins/mplay`（mplay 媒体库）与 `plugins/rcm`（remote-connect-manager）——约 160 行代码覆盖 `meta` 描述、参数校验、KV 配置、按需加载与自包含 iframe 界面。

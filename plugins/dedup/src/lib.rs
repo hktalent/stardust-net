@@ -475,6 +475,18 @@ impl Plugin for DedupPlugin {
 
     fn command(&mut self, cmd: &str, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         match cmd {
+            "meta" => Ok(serde_json::json!({
+                "name": "dedup",
+                "title": {"zh": "重复文件清理", "en": "Duplicate Cleanup"},
+                "description": {
+                    "zh": "重复文件清理：相同文件只留一个真身、其余硬链接；0 字节文件与临时文件移入回收站（纯本地执行）。",
+                    "en": "Duplicate cleanup: keep one real copy and hard-link the rest; zero-byte and temp files go to trash (runs locally)."
+                },
+                "icon": "✦", "category": "storage",
+                "version": env!("CARGO_PKG_VERSION"),
+                "upstream": "https://github.com/hktalent/stardust-net",
+                "tags": ["dedup", "hardlink", "cleanup", "local"], "default_loaded": false, "local_only": true,
+            })),
             "ui" => Ok(ui_bundle()),
             "scan" => self.run(args, cx),
             "config" => {

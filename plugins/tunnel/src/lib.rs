@@ -371,6 +371,18 @@ impl Plugin for TunnelPlugin {
 
     fn command(&mut self, cmd: &str, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         match cmd {
+            "meta" => Ok(serde_json::json!({
+                "name": "tunnel",
+                "title": {"zh": "本地服务转发", "en": "Local Service Tunnel"},
+                "description": {
+                    "zh": "P2P 反向/正向代理：把内网 Web/SSH/远程桌面/数据库服务映射为 txxx://名.数字，任何对等节点可访问。",
+                    "en": "P2P reverse/forward proxy: map LAN web/SSH/RDP/database services to txxx://name.number, reachable by any peer."
+                },
+                "icon": "⇄", "category": "network",
+                "version": env!("CARGO_PKG_VERSION"),
+                "upstream": "https://github.com/hktalent/stardust-net",
+                "tags": ["tunnel", "proxy", "ssh", "web", "rdp"], "default_loaded": false,
+            })),
             "ui" => Ok(ui_bundle()),
             "expose" => self.cmd_expose(args, cx),
             "unexpose" => self.cmd_unexpose(args, cx),
