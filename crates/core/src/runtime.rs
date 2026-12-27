@@ -138,9 +138,205 @@ impl RuntimeHandle {
                 }
             }
             "plugin_load" => {
-                let name = req.get("name").and_then(Value::as_str).unwrap_or("");
-                match self.plugins.load(name).await {
-                    Ok(v) => json!({"ok": true, "output": v}),
+                let name = req.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                match self.plugins.load(&name).await {
+                    Ok(v) => {
+                        // 持久化：加入 config.enabled_plugins（下次启动自动加载）
+                        let cfg_path = self.shared.paths.config();
+                        let mut cfg = NodeConfig::load(&cfg_path);
+                        if !cfg.enabled_plugins.contains(&name) {
+                            cfg.enabled_plugins.push(name.clone());
+                            let _ = cfg.save(&cfg_path);
+                        }
+                        json!({"ok": true, "output": v})
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "plugin_unload" => {
+                let name = req.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                if name.is_empty() {
+                    return json!({"ok": false, "error": "需要 name"});
+                }
+                match self.plugins.unload(&name).await {
+                    Ok(v) => {
+                        let left = self.hub.leave_all(&name).await;
+                        let cfg_path = self.shared.paths.config();
+                        let mut cfg = NodeConfig::load(&cfg_path);
+                        cfg.enabled_plugins.retain(|x| x != &name);
+                        let _ = cfg.save(&cfg_path);
+                        json!({"ok": true, "output": {"name": name, "loaded": false, "left_topics": left.len(), "enabled_plugins": cfg.enabled_plugins, "detail": v}})
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "plugin_list" => {
+                let manifest = plugins::read_manifest(&self.shared.paths);
+                let loaded = self.plugins.list().await;
+                let loaded_names: Vec<String> = loaded
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|p| p.get("name").and_then(Value::as_str).map(String::from)).collect())
+                    .unwrap_or_default();
+                let pol = self.shared.policy.snapshot();
+                let mut names: Vec<String> = ["social", "tunnel", "sync", "dedup"].iter().map(|s| s.to_string()).collect();
+                if let Some(obj) = manifest.get("plugins").and_then(Value::as_object) {
+                    for k in obj.keys() {
+                        if !names.contains(k) {
+                            names.push(k.clone());
+                        }
+                    }
+                }
+                for n in &pol.allowed_plugins {
+                    if !names.contains(n) {
+                        names.push(n.clone());
+                    }
+                }
+                let items: Vec<Value> = names
+                    .iter()
+                    .map(|n| {
+                        let lib = plugins::find_plugin_lib(n, &self.shared.paths, self.lib_dir.as_deref());
+                        json!({
+                            "name": n,
+                            "loaded": loaded_names.contains(n),
+                            "in_whitelist": pol.allowed_plugins.contains(n),
+                            "installed": lib.is_some(),
+                            "lib": lib.map(|p| p.to_string_lossy().to_string()),
+                            "manifest": manifest.pointer(&format!("/plugins/{n}")).cloned().unwrap_or(Value::Null),
+                            "local_only": n == "dedup",
+                        })
+                    })
+                    .collect();
+                json!({"ok": true, "output": {
+                    "plugins": items,
+                    "loaded": loaded,
+                    "plugins_dir": self.shared.paths.plugins_dir().to_string_lossy(),
+                    "manifest": manifest,
+                    "lib_dir": self.lib_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                }})
+            }
+            "config_show" => {
+                let cfg = NodeConfig::load(&self.shared.paths.config());
+                json!({"ok": true, "output": {
+                    "config": cfg,
+                    "data_dir": self.shared.paths.root.to_string_lossy(),
+                    "config_path": self.shared.paths.config().to_string_lossy(),
+                    "alpn": String::from_utf8_lossy(self.shared.app_alpn()).to_string(),
+                }})
+            }
+            "config_set" => {
+                let cfg_path = self.shared.paths.config();
+                let mut cfg = NodeConfig::load(&cfg_path);
+                let before = cfg.clone();
+                if let Some(b) = req.get("use_relay").and_then(Value::as_bool) {
+                    cfg.use_relay = b;
+                }
+                if let Some(arr) = req.get("enabled_plugins").and_then(Value::as_array) {
+                    let names: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                        .collect();
+                    cfg.enabled_plugins = names;
+                }
+                if let Some(arr) = req.get("bootstrap_peers").and_then(Value::as_array) {
+                    cfg.bootstrap_peers = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                if let Some(s) = req.get("alpn_prefix").and_then(Value::as_str) {
+                    let s = s.trim();
+                    if !s.is_empty() && !s.contains(char::is_whitespace) && s.len() <= 64 {
+                        cfg.alpn_prefix = s.to_string();
+                    }
+                }
+                match cfg.save(&cfg_path) {
+                    Ok(()) => {
+                        let restart = before.use_relay != cfg.use_relay || before.alpn_prefix != cfg.alpn_prefix || before.ipc_port != cfg.ipc_port;
+                        json!({"ok": true, "output": {"config": cfg, "restart_required": restart, "note": if restart { "use_relay / alpn_prefix 的改动需重启守护进程后生效（stardust stop 后再执行任意命令）" } else { "已保存" }}})
+                    }
+                    Err(e) => json!({"ok": false, "error": format!("保存配置失败: {e}")}),
+                }
+            }
+            "policy_set" => {
+                // 仅接受白名单字段的部分更新；任何非法值直接拒绝且不落盘
+                let cur = self.shared.policy.snapshot();
+                let mut next = cur.clone();
+                let mut err: Option<String> = None;
+                if let Some(v) = req.get("allowed_plugins").and_then(Value::as_array) {
+                    let mut list: Vec<String> = Vec::new();
+                    for x in v {
+                        match x.as_str() {
+                            Some(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') => {
+                                if !list.contains(&s.to_string()) {
+                                    list.push(s.to_string());
+                                }
+                            }
+                            _ => {
+                                err = Some("allowed_plugins 含非法子程序名".into());
+                                break;
+                            }
+                        }
+                    }
+                    if err.is_none() && list.is_empty() {
+                        err = Some("allowed_plugins 不能为空".into());
+                    }
+                    if err.is_none() {
+                        next.allowed_plugins = list;
+                    }
+                }
+                if err.is_none() {
+                    if let Some(b) = req.get("allow_plugin_distribution").and_then(Value::as_bool) {
+                        next.allow_plugin_distribution = b;
+                    }
+                    if let Some(n) = req.get("min_trust_for_plugin_distribution").and_then(Value::as_i64) {
+                        next.min_trust_for_plugin_distribution = n.clamp(-1000, 1000) as i32;
+                    }
+                    if let Some(n) = req.get("ban_below").and_then(Value::as_i64) {
+                        next.ban_below = n.clamp(-1000, 0) as i32;
+                    }
+                    if let Some(n) = req.get("initial_trust").and_then(Value::as_i64) {
+                        next.initial_trust = n.clamp(-100, 100) as i32;
+                    }
+                    if let Some(b) = req.get("accept_inbound_streams").and_then(Value::as_bool) {
+                        next.accept_inbound_streams = b;
+                    }
+                    if let Some(l) = req.get("limits") {
+                        macro_rules! lim_u64 {
+                            ($k:expr, $field:ident, $min:expr, $max:expr) => {
+                                if let Some(v) = l.get($k).and_then(Value::as_u64) {
+                                    if v < $min || v > $max {
+                                        err = Some(format!("limits.{} 需在 {}~{} 之间", $k, $min, $max));
+                                    } else {
+                                        next.limits.$field = v as _;
+                                    }
+                                }
+                            };
+                        }
+                        lim_u64!("max_blob_bytes", max_blob_bytes, 1024, 1 << 50);
+                        lim_u64!("max_gossip_bytes", max_gossip_bytes, 4096, 16 << 20);
+                        lim_u64!("max_attachment_bytes", max_attachment_bytes, 0, 1 << 50);
+                        lim_u64!("max_sync_file_bytes", max_sync_file_bytes, 0, 1 << 50);
+                        lim_u64!("max_streams_per_peer", max_streams_per_peer, 1, 4096);
+                        if let Some(v) = l.get("max_stream_opens_per_min").and_then(Value::as_u64) {
+                            if v == 0 || v > 100_000 {
+                                err = Some("limits.max_stream_opens_per_min 需在 1~100000 之间".into());
+                            } else {
+                                next.limits.max_stream_opens_per_min = v as u32;
+                            }
+                        }
+                        if next.limits.max_streams_per_peer > 4096 {
+                            err = Some("limits.max_streams_per_peer 过大".into());
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    return json!({"ok": false, "error": e});
+                }
+                let next2 = next.clone();
+                match self.shared.policy.update(|p| *p = next2) {
+                    Ok(p) => json!({"ok": true, "output": {"policy": p, "note": "allowed_plugins / 限额改动立即生效；已加载的禁用子程序不会自动卸载"}}),
                     Err(e) => json!({"ok": false, "error": e}),
                 }
             }

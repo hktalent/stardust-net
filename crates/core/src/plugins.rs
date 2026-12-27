@@ -26,6 +26,7 @@ type FreeFn = unsafe extern "C" fn(*mut c_void);
 pub enum ActorMsg {
     Call { plugin: String, req: Value, reply: oneshot::Sender<Value> },
     Load { name: String, reply: oneshot::Sender<Result<Value, String>> },
+    Unload { name: String, reply: oneshot::Sender<Result<Value, String>> },
     List { reply: oneshot::Sender<Value> },
     Has { name: String, reply: oneshot::Sender<bool> },
 }
@@ -49,6 +50,15 @@ impl PluginHost {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(ActorMsg::Load { name: name.to_string(), reply: tx })
+            .map_err(|_| "插件宿主线程已停止".to_string())?;
+        rx.await.map_err(|_| "插件无响应".to_string())?
+    }
+
+    /// 卸载子程序：调用其 on_stop、释放动态库实例。返回 (name, 卸载前是否存在)。
+    pub async fn unload(&self, name: &str) -> Result<Value, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(ActorMsg::Unload { name: name.to_string(), reply: tx })
             .map_err(|_| "插件宿主线程已停止".to_string())?;
         rx.await.map_err(|_| "插件无响应".to_string())?
     }
@@ -181,6 +191,20 @@ fn actor_loop(
                     }
                     Err(e) => {
                         let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            ActorMsg::Unload { name, reply } => {
+                match loaded.remove(&name) {
+                    Some(p) => {
+                        let resp = p.dispatch(&json!({"op": "stop"}));
+                        push_effects(&name, &resp, &effect_tx);
+                        drop(p); // 触发 LoadedPlugin::drop -> stardust_plugin_free
+                        crate::log_line("info", &format!("子程序 {name} 已卸载"));
+                        let _ = reply.send(Ok(json!({"name": name, "loaded": false})));
+                    }
+                    None => {
+                        let _ = reply.send(Err(format!("子程序 {name} 未加载")));
                     }
                 }
             }

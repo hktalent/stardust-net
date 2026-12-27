@@ -77,7 +77,42 @@ stardust social recv 星尘闲聊
 
 ---
 
-## 四、子程序功能与命令
+## 四、桌面界面（本地 Web 控制台）
+
+主程序内置一个本地控制台：`stardust web`。它是**桌面程序的界面**——启动后只监听本机回环地址（`127.0.0.1`），用系统浏览器打开，**不需要 Electron / 不引入 Node 依赖**，页面 HTML/CSS/JS 全部内嵌在主程序二进制里。
+
+```bash
+stardust init --agree-covenant     # 首次使用
+stardust web                       # 启动控制台（默认 127.0.0.1:9787）并自动打开默认浏览器
+# 可选参数：--listen 127.0.0.1:9787（仅允许回环地址）  --no-open（不自动开浏览器）  --token <自定义令牌，≥8 字符>
+```
+
+macOS 想要“双击图标即用”，生成一个包装应用：
+
+```bash
+bash scripts/make-macos-app.sh     # 生成 ~/Applications/星尘之网.app（双击 → 启动控制台 → 打开浏览器）
+open ~/Applications/星尘之网.app
+```
+
+`stardust web` 会自动拉起守护进程；每次启动随机生成访问令牌，URL 形如 `http://127.0.0.1:9787/?token=sd<32位hex>`。**只有带令牌的请求才能调用 `/api/rpc`**，防其它本机程序/网页借用控制台。
+
+界面布局：左侧「仪表盘 + 四个子模块 + 策略库 + 节点参数」，顶栏显示在线节点、网络模式、已加载模块。
+
+| 页面 | 能做的事 |
+| --- | --- |
+| 仪表盘 | 节点 ID / 票据（一键复制）、运行指标、**四个子模块卡片开关**（加载/卸载，自动写入 `config.json` 的 `enabled_plugins`）、添加对等节点（粘贴票据）、实时事件流 |
+| 高匿名社交 | 编辑昵称/性别/头像/下载目录、发现规则；创建公开/匿名频道、加入、离开、检索公开频道；聊天（文本、图片、视频、文件），选频道看消息与附件路径 |
+| 本地服务转发 | 暴露本机/内网服务（`host:port` → `txxx://自定义字符.唯一数字`，公开广播或私有）；查看发现的公开服务并一键打开本地转发；管理活动中的本地转发（点开即用浏览器访问） |
+| 工作成果同步 | 添加同步目录（目录 ID + 共享密码，密码不落盘）、查看每个目录的文件数/大小/在线设备/待下载数、立即同步、暂停/恢复、移除、实时同步事件 |
+| 重复文件清理 | 多目录预演扫描或执行清理（硬链接去重 + 空文件/临时文件进回收站），查看逐项结果与释放空间 |
+| 策略库 | 子程序白名单、是否允许子程序分发、是否接受入站转发行、信任分门槛/封禁阈值/初始分、六项资源限额；信任分奖惩账本；封禁/解封 |
+| 节点参数 | `use_relay`、`alpn_prefix`、引导节点、启动加载的子模块；运行信息；停止守护进程 |
+
+安全设计：`/api/rpc` 原样转发给守护进程 IPC（`ipc.sock`），令牌可放请求头 `X-Stardust-Token` 或查询参数；`/api/events` 以 SSE 把各子模块推送（`social/`、`tunnel/`、`sync/`、`dedup/`）实时送到页面；服务端拒绝任何非回环来源连接，响应全部 `Cache-Control: no-store`。
+
+---
+
+## 五、子程序功能与命令
 
 ### 1. `social` —— 高匿名社交（一期）
 
@@ -177,11 +212,12 @@ stardust peer list | stardust peer add <node ticket|node id>
 stardust policy show | trust <peer> <+/-分数> [原因] | block <peer> | unblock <peer> | allow-dist true|false
 stardust plugin list | install <动态库> | load <名称> | fetch <节点> <hash> <名称>
 stardust subscribe social/ tunnel/ sync/            # 订阅事件流
+stardust web [--listen 127.0.0.1:9787] [--no-open] [--token <令牌>]   # 本地 Web 控制台（桌面界面）
 ```
 
 ---
 
-## 五、策略库（奖惩 / 限制 / 分发）
+## 六、策略库（奖惩 / 限制 / 分发）
 
 数据文件 `~/.stardust/policy.json`，可用 `stardust policy ...` 查看与修改：
 
@@ -193,7 +229,7 @@ stardust subscribe social/ tunnel/ sync/            # 订阅事件流
 
 ---
 
-## 六、目录结构
+## 七、目录结构
 
 ```
 stardust-net/
@@ -201,18 +237,20 @@ stardust-net/
 ├── crates/
 │   ├── sdk/                   # 子程序 SDK（HostApi C ABI、effect 构造、Plugin trait、export_plugin!）
 │   └── core/                  # 主程序：iroh 端点/路由、gossip、blobs、应用流、插件宿主、策略、IPC、CLI
+│       └── src/web.rs         # 本地 Web 控制台（HTTP + SSE + /api/rpc）
+│       └── src/web_ui.html    # 内嵌单页界面（无外部依赖，include_str! 进二进制）
 ├── plugins/
 │   ├── social/                # 高匿名社交（cdylib）
 │   ├── tunnel/                # 本地服务映射与转发（cdylib）
 │   ├── sync/                  # 工作成果同步（cdylib）
 │   └── dedup/                 # 重复/空/临时文件清理（cdylib）
 ├── docs/ARCHITECTURE.md       # 架构、插件 ABI、协议与安全说明
-└── scripts/                   # 构建/安装/冒烟测试脚本
+└── scripts/                   # 构建/安装/冒烟测试/macOS 应用包装脚本（make-macos-app.sh）
 ```
 
 ---
 
-## 七、路线图
+## 八、路线图
 
 - **第一阶段（当前）**：Windows / macOS / Linux 桌面端；高匿社交（聊天、图片/视频/文件）、本地服务转发、工作成果同步、重复文件清理、子程序分发与策略库。
 - **第二阶段**：移动端 —— Android、iOS、HarmonyOS（华为）。核心保持 Rust + iroh，子程序 ABI 不变；移动端改由系统 WebView/内嵌 UI 调用同一套守护进程逻辑（现为 `ipc.sock` / Windows 本地端口 IPC，移动端需要裁剪为进程内调用）。
@@ -221,7 +259,7 @@ stardust-net/
 
 ---
 
-## 八、安全与隐私须知
+## 九、安全与隐私须知
 
 - 节点身份密钥在 `~/.stardust/identity.key`（0600），丢失即丢失身份，请备份；**不要在不可信机器上导出**。
 - gossip 消息全部带应用层 Ed25519 信封（`from / ts / nonce / body / sig`），时间偏差超 600 秒或验签失败一律丢弃；blob 下载按 BLAKE3 哈希校验。
@@ -229,7 +267,7 @@ stardust-net/
 - `--no-relay` 使用 iroh `Minimal` presets 并禁用 relay，端点只接受已知节点票据中的直连地址。
 - 仓库内不包含任何真实凭据、域名或用户数据；测试使用合成值。
 
-## 九、开发
+## 十、开发
 
 ```bash
 cargo test --workspace          # 34 个单元测试：策略/公约/信封/子程序纯函数/计划生成

@@ -93,7 +93,7 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `main.rs` | clap CLI：`init / covenant / daemon / stop / status / peer / policy / plugin / subscribe` + `external_subcommand` 透传子程序（自动 `ensure_daemon`；`dedup` 离线直跑） |
+| `main.rs` | clap CLI：`init / covenant / daemon / stop / status / peer / policy / plugin / web / subscribe` + `external_subcommand` 透传子程序（自动 `ensure_daemon`；`dedup` 离线直跑） |
 | `config.rs` | `Paths`（数据目录布局）、`NodeConfig`、JSON 读写 |
 | `covenant.rs` | 公约文本、版本、BLAKE3 摘要、校验 |
 | `identity.rs` | 身份加载/生成、签名验签、`init.json` 记录 |
@@ -104,6 +104,30 @@
 | `plugins.rs` | 插件宿主线程、动态库加载（libloading）、安装/清单、查找 |
 | `ipc.rs` | 本地 IPC（unix socket；Windows 本地 TCP 端口）、`ensure_daemon` 自动拉起、订阅推送、`serve_conn` |
 | `runtime.rs` | `run_daemon`：端点构建（N0 / Minimal+禁 relay）、Router（gossip/blobs/app ALPN）、发现主题、gossip 事件循环、每秒 tick、节点表落盘、信号与优雅退出、`dispatch_ipc` 全部命令 |
+| `web.rs` | 本地 Web 控制台：仅回环 HTTP/1.1 服务（手写，无新 crate）、令牌校验、`POST /api/rpc` 转发守护进程 IPC、`GET /api/events` 把 `ipc::subscribe` 转 SSE、`GET /` 返回内嵌页面、`open` 调系统浏览器 |
+| `web_ui.html` | 控制台单页界面（暗色，纯 HTML/CSS/JS，零外部依赖，经 `include_str!` 编入二进制）：仪表盘 / 社交 / 转发 / 同步 / 去重 / 策略库 / 节点参数；SSE 实时事件 |
+
+### 4.1 控制台相关 IPC 命令（`runtime.rs::dispatch_ipc`）
+
+| 命令 | 作用 |
+| --- | --- |
+| `plugin_list` | 列出每个子程序：`name / loaded / in_whitelist / installed / lib / manifest / local_only`，以及 `plugins_dir` |
+| `plugin_load {name}` | 加载并启动子程序，同时把名称持久化进 `config.json.enabled_plugins` |
+| `plugin_unload {name}` | 调用子程序 `on_stop` → 从宿主表移除（drop 实例与动态库引用）→ `hub.leave_all` 退订其全部主题 → 从 `enabled_plugins` 移除 |
+| `config_show` | 返回 `config.json`、`data_dir`、`config_path`、实际 ALPN |
+| `config_set {use_relay?, enabled_plugins?, bootstrap_peers?, alpn_prefix?}` | 校验后写回 `config.json`，返回 `restart_required`（`use_relay / alpn_prefix / ipc_port` 改动需重启守护进程） |
+| `policy_set {…}` | 部分更新策略：`allowed_plugins`（不可为空）、`allow_plugin_distribution`、`min_trust_for_plugin_distribution`、`ban_below`、`initial_trust`、`accept_inbound_streams`、`limits{…}`；任何非法值整体拒绝且不落盘 |
+
+控制台 HTTP 路由（`web.rs`，仅接受 `127.0.0.1 / ::1` 来源）：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /`、`/index.html` | 返回 `web_ui.html`（`Cache-Control: no-store`） |
+| `GET /api/health` | `{"app":"stardust-web","ok":true,"version":"0.1.0"}`，无需令牌 |
+| `POST /api/rpc` | 需令牌（`X-Stardust-Token` 头或 `?token=`）；请求体即 IPC 请求 JSON，响应即守护进程响应 JSON |
+| `GET /api/events?topics=a,b,c` | 需令牌；SSE 流：`data: {"topic":"social/message","payload":{…}}\n\n`，15 秒 `: ping` 心跳 |
+
+---
 
 ## 5. 数据目录
 
@@ -112,6 +136,8 @@
 ├── identity.key         # Ed25519 私钥（hex，0600）
 ├── init.json            # node_id / covenant_version / covenant_hash / agreed_at_ms
 ├── config.json          # use_relay / enabled_plugins / bootstrap_peers / alpn_prefix ...
+├── web.url             # 控制台最近一次启动的访问地址（含令牌，0600；由 macOS 应用包装脚本写入）
+├── web.log             # 控制台启动日志（macOS 应用包装脚本写入）
 ├── policy.json, trust.json, peers.json
 ├── kv/<plugin>.json     # 子程序持久化状态
 ├── data/<plugin>/       # 子程序专属目录（social/received、social/avatars、dedup/trash、sync 临时）

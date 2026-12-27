@@ -88,7 +88,19 @@ enum Cmd {
         #[arg(long)]
         raw: bool,
     },
-    /// 子程序命令：social / tunnel / sync / dedup
+    /// 启动本地 Web 控制台（桌面界面：策略/参数/子模块加载与运行；默认自动打开系统浏览器）
+    Web {
+        /// 监听地址（仅允许回环地址，如 127.0.0.1:9787）
+        #[arg(long, default_value = "127.0.0.1:9787")]
+        listen: String,
+        /// 不自动打开浏览器
+        #[arg(long)]
+        no_open: bool,
+        /// 固定访问令牌（至少 8 个字符；不指定则每次随机生成）
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// 启动本地 Web 控制台（桌面界面：策略/参数/子模块加载与运行；默认自动打开系统浏览器）
     #[command(external_subcommand)]
     Ext(Vec<String>),
 }
@@ -326,6 +338,10 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
                 print_resp(resp)
             }
         },
+        Cmd::Web { listen, no_open, token } => {
+            stardust_core::web::run_web(paths, listen, !no_open, token).await?;
+            Ok(0)
+        }
         Cmd::Subscribe { topics, raw } => {
             ipc::ensure_daemon(&paths).await?;
             ipc::subscribe(&paths, topics, raw).await?;

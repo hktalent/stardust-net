@@ -24,6 +24,7 @@ pub mod policy;
 pub mod runtime;
 pub mod state;
 pub mod util;
+pub mod web;
 
 pub use runtime::log_line;
 

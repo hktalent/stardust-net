@@ -108,6 +108,28 @@ impl GossipHub {
         }
     }
 
+    /// 让某子程序退订它订阅的全部 topic；没有任何订阅者的 topic 会被移除并停止接收。
+    pub async fn leave_all(&self, plugin: &str) -> Vec<String> {
+        let mut topics = self.topics.lock().await;
+        let mut left = Vec::new();
+        let keys: Vec<String> = topics.keys().cloned().collect();
+        for t in keys {
+            let remove = if let Some(e) = topics.get_mut(&t) {
+                let removed = e.subscribers.remove(plugin);
+                removed && e.subscribers.is_empty()
+            } else {
+                false
+            };
+            if remove {
+                if let Some(e) = topics.remove(&t) {
+                    e.recv_task.abort();
+                }
+                left.push(t);
+            }
+        }
+        left
+    }
+
     /// 发送一条普通消息（自动用本节点密钥签名并封装信封）。
     pub async fn send(&self, topic_hex: &str, body: &Value) -> anyhow::Result<()> {
         let sender = {
