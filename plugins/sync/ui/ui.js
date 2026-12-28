@@ -15,6 +15,7 @@ async function refreshSync(){
         <td>${t('sync.filesN',{n: s.files??'–'})} / ${fmtSize(s.bytes||0)}${s.tombstones?`<div class="sm dim">${t('sync.deletedN',{n:s.tombstones})}</div>`:''}${(s.conflicts&&s.conflicts.length)?`<div class="sm" style="margin-top:4px"><span class="badge a" title="${esc(s.conflicts.map(c=>c.rel).join('\n'))}">⚠ 冲突副本 ${s.conflicts.length}</span>${s.conflicts.slice(0,3).map(c=>`<div class="mono dim" title="${esc(c.rel)}" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.rel)}</div>`).join('')}${s.conflicts.length>3?`<div class="dim">… +${s.conflicts.length-3}</div>`:''}</div>`:''}</td><td>${peers}</td>
         <td><div class="row"><button class="sm" onclick="syncNow(decodeURIComponent('${q(f.id)}'))">${t('sync.now')}</button>
         <button class="sm ghost" onclick="openVersions(decodeURIComponent('${q(f.id)}'))" title="${esc(t('sync.versionsTip'))}">📜 ${(f.versions||0) ? f.versions : ''}</button>
+        <button class="sm ghost" onclick="openSyncSettings(decodeURIComponent('${q(f.id)}'))" title="${esc(t('sync.settingsTip'))}">⚙</button>
         <button class="sm" onclick="toggleFolder(decodeURIComponent('${q(f.id)}'), ${f.enabled?'false':'true'})">${f.enabled?t('sync.pause'):t('sync.resume')}</button>
         <button class="sm danger" onclick="removeFolder(decodeURIComponent('${q(f.id)}'))">${t('sync.remove')}</button></div></td></tr>`;
       }).join('')
@@ -37,12 +38,62 @@ window.removeFolder = async (id) => { if(!confirm(t('sync.removeConfirm',{id})))
 window.toggleFolder = async (id, enable) => { try{ await call('sync', enable?'resume':'pause', id); toast(enable?t('sync.resumed',{id}):t('sync.pausedToast',{id}),'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
 window.syncNow = async (id) => { try{ await call('sync','now', id || ''); toast(t('sync.triggered'),'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
 window.setMode = async (id, mode) => { try{ const r = await call('sync','mode', id, mode); toast(t('sync.modeSet',{mode:r.mode}),'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
+/* ---- 高级设置浮层：选择性同步 / 版本保留 / 限速 / 全球发现与会合中继 / 校验 ---- */
+let __sySetFolder = '';
+window.closeSyncSettings = () => { const m = $('sy-set-dlg'); if(m) m.hidden = true; };
+window.openSyncSettings = async (id) => {
+  __sySetFolder = id;
+  const f = (state.sync.folders || []).find(x => x.id === id) || {};
+  const m = $('sy-set-dlg'); if(m.parentNode !== document.body) document.body.appendChild(m);
+  $('sy-set-title').textContent = t('sync.settingsTitle', { id });
+  $('sy-set-select').value = (f.selected || []).join(', ');
+  $('sy-set-days').value = f.max_age_days || 0;
+  $('sy-set-mb').value = f.max_bytes ? Math.round(f.max_bytes / 1048576) : 0;
+  $('sy-set-kbps').value = f.limit_kbps || 0;
+  $('sy-set-discover').checked = !!f.discover;
+  $('sy-set-relay').checked = !!f.relay;
+  $('sy-set-result').textContent = '';
+  m.hidden = false;
+};
+window.saveSyncSettings = async () => {
+  const id = __sySetFolder; const R = $('sy-set-result');
+  try{
+    const sel = $('sy-set-select').value.split(',').map(x => x.trim()).filter(Boolean);
+    await call('sync', 'select', id, '--set', sel.join(','));
+    const days = Math.max(0, parseInt($('sy-set-days').value || '0', 10) || 0);
+    const mb = Math.max(0, parseInt($('sy-set-mb').value || '0', 10) || 0);
+    const kbps = Math.max(0, parseInt($('sy-set-kbps').value || '0', 10) || 0);
+    await call('sync', 'retention', id, '--days', String(days), '--bytes', String(mb * 1048576));
+    await call('sync', 'limit', id, '--kbps', String(kbps));
+    await call('sync', 'discover', id, $('sy-set-discover').checked ? 'on' : 'off');
+    await call('sync', 'relay', id, $('sy-set-relay').checked ? 'on' : 'off');
+    R.textContent = t('sync.saved');
+    toast(t('sync.saved'), 'ok');
+    await refreshSync();
+  }catch(e){ R.textContent = e.message; toast(e.message, 'err'); }
+};
+window.verifySyncFolder = async () => {
+  try{
+    const r = await call('sync', 'verify', __sySetFolder);
+    $('sy-set-result').textContent = r.ok ? t('sync.verifyOk', { n: r.checked }) : t('sync.verifyFail', { n: (r.errors || []).length }) + ' ' + JSON.stringify((r.errors || []).slice(0, 3));
+    toast(r.ok ? t('sync.verifyOk', { n: r.checked }) : t('sync.verifyFail', { n: (r.errors || []).length }), r.ok ? 'ok' : 'err');
+  }catch(e){ $('sy-set-result').textContent = e.message; toast(e.message, 'err'); }
+};
+window.diffVersion = async (rel, vid) => {
+  const box = $('sy-ver-diff'); if(!box) return;
+  try{
+    const r = await call('sync', 'diff', __syVerFolder, rel, '--from', vid, '--to', 'current');
+    box.style.display = 'block';
+    box.textContent = r.identical ? t('sync.diffSame') : (r.binary ? (r.note || 'binary') : (r.diff || []).join('\n'));
+  }catch(e){ box.style.display = 'block'; box.textContent = e.message; }
+};
 /* ---- 版本历史与一键回滚 ---- */
 let __syVerFolder = '';
 window.closeVersions = () => { const m = $('sy-ver-dlg'); if(m) m.hidden = true; };
 window.openVersions = async (id) => {
   __syVerFolder = id;
   const m = $('sy-ver-dlg'); if(m.parentNode !== document.body) document.body.appendChild(m);
+  const dbox = $('sy-ver-diff'); if(dbox){ dbox.style.display='none'; dbox.textContent=''; }
   $('sy-ver-title').textContent = t('sync.versionsTitle',{id});
   $('sy-ver-hint').textContent = t('sync.versionsHint');
   m.hidden = false;
@@ -61,6 +112,7 @@ window.renderVersions = async () => {
           <span class="badge ${v.current?'g':''}">${v.current?t('sync.verCurrent'):esc(v.by)}</span>
           <span class="dim">${esc(fmtTs(v.ts_ms))}</span><span class="dim">${fmtSize(v.size)}</span><span class="mono dim" title="${esc(v.hash)}">${esc(String(v.hash).slice(0,10))}…</span>
           <span class="spacer" style="flex:1"></span>
+          <button class="sm ghost" onclick="diffVersion(decodeURIComponent('${q(rel)}'), decodeURIComponent('${q(v.id)}'))" title="${esc(t('sync.diffBtn'))}">±</button>
           <button class="sm" onclick="restoreVersion(decodeURIComponent('${q(rel)}'), decodeURIComponent('${q(v.id)}'))">${t('sync.restore')}</button>
         </div>`).join('')
       }</div>`;

@@ -267,9 +267,18 @@ stardust sync trust work <device-id> / stardust sync untrust work <device-id> / 
 stardust sync versions work [path]                 # per-file version history (last 10 by default, --max-versions N)
 stardust sync restore work path/to/file [--version <id>]   # roll back; restored content syncs to peers as a new version
 stardust sync stats [work]                         # uploads/downloads/bytes/blocks/conflicts/restores/versions
+
+# v16: selective sync, retention, bandwidth limit, chain verify, diff, discovery & relay
+stardust sync select work --set docs,src/app       # sync only these sub-paths (--add/--remove/--all; empty = all)
+stardust sync retention work --days 30 --bytes 104857600   # keep versions by age and total size (0 = unlimited)
+stardust sync limit work --kbps 2000               # per-folder bandwidth cap (0 = unlimited)
+stardust sync verify work                          # verify version blobs and the version hash chain
+stardust sync diff work docs/a.md [--from <id>] [--to <id|current>]   # version diff preview (line-level for text)
+stardust sync discover work on / stardust sync relay work on / stardust sync discovered   # global discovery / rendezvous relay / list discovered
 ```
 
-- Each synced content state is archived under `<storage>/versions/<folder>/` (also the local content overwritten or deleted by a peer), so `restore` works as an undo for sync; `.stardustignore` in the folder root (one rule per line, `#` comments, ignored itself) is local-only and not synced.
+- Each synced content state is archived under `<storage>/versions/<folder>/` (also the local content overwritten or deleted by a peer), so `restore` works as an undo for sync; version entries carry a `prev/chain` hash chain that `verify` checks. `.stardustignore` in the folder root (one rule per line, `#` comments, supports `*`/`?`/`**`/`!` negation, ignored itself) is local-only and not synced.
+- v16 sync additions: blocks ≥512 B are LZ4-compressed on the wire when that saves ≥5%; downloaded files get mtime and Unix permission bits restored (creation time is recorded only); selective sync scans/downloads only whitelisted sub-paths; the ⚙ button on each folder opens an advanced panel (selective sync / retention / limit / discovery / relay / verify) and ± on a version row shows a diff preview. Benchmark: `python3 bench/bench_sync.py --md docs/BENCH_SYNC.md`.
 - Per-folder device allowlist (`trust`): when non-empty, index/manifest/block messages from any other device are ignored; folder add/remove, trust changes, mode changes and restores are written to the core audit log.
 - The sync password is never stored: only the gossip topic derived from it (BLAKE3, domain `stardust.sync.folder.v1`) is persisted; you can also pass it via `STARDUST_SYNC_SECRET`.
 - The index (relative path / size / mtime / BLAKE3 / tombstone) is broadcast in gossip chunks and merged with a "newest wins" rule; file contents travel through iroh-blobs.

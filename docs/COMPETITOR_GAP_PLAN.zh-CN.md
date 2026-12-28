@@ -384,7 +384,19 @@ QUIC 直连/relay 均失败时按顺序尝试，全部失败返回聚合错误�
 - `cargo test --workspace` 全过（sync 新增 `ignore_file_trust_mode_and_prune` 单测：`.stardustignore` 解析、`trusted_ok`、`norm_mode`、`prune_plan`）。
 - 两节点回环 e2e（`/tmp/sd_sync_e2e.py`，独立数据目录 + 本地 sync 插件，38 项断言全 PASS）：双向同步 v1→v2→v3、版本列表（≥3 版、来源 local/remote、当前标记、内容文件存在）、回滚到上一版本并同步对端、按版本 ID 回滚、删除墓碑同步 + 对端删除前内容可恢复且恢复后回传、`.stardustignore` 排除 `*.log` 与 `secret/` 且正常文件继续同步、send-only↔receive-only（只发→只收送达、只收端本地新增不外发、只收端本地篡改被远端覆盖且旧内容可回滚、只发端忽略对端删除）、设备信任名单（名单不含对端时双向全部忽略，互加信任后恢复，untrust 生效）、`sync stats` 统计、审计包含 sync_folder_add/restore/trust/untrust、restore 拒绝 `../etc/passwd`、mode 未知值回退 both。
 
-### 17.3 诚实边界
+### 17.3 v16 同步增强（P0–P2 落地状态，详见 `docs/SYNC_VS_SYNCTHING.zh-CN.md` §4–§6 与 `docs/BENCH_SYNC.md`）
+- **全球发现 / 会合中继**：`sync discover <目录> on|off` 把目录 ID 匿名广播到全局发现主题（`sha256("stardust-sync-discover-v1")` 32 字节 hex，只含目录 ID/在线时间，不含文件内容）；`sync relay <目录> on|off` 让节点作为会合中继缓存并应答 `who` 查询的设备在线信息；`sync discovered` 查看；防伪造仍按「device 必须等于 gossip 信封验签 from」。
+- **选择性同步**：`sync select <目录> [--set a,b | --add p | --remove p | --all]`，`Folder.selected` 白名单在扫描、索引广播、合并下载、删除全部生效；界面目录行 ⚙ 浮层设置。
+- **自动压缩传输**：块 ≥512B 且 LZ4 压缩后 ≤ 原文 95% 时以 `enc=lz4` 发包并带原始长度，否则 `enc=raw`；接收端解压后仍逐块校验 BLAKE3；纯 Rust 实现无新依赖。
+- **保留权限位与时间**：`Entry.mode`（Unix `0o7777`）+ `Entry.btime_ms`（创建时间 best-effort，仅记录）；下载落盘 `apply_file_meta` 回写 mtime + 权限位；索引/清单/块下载结构均 `serde(default)` 兼容旧端。
+- **版本保留策略**：`sync retention <目录> [--days N] [--bytes N] [--reset]`，归档时按数量/时间/总大小裁剪并写审计。
+- **校验链与差异预览**：`VersionEntry.prev/chain = BLAKE3(prev|hash)`，`sync verify <目录>` 逐条校验；`sync diff <目录> <路径> [--from|--to <版本ID|current>]` 文本行级 LCS、二进制仅比哈希；界面 ± 按钮。
+- **带宽限速**：`sync limit <目录> --kbps N`，服务端出块 1 秒字节窗口 + 请求端每秒块数上限。
+- **`.stardustignore` 升级**：支持 `**` 跨目录与 `!` 取反（后命中覆盖先命中；无斜杠字面规则保留旧版子串语义）。
+- **顺带修复**：导出临时文件名并发冲突导致偶发「落盘失败」；大文件清单服务端缓存（按 size+mtime 失效，避免每个块请求重算整文件哈希）。
+- **仍缺**：版本库静态加密、桌面托盘/开机自启、属主/xattr/ACL/符号链接语义、全局 QoS、万级文件与第三方同机对拍。
+
+### 17.4 诚实边界（v14 原始记录，v16 更新见 17.3）
 - 版本库不做压缩/加密（依赖本机磁盘），仅按数量裁剪（不按时间/空间）；权限位、属主、xattr 不随文件同步；从未被任何设备索引过的内容无法恢复。
 - 信任名单是应用层过滤（知道目录 ID 与同步密码的设备仍可订阅同一 gossip 主题收到密文流量），索引与文件名在频道内可见；审计为本地未签名 JSONL。
 - 未做与 Syncthing 的同机实测对拍；无移动端/原生桌面 GUI；无带宽限速/选择性同步/全局发现与中继生态。

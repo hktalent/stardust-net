@@ -510,7 +510,9 @@ async fn export_from_store(shared: &Arc<Shared>, hash_hex: &str, dest: &str) -> 
     if let Some(parent) = dest_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
-    let tmp = dest_path.with_extension(format!("sdpart{}", std::process::id()));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dest_path.with_extension(format!("sdpart{}-{}-{}", std::process::id(), now_ms(), seq));
     let _ = std::fs::remove_file(&tmp);
     shared.store.blobs().export(h, &tmp).await.map_err(|e| format!("导出失败: {e}"))?;
     std::fs::rename(&tmp, &dest_path).map_err(|e| format!("落盘失败: {e}"))?;

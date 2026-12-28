@@ -21,12 +21,38 @@
           <div id="sync-list"></div>
         </div>
 
+<!-- 浮动图层：同步目录高级设置（选择性同步 / 版本保留 / 限速 / 全球发现与会合中继） -->
+<div class="sy-modal" id="sy-set-dlg" hidden onclick="if(event.target===this)closeSyncSettings()">
+  <div class="sy-dialog" role="dialog" aria-modal="true" style="max-width:640px">
+    <div class="sy-dialog-head"><b id="sy-set-title"></b><button class="sy-x" onclick="closeSyncSettings()">×</button></div>
+    <div class="sy-hint" data-i="sync.settingsHint"></div>
+    <label class="f"><span data-i="sync.selLabel"></span><input type="text" id="sy-set-select" placeholder="docs, src/app"></label>
+    <div class="row">
+      <label class="f" style="flex:1"><span data-i="sync.daysLabel"></span><input type="number" id="sy-set-days" min="0" value="0"></label>
+      <label class="f" style="flex:1"><span data-i="sync.mbLabel"></span><input type="number" id="sy-set-mb" min="0" value="0"></label>
+      <label class="f" style="flex:1"><span data-i="sync.kbpsLabel"></span><input type="number" id="sy-set-kbps" min="0" value="0"></label>
+    </div>
+    <div class="row" style="gap:16px;flex-wrap:wrap">
+      <label class="row" style="gap:6px"><input type="checkbox" id="sy-set-discover"> <span data-i="sync.discoverLabel"></span></label>
+      <label class="row" style="gap:6px"><input type="checkbox" id="sy-set-relay"> <span data-i="sync.relayLabel"></span></label>
+    </div>
+    <div class="sy-hint" data-i="sync.discoverHint"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button class="sm ghost" id="sy-set-verify" onclick="verifySyncFolder()" data-i="sync.verifyBtn"></button>
+      <button class="sm ghost" onclick="closeSyncSettings()" data-i="sync.cancel"></button>
+      <button class="primary sm" onclick="saveSyncSettings()" data-i="sync.save"></button>
+    </div>
+    <div class="sy-hint" id="sy-set-result"></div>
+  </div>
+</div>
+
 <!-- 浮动图层：文件版本历史与一键回滚 -->
 <div class="sy-modal" id="sy-ver-dlg" hidden onclick="if(event.target===this)closeVersions()">
   <div class="sy-dialog" role="dialog" aria-modal="true" style="max-width:760px">
     <div class="sy-dialog-head"><b id="sy-ver-title">版本历史</b><button class="sy-x" onclick="closeVersions()">×</button></div>
     <div class="sy-hint" id="sy-ver-hint"></div>
-    <div id="sy-ver-list" style="max-height:52vh;overflow:auto"></div>
+    <div id="sy-ver-list" style="max-height:44vh;overflow:auto"></div>
+    <div id="sy-ver-diff" class="mono" style="display:none;max-height:26vh;overflow:auto;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:8px;font-size:12px;white-space:pre-wrap"></div>
   </div>
 </div>
 

@@ -267,9 +267,18 @@ stardust sync trust work <设备号> / stardust sync untrust work <设备号> / 
 stardust sync versions work [文件路径]                 # 文件版本历史（默认每路径保留最近 10 版，--max-versions N 可调）
 stardust sync restore work 路径/文件 [--version <版本ID>]   # 一键回滚；恢复后的内容作为新版本同步给对端
 stardust sync stats [work]                         # 上传/下载文件数、字节、块数、冲突、回滚、版本数
+
+# v16：选择性同步、版本保留、限速、校验链、差异预览、全球发现与会合中继
+stardust sync select work --set docs,src/app       # 只同步这些子路径（--add/--remove/--all 可调；空 = 全部）
+stardust sync retention work --days 30 --bytes 104857600   # 版本保留：天数与版本库总大小上限（0 = 不限）
+stardust sync limit work --kbps 2000               # 目录带宽上限（0 = 不限）
+stardust sync verify work                          # 校验版本库文件哈希与版本校验链
+stardust sync diff work docs/a.md [--from <版本ID>] [--to <版本ID|current>]   # 版本差异预览（文本行级 diff）
+stardust sync discover work on / stardust sync relay work on / stardust sync discovered   # 全球发现 / 会合中继 / 查看已发现
 ```
 
-- 每份被索引过的内容都会归档到 `<storage>/versions/<目录>/`（含被对端覆盖或删除前的本地内容），`restore` 相当于同步的「撤销」；目录根部 `.stardustignore`（每行一条，`#` 注释，自身不同步）只在本地生效。
+- 每份被索引过的内容都会归档到 `<storage>/versions/<目录>/`（含被对端覆盖或删除前的本地内容），`restore` 相当于同步的「撤销」；版本条目带 `prev/chain` 校验链，`verify` 可逐版本核验。目录根部 `.stardustignore`（每行一条，`#` 注释，支持 `*`/`?`/`**`/`!` 取反，自身不同步）只在本地生效。
+- v16 同步增强：块 ≥512B 且可压缩时自动 LZ4 压缩传输；下载落盘回写修改时间与 Unix 权限位（创建时间只记录不回写）；选择性同步只扫描/下载白名单子路径；界面目录行 ⚙ 打开「高级设置」浮层（选择性同步 / 保留策略 / 限速 / 发现 / 中继 / 校验），版本行 ± 查看差异预览。基准脚本：`python3 bench/bench_sync.py --md docs/BENCH_SYNC.md`。
 - 每目录设备信任名单（`trust`）：名单非空时忽略名单外设备的一切同步消息；目录增删、信任名单与模式变更、回滚都会写入核心审计日志。
 - 同步密码不落盘：只保存用它派生出的 gossip topic（BLAKE3，`stardust.sync.folder.v1` 域）；也可用环境变量 `STARDUST_SYNC_SECRET` 提供。
 - 索引（相对路径 / 大小 / mtime / BLAKE3 / 墓碑）gossip 分片广播，按「新者胜」合并；文件内容经 iroh-blobs 传输。

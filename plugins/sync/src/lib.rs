@@ -76,6 +76,24 @@ pub struct Folder {
     /// 每个路径保留的历史版本数量上限（默认 10）
     #[serde(default = "default_max_versions")]
     pub max_versions: usize,
+    /// 版本保留策略（P0）：按时间保留，0 = 不按时间清理（单位：天）
+    #[serde(default)]
+    pub max_age_days: u64,
+    /// 版本保留策略（P0）：版本库总大小上限（字节），0 = 不限；超出时从最旧版本开始删
+    #[serde(default)]
+    pub max_bytes: u64,
+    /// 选择性同步（P1）：只同步这些子路径（相对路径或目录前缀，如 `docs`、`src/app`）；空 = 全部
+    #[serde(default)]
+    pub selected: Vec<String>,
+    /// 全球发现（v16）：把目录 ID 匿名广播到全局发现主题，便于经种子/优质节点发现同目录设备
+    #[serde(default)]
+    pub discover: bool,
+    /// 发现/会合中继（v16）：为发现的目录缓存设备在线信息并应答 `who` 查询
+    #[serde(default)]
+    pub relay: bool,
+    /// 带宽上限（kbps，0 = 不限）；同时作用于块请求节奏与服务端出块字节数（P1 限速）
+    #[serde(default)]
+    pub limit_kbps: u64,
 }
 
 pub fn default_mode() -> String {
@@ -96,6 +114,11 @@ pub struct VersionEntry {
     /// local（本地新内容）/ remote（远端同步落盘）/ remote-overwrite（远端覆盖前的本地内容）/
     /// deleted-local（同步删除前的本地内容）/ conflict-local（冲突另存前的本地内容）/ restored（回滚产生）
     pub by: String,
+    /// 校验链（P2）：前一个版本的内容哈希（空 = 链根）；chain = blake3(prev + "|" + hash)
+    #[serde(default)]
+    pub prev: String,
+    #[serde(default)]
+    pub chain: String,
 }
 
 /// 每个同步目录的运行统计（用于 `sync stats` 与界面展示）。
@@ -122,6 +145,12 @@ pub struct Entry {
     pub hash: String,
     #[serde(default)]
     pub deleted: bool,
+    /// 权限位（Unix mode & 0o7777；0 = 未知/不保留，兼容旧端）
+    #[serde(default)]
+    pub mode: u32,
+    /// 文件创建时间 ms（best-effort：Unix birthtime，0 = 未知；仅记录/展示，不回写）
+    #[serde(default)]
+    pub btime_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -137,6 +166,8 @@ struct PendingDownload {
     hash: String,
     size: u64,
     mtime_ms: u64,
+    mode: u32,
+    btime_ms: u64,
     dest: String,
     /// 已重试次数
     attempts: u32,
@@ -157,6 +188,8 @@ struct BlockWait {
     hash: String,
     size: u64,
     mtime_ms: u64,
+    mode: u32,
+    btime_ms: u64,
     dest: String,
     first_req_ms: u64,
 }
@@ -168,6 +201,8 @@ struct BlockDownload {
     hash: String,
     size: u64,
     mtime_ms: u64,
+    mode: u32,
+    btime_ms: u64,
     dest: String,
     manifest: FileManifest,
     have: Vec<bool>,
@@ -235,6 +270,69 @@ pub fn safe_rel(rel: &str) -> Result<String, String> {
 }
 
 /// 是否被忽略规则命中。`ignore` 是用户附加规则（子串或 `*.ext` 后缀，大小写不敏感）。
+/// gitignore 风格通配：`*`/`?` 在单段内匹配，`**` 跨目录（匹配 0..n 个路径段）。
+fn glob_match(pat: &str, s: &str) -> bool {
+    fn seg(p: &[u8], s: &[u8]) -> bool {
+        let (mut pi, mut si, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
+        while si < s.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) { pi += 1; si += 1; }
+            else if pi < p.len() && p[pi] == b'*' { star = pi; mark = si; pi += 1; }
+            else if star != usize::MAX { pi = star + 1; mark += 1; si = mark; }
+            else { return false; }
+        }
+        while pi < p.len() && p[pi] == b'*' { pi += 1; }
+        pi == p.len()
+    }
+    fn rec(p: &[&str], t: &[&str]) -> bool {
+        if p.is_empty() { return t.is_empty(); }
+        if p[0] == "**" {
+            for k in 0..=t.len() {
+                if rec(&p[1..], &t[k..]) { return true; }
+            }
+            return false;
+        }
+        if t.is_empty() { return false; }
+        if seg(p[0].as_bytes(), t[0].as_bytes()) { rec(&p[1..], &t[1..]) } else { false }
+    }
+    let pv: Vec<&str> = pat.split('/').filter(|x| !x.is_empty()).collect();
+    let tv: Vec<&str> = s.split('/').filter(|x| !x.is_empty()).collect();
+    rec(&pv, &tv)
+}
+
+/// 单条 ignore 规则是否命中（`rel` 为小写相对路径，`name` 为小写文件名）。
+fn ignore_rule_hits(pat: &str, rel: &str, name: &str) -> bool {
+    if pat.is_empty() { return false; }
+    let dir_only = pat.ends_with('/');
+    let pat = pat.trim_end_matches('/');
+    if pat.is_empty() { return false; }
+    let anchored = pat.starts_with('/');
+    let pat = pat.trim_start_matches('/');
+    let segs: Vec<&str> = rel.split('/').collect();
+    if dir_only {
+        // 目录规则：命中路径中任一祖先目录
+        let mut acc = String::new();
+        for (i, seg) in segs.iter().enumerate() {
+            if i == segs.len() - 1 { break; }
+            if !acc.is_empty() { acc.push('/'); }
+            acc.push_str(seg);
+            let hit = if !pat.contains('/') { glob_match(pat, seg) } else { glob_match(pat, &acc) };
+            if hit { return true; }
+        }
+        return false;
+    }
+    if !pat.contains('/') {
+        // 无斜杠：匹配文件名或任一目录段；纯字面规则同时保留旧版的子串匹配语义（如 `secret` 命中 `my-secret.txt`）
+        if !pat.contains('*') && !pat.contains('?') && rel.contains(pat) {
+            return true;
+        }
+        segs.iter().any(|seg| glob_match(pat, seg)) || glob_match(pat, name)
+    } else if anchored {
+        glob_match(pat, rel)
+    } else {
+        glob_match(pat, rel)
+    }
+}
+
 pub fn is_ignored(rel: &str, name: &str, ignore: &[String]) -> bool {
     let lower_name = name.to_ascii_lowercase();
     if IGNORE_NAMES.contains(&lower_name.as_str()) {
@@ -244,25 +342,20 @@ pub fn is_ignored(rel: &str, name: &str, ignore: &[String]) -> bool {
         return true;
     }
     let lower_rel = rel.to_ascii_lowercase();
+    // 规则按顺序求值，后命中的规则覆盖前者；`!` 前缀取反（重新纳入同步）；支持 `**` 跨目录通配
+    let mut ignored = false;
     for rule in ignore {
         let r = rule.trim().to_ascii_lowercase();
-        if r.is_empty() {
+        if r.is_empty() || r.starts_with('#') {
             continue;
         }
-        if let Some(ext) = r.strip_prefix("*.") {
-            if lower_name.ends_with(&format!(".{ext}")) {
-                return true;
-            }
-        } else if r.ends_with('/') {
-            let d = r.trim_end_matches('/');
-            if lower_rel.split('/').any(|seg| seg == d) {
-                return true;
-            }
-        } else if lower_rel.contains(&r) {
-            return true;
+        let (neg, pat) = if let Some(rest) = r.strip_prefix('!') { (true, rest.trim()) } else { (false, r.as_str()) };
+        let pat = pat.strip_prefix("./").unwrap_or(pat);
+        if ignore_rule_hits(pat, &lower_rel, &lower_name) {
+            ignored = !neg;
         }
     }
-    false
+    ignored
 }
 
 /// 相对路径所在目录（posix 风格），顶层文件返回空串。
@@ -585,6 +678,14 @@ pub struct SyncPlugin {
     /// 每个目录的运行统计
     stats: BTreeMap<String, SyncStats>,
     stats_dirty: bool,
+    /// 全球发现/会合中继：已知目录 `directory_id -> {name, relay, devices:{node:ts}, updated_ms}`
+    discovered: BTreeMap<String, Value>,
+    /// 清单缓存（P0 性能）：`folder|rel` -> (size, mtime_ms, manifest)，避免每个 blk_req 都重算整文件哈希
+    man_cache: BTreeMap<String, (u64, u64, FileManifest)>,
+    /// 限速状态：folder_id -> (窗口起始 ms, 本窗口已发出字节)
+    serve_rate: BTreeMap<String, (u64, u64)>,
+    /// 是否已加入全局发现主题
+    discover_joined: bool,
 }
 
 fn fnv1a(s: &str) -> u64 {
@@ -727,7 +828,9 @@ impl SyncPlugin {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
-        list.push(VersionEntry { id: vid, rel: rel.to_string(), ts_ms: now, size, hash: hash.to_string(), by: by.to_string() });
+        let prev_hash = list.iter().rev().find(|v| v.rel == rel).map(|v| v.hash.clone()).unwrap_or_default();
+        let chain = blake3_hex(format!("{prev_hash}|{hash}").as_bytes());
+        list.push(VersionEntry { id: vid, rel: rel.to_string(), ts_ms: now, size, hash: hash.to_string(), by: by.to_string(), prev: prev_hash, chain });
         let keep = folder.max_versions.max(1);
         let plan = prune_plan(&list, rel, keep);
         for v in &plan {
@@ -735,6 +838,33 @@ impl SyncPlugin {
         }
         if !plan.is_empty() {
             list.retain(|v| !(v.rel == rel && plan.iter().any(|p| p.id == v.id)));
+        }
+        // 版本保留策略（P0）：按时间（max_age_days）与版本库总大小（max_bytes）裁剪
+        if folder.max_age_days > 0 {
+            let cutoff = now.saturating_sub(folder.max_age_days.saturating_mul(86_400_000));
+            let old: Vec<VersionEntry> = list.iter().filter(|v| v.ts_ms < cutoff).cloned().collect();
+            for v in &old {
+                let _ = std::fs::remove_file(self.version_path(&folder.id, &v.rel, &v.id));
+            }
+            if !old.is_empty() {
+                list.retain(|v| !old.iter().any(|o| o.id == v.id));
+            }
+        }
+        if folder.max_bytes > 0 {
+            let total: u64 = list.iter().map(|v| v.size).sum();
+            if total > folder.max_bytes {
+                let mut oldest = list.clone();
+                oldest.sort_by_key(|v| v.ts_ms);
+                let mut cur = total;
+                for v in oldest {
+                    if cur <= folder.max_bytes {
+                        break;
+                    }
+                    let _ = std::fs::remove_file(self.version_path(&folder.id, &v.rel, &v.id));
+                    cur = cur.saturating_sub(v.size);
+                    list.retain(|x| x.id != v.id);
+                }
+            }
         }
         self.versions.insert(folder.id.clone(), list);
         self.save_versions(&folder.id);
@@ -893,6 +1023,466 @@ impl SyncPlugin {
         })
     }
 
+    /// 带宽上限（P1）：`sync limit <目录ID> [--kbps N]`（0 = 不限）。
+    fn cmd_limit(&mut self, args: &[String]) -> Result<Value, String> {
+        let id = args.first().ok_or("用法: sync limit <目录ID> [--kbps N]")?.clone();
+        let Some(pos) = self.folders.iter().position(|f| f.id == id) else {
+            return Err(format!("未找到同步目录 {id}"));
+        };
+        let mut kbps = self.folders[pos].limit_kbps;
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--kbps" => {
+                    i += 1;
+                    kbps = args.get(i).ok_or("--kbps 缺少参数值")?.parse::<u64>().map_err(|_| "--kbps 需要非负整数")?;
+                }
+                "--off" | "--reset" => kbps = 0,
+                a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
+                _ => {}
+            }
+            i += 1;
+        }
+        if args.len() > 1 {
+            self.folders[pos].limit_kbps = kbps;
+            self.save_folders();
+            self.audit("sync_limit", &id, true, json!({"limit_kbps": kbps}));
+        }
+        Ok(json!({
+            "folder": id,
+            "limit_kbps": self.folders[pos].limit_kbps,
+            "note": "0 = 不限速；非 0 时同时限制本端出块速率（按字节窗口）与请求节奏（每秒可请求的块数）。",
+        }))
+    }
+
+    /// 版本库完整性校验（P2 校验链）：逐条校验版本文件哈希与 prev/chain 链接。
+    fn cmd_verify(&mut self, args: &[String]) -> Result<Value, String> {
+        let id = args.first().ok_or("用法: sync verify <目录ID>")?.clone();
+        let folder = self.folder(&id).cloned().ok_or_else(|| format!("未找到同步目录 {id}"))?;
+        let list = self.versions.get(&id).cloned().unwrap_or_default();
+        if list.is_empty() {
+            return Ok(json!({"folder": id, "checked": 0, "ok": true, "errors": [], "note": "版本库为空"}));
+        }
+        let mut by_rel: BTreeMap<String, Vec<VersionEntry>> = BTreeMap::new();
+        for v in &list {
+            by_rel.entry(v.rel.clone()).or_default().push(v.clone());
+        }
+        let mut checked = 0usize;
+        let mut errors: Vec<Value> = Vec::new();
+        let mut notes = 0usize;
+        for (rel, mut vs) in by_rel {
+            vs.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then(a.id.cmp(&b.id)));
+            let mut prev: Option<VersionEntry> = None;
+            for v in vs {
+                checked += 1;
+                let p = self.version_path(&folder.id, &rel, &v.id);
+                match std::fs::read(&p) {
+                    Ok(bytes) => {
+                        let h = blake3_hex(&bytes);
+                        if h != v.hash {
+                            errors.push(json!({"rel": rel, "version": v.id, "error": "文件内容哈希与记录不一致", "expect": v.hash, "actual": h}));
+                        }
+                    }
+                    Err(e) => errors.push(json!({"rel": rel, "version": v.id, "error": format!("版本文件缺失或不可读: {e}")})),
+                }
+                let expect_chain = blake3_hex(format!("{}|{}", v.prev, v.hash).as_bytes());
+                if v.chain.is_empty() {
+                    notes += 1; // 旧版本无校验链，跳过链检查（向后兼容）
+                } else if v.chain != expect_chain {
+                    errors.push(json!({"rel": rel, "version": v.id, "error": "校验链自校验失败（chain 与 prev/hash 不符）"}));
+                } else if let Some(pv) = &prev {
+                    if v.prev != pv.hash {
+                        errors.push(json!({"rel": rel, "version": v.id, "error": "校验链断裂（prev 与上一版本哈希不符）", "prev": v.prev, "prev_expected": pv.hash}));
+                    }
+                } else if !v.prev.is_empty() {
+                    notes += 1; // 前序版本已被保留策略裁剪：链根不可核验，但不视为错误
+                }
+                prev = Some(v);
+            }
+        }
+        let ok = errors.is_empty();
+        self.audit("sync_verify", &id, ok, json!({"checked": checked, "errors": errors.len()}));
+        Ok(json!({"folder": id, "checked": checked, "ok": ok, "errors": errors, "chain_root_or_legacy": notes}))
+    }
+
+    /// 版本差异预览（P2）：`sync diff <目录ID> <相对路径> [--from <版本ID|current>] [--to <版本ID|current>]`
+    fn cmd_diff(&mut self, args: &[String]) -> Result<Value, String> {
+        let id = args.first().ok_or("用法: sync diff <目录ID> <相对路径> [--from <版本ID|current>] [--to <版本ID|current>]")?.clone();
+        let rel = args.get(1).ok_or("缺少文件相对路径")?.clone();
+        let rel = safe_rel(&rel)?;
+        let folder = self.folder(&id).cloned().ok_or_else(|| format!("未找到同步目录 {id}"))?;
+        let mut from_id: Option<String> = None;
+        let mut to_id: Option<String> = None;
+        let mut i = 2usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--from" => { i += 1; from_id = Some(args.get(i).ok_or("--from 缺少参数值")?.clone()); }
+                "--to" => { i += 1; to_id = Some(args.get(i).ok_or("--to 缺少参数值")?.clone()); }
+                a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
+                _ => {}
+            }
+            i += 1;
+        }
+        let mut vs: Vec<VersionEntry> = self.versions.get(&id).map(|l| l.iter().filter(|v| v.rel == rel).cloned().collect()).unwrap_or_default();
+        vs.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then(a.id.cmp(&b.id)));
+        let read_ver = |vid: &str, folder: &Folder| -> Result<(Vec<u8>, String), String> {
+            if vid == "current" {
+                let p = std::path::Path::new(&folder.path).join(&rel);
+                let b = std::fs::read(&p).map_err(|e| format!("读取当前文件失败: {e}"))?;
+                let h = blake3_hex(&b);
+                return Ok((b, h));
+            }
+            let v = vs.iter().find(|v| v.id == vid).ok_or_else(|| format!("未找到版本 {vid}"))?;
+            let p = self.version_path(&folder.id, &rel, &v.id);
+            let b = std::fs::read(&p).map_err(|e| format!("读取版本文件失败: {e}"))?;
+            let h = blake3_hex(&b);
+            Ok((b, h))
+        };
+        let (from_label, to_label) = match (&from_id, &to_id) {
+            (None, None) => {
+                if vs.is_empty() { return Err("该文件没有历史版本（只有当前内容）".into()); }
+                // 默认：最近一个「内容与当前磁盘文件不同」的历史版本 → current；若当前内容本身就归档在版本库里，则对比最后两个版本
+                let cur_path = std::path::Path::new(&folder.path).join(&rel);
+                let cur_hash = std::fs::read(&cur_path).map(|b| blake3_hex(&b)).unwrap_or_default();
+                if let Some(v) = vs.iter().rev().find(|v| v.hash != cur_hash) {
+                    (v.id.clone(), "current".to_string())
+                } else if vs.len() >= 2 {
+                    (vs[vs.len() - 2].id.clone(), vs[vs.len() - 1].id.clone())
+                } else {
+                    (vs[0].id.clone(), "current".to_string())
+                }
+            }
+            _ => {
+                let to = to_id.clone().unwrap_or_else(|| "current".into());
+                let from = from_id.clone().unwrap_or_else(|| vs.last().map(|v| v.id.clone()).unwrap_or_else(|| "current".into()));
+                (from, to)
+            }
+        };
+        let (a, ha) = read_ver(&from_label, &folder)?;
+        let (b, hb) = read_ver(&to_label, &folder)?;
+        let mut out = json!({
+            "folder": id, "rel": rel, "from": from_label, "to": to_label,
+            "from_hash": ha, "to_hash": hb, "from_size": a.len(), "to_size": b.len(), "identical": ha == hb,
+        });
+        if ha != hb {
+            let texty = |x: &[u8]| x.len() <= 512 * 1024 && !x.iter().take(4096).any(|c| *c == 0);
+            if texty(&a) && texty(&b) {
+                let (diff, added, removed) = line_diff(&String::from_utf8_lossy(&a), &String::from_utf8_lossy(&b));
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("added".into(), json!(added));
+                    o.insert("removed".into(), json!(removed));
+                    o.insert("diff".into(), json!(diff));
+                }
+            } else if let Some(o) = out.as_object_mut() {
+                o.insert("binary".into(), json!(true));
+                o.insert("note".into(), json!("二进制文件只比较哈希与大小，不展示行级差异"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// 选择性同步（P1）：配置只同步哪些子路径。用法：
+    ///   sync select <目录ID>                      查看当前选择
+    ///   sync select <目录ID> --set docs,src/app   只同步这些子路径（逗号分隔；`--set ""` 清空 = 全部）
+    ///   sync select <目录ID> --add docs/notes     追加子路径
+    ///   sync select <目录ID> --remove docs/notes  移除子路径
+    ///   sync select <目录ID> --all                同步全部（清空选择）
+    fn cmd_select(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        let id = args.first().ok_or("用法: sync select <目录ID> [--set a,b | --add p | --remove p | --all]")?.clone();
+        let Some(pos) = self.folders.iter().position(|f| f.id == id) else {
+            return Err(format!("未找到同步目录 {id}"));
+        };
+        let mut sel = self.folders[pos].selected.clone();
+        let mut changed = false;
+        let mut i = 1usize;
+        let mut norm = |raw: &str| -> Result<String, String> {
+            let t = raw.trim().trim_matches('/').to_string();
+            if t.is_empty() {
+                return Ok(t);
+            }
+            if t.split('/').any(|seg| seg == ".." || seg.is_empty()) {
+                return Err(format!("非法子路径: {raw}"));
+            }
+            Ok(t)
+        };
+        while i < args.len() {
+            match args[i].as_str() {
+                "--set" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or("--set 缺少参数值")?;
+                    sel.clear();
+                    for part in raw.split(',') {
+                        let p = norm(part)?;
+                        if !p.is_empty() {
+                            sel.push(p);
+                        }
+                    }
+                    changed = true;
+                }
+                "--add" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or("--add 缺少参数值")?;
+                    for part in raw.split(',') {
+                        let p = norm(part)?;
+                        if !p.is_empty() && !sel.contains(&p) {
+                            sel.push(p);
+                            changed = true;
+                        }
+                    }
+                }
+                "--remove" | "--rm" => {
+                    i += 1;
+                    let raw = args.get(i).ok_or("--remove 缺少参数值")?;
+                    for part in raw.split(',') {
+                        let p = norm(part)?;
+                        sel.retain(|x| x != &p);
+                        changed = true;
+                    }
+                }
+                "--all" | "--clear" | "--reset" => {
+                    sel.clear();
+                    changed = true;
+                }
+                a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
+                _ => {}
+            }
+            i += 1;
+        }
+        if changed {
+            sel.sort();
+            sel.dedup();
+            self.folders[pos].selected = sel.clone();
+            self.save_folders();
+            self.audit("sync_select", &id, true, json!({"selected": sel}));
+            if self.folders[pos].enabled {
+                let _ = self.scan_and_broadcast(&id, cx, true);
+            }
+        }
+        Ok(json!({
+            "folder": id,
+            "selected": sel,
+            "mode": if sel.is_empty() { "all" } else { "selected" },
+            "changed": changed,
+            "note": "selected 为空 = 同步整个目录；非空 = 只扫描/下载这些子路径（可用 --add / --remove / --set / --all 调整）。",
+        }))
+    }
+
+    /// 版本保留策略（P0）：按时间（天）与版本库总大小上限裁剪历史版本。
+    fn cmd_retention(&mut self, args: &[String]) -> Result<Value, String> {
+        let id = args.first().ok_or("用法: sync retention <目录ID> [--days N] [--bytes N]")?.clone();
+        let Some(pos) = self.folders.iter().position(|f| f.id == id) else {
+            return Err(format!("未找到同步目录 {id}"));
+        };
+        let mut i = 1usize;
+        let mut changed = false;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--days" => {
+                    i += 1;
+                    let v = args.get(i).ok_or("--days 缺少参数值")?.parse::<u64>().map_err(|_| "--days 需要非负整数")?;
+                    self.folders[pos].max_age_days = v;
+                    changed = true;
+                }
+                "--bytes" => {
+                    i += 1;
+                    let v = args.get(i).ok_or("--bytes 缺少参数值")?.parse::<u64>().map_err(|_| "--bytes 需要非负整数（字节）")?;
+                    self.folders[pos].max_bytes = v;
+                    changed = true;
+                }
+                "--reset" => {
+                    self.folders[pos].max_age_days = 0;
+                    self.folders[pos].max_bytes = 0;
+                    changed = true;
+                }
+                a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
+                _ => {}
+            }
+            i += 1;
+        }
+        if changed {
+            self.save_folders();
+            self.audit("sync_retention", &id, true, json!({"max_age_days": self.folders[pos].max_age_days, "max_bytes": self.folders[pos].max_bytes}));
+        }
+        let f = &self.folders[pos];
+        Ok(json!({
+            "folder": id,
+            "max_age_days": f.max_age_days,
+            "max_bytes": f.max_bytes,
+            "max_versions": f.max_versions,
+            "note": "0 = 不限制；达到上限时在归档新版本时自动从最旧版本开始清理。",
+        }))
+    }
+
+    /// 全球发现 / 会合中继开关（v16）。
+    fn cmd_flag(&mut self, args: &[String], kind: FlagKind, cx: &mut Ctx) -> Result<Value, String> {
+        let (id, field) = match kind {
+            FlagKind::Discover => ("sync discover <目录ID> [on|off]", "discover"),
+            FlagKind::Relay => ("sync relay <目录ID> [on|off]", "relay"),
+        };
+        let id = args.first().ok_or_else(|| format!("用法: {id}"))?.clone();
+        let Some(pos) = self.folders.iter().position(|f| f.id == id) else {
+            return Err(format!("未找到同步目录 {id}"));
+        };
+        let cur = if matches!(kind, FlagKind::Discover) { self.folders[pos].discover } else { self.folders[pos].relay };
+        let on = match args.get(1).map(|s| s.to_ascii_lowercase()) {
+            None => cur,
+            Some(v) if matches!(v.as_str(), "on" | "1" | "true" | "yes" | "enable") => true,
+            Some(v) if matches!(v.as_str(), "off" | "0" | "false" | "no" | "disable") => false,
+            Some(other) => return Err(format!("参数需为 on/off，得到 {other}")),
+        };
+        if args.len() > 1 {
+            if matches!(kind, FlagKind::Discover) { self.folders[pos].discover = on; } else { self.folders[pos].relay = on; }
+            self.save_folders();
+            self.audit("sync_flag", &format!("{id}:{field}"), true, json!({"field": field, "on": on}));
+        }
+        let any_disc = self.folders.iter().any(|f| f.discover);
+        let any_relay = self.folders.iter().any(|f| f.relay);
+        if (any_disc || any_relay) && !self.discover_joined {
+            cx.effect(eff_gossip_join(DISCOVER_TOPIC));
+            self.discover_joined = true;
+        }
+        if on {
+            // 立即广播一次发现/中继公告
+            let f = self.folders[pos].clone();
+            if matches!(kind, FlagKind::Discover) || f.discover {
+                cx.effect(eff_gossip_send(DISCOVER_TOPIC, json!({"t": "dir", "id": f.id, "name": f.id, "device": self.node_id(), "relay": f.relay, "ts": self.host.now_ms()})));
+            }
+            if matches!(kind, FlagKind::Relay) || f.relay {
+                cx.effect(eff_gossip_send(DISCOVER_TOPIC, json!({"t": "relay", "device": self.node_id(), "ts": self.host.now_ms()})));
+            }
+            cx.effect(eff_gossip_send(DISCOVER_TOPIC, json!({"t": "who", "device": self.node_id(), "ts": self.host.now_ms()})));
+        }
+        Ok(json!({
+            "folder": id,
+            "field": field,
+            "enabled": on,
+            "global_discovery_topic": DISCOVER_TOPIC,
+            "note": "discover=把目录 ID 匿名广播到全局发现主题（不经目录密码，无法读取任何文件内容）；relay=本节点作为会合中继缓存并应答已知目录的设备在线信息，帮助 NAT 后节点互相发现。",
+        }))
+    }
+
+    fn cmd_discovered(&self) -> Value {
+        let now = self.host.now_ms();
+        let mut dirs = Vec::new();
+        let mut relays = Vec::new();
+        for (id, v) in &self.discovered {
+            if let Some(dev) = id.strip_prefix("relay:") {
+                relays.push(json!({"device": dev, "online": v.get("ts").and_then(Value::as_u64).map(|t| now.saturating_sub(t) < PEER_TTL_MS * 4).unwrap_or(false), "ts": v.get("ts")}));
+                continue;
+            }
+            let devices: Vec<Value> = v.get("devices").and_then(Value::as_object).map(|m| m.iter().map(|(d, t)| {
+                let ts = t.as_u64().unwrap_or(0);
+                json!({"device": d, "online": now.saturating_sub(ts) < PEER_TTL_MS * 4, "last_seen_ms": ts})
+            }).collect()).unwrap_or_default();
+            dirs.push(json!({
+                "id": id,
+                "name": v.get("name").cloned().unwrap_or(Value::Null),
+                "relay": v.get("relay").and_then(Value::as_bool).unwrap_or(false),
+                "updated_ms": v.get("updated_ms").cloned().unwrap_or(Value::Null),
+                "devices": devices,
+            }));
+        }
+        json!({"dirs": dirs, "relays": relays, "topic": DISCOVER_TOPIC})
+    }
+
+    /// 处理全局发现主题 `sync/discover/v1` 的消息（目录公告 / 中继公告 / who 会合查询）。
+    fn handle_discover(&mut self, from: &str, data: &Value, cx: &mut Ctx) {
+        // 防伪造：device 必须等于信封验签来源
+        if let Some(dev) = data.get("device").and_then(Value::as_str) {
+            if dev != from {
+                return;
+            }
+        }
+        let now = self.host.now_ms();
+        let mut dirty = false;
+        match data.get("t").and_then(Value::as_str) {
+            Some("dir") => {
+                let Some(id) = data.get("id").and_then(Value::as_str) else { return };
+                if valid_folder_id(id).is_err() || id == self.node_id() {
+                    return;
+                }
+                let entry = self.discovered.entry(id.to_string()).or_insert_with(|| json!({"devices": {}}));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("name".into(), data.get("name").cloned().unwrap_or(json!(id)));
+                    obj.insert("relay".into(), json!(data.get("relay").and_then(Value::as_bool).unwrap_or(false)));
+                    obj.insert("updated_ms".into(), json!(now));
+                    let devs = obj.entry("devices").or_insert_with(|| json!({}));
+                    if let Some(m) = devs.as_object_mut() {
+                        m.insert(from.to_string(), json!(now));
+                        // 只保留最近 64 台设备，避免无限增长
+                        if m.len() > 64 {
+                            let mut pairs: Vec<(String, u64)> = m.iter().map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0))).collect();
+                            pairs.sort_by_key(|(_, t)| std::cmp::Reverse(*t));
+                            pairs.truncate(64);
+                            *m = pairs.into_iter().map(|(k, t)| (k, json!(t))).collect();
+                        }
+                    }
+                }
+                dirty = true;
+                // 本节点是该目录的会合中继：立即回发已知设备列表
+                if self.folders.iter().any(|f| f.id == id && f.relay) {
+                    if let Some(entry) = self.discovered.get(id).cloned() {
+                        cx.effect(eff_gossip_send(DISCOVER_TOPIC, json!({"t": "dirs", "device": self.node_id(), "entries": [entry_with_id(id, &entry)], "ts": now})));
+                    }
+                }
+            }
+            Some("relay") => {
+                if from != self.node_id() {
+                    self.discovered.insert(format!("relay:{from}"), json!({"ts": now}));
+                    dirty = true;
+                }
+            }
+            Some("who") => {
+                if !self.folders.iter().any(|f| f.relay) || from == self.node_id() {
+                    return;
+                }
+                // 中继节点应答：返回缓存的目录与设备在线信息（会合信息，不含任何文件内容）
+                let entries: Vec<Value> = self.discovered.iter().filter(|(k, _)| !k.starts_with("relay:")).map(|(k, v)| entry_with_id(k, v)).collect();
+                if !entries.is_empty() {
+                    cx.effect(eff_gossip_send(DISCOVER_TOPIC, json!({"t": "dirs", "device": self.node_id(), "entries": entries, "ts": now})));
+                }
+            }
+            Some("dirs") => {
+                // 先把中继节点记下来
+                if let Some(dev) = data.get("device").and_then(Value::as_str) {
+                    if dev != self.node_id() {
+                        self.discovered.insert(format!("relay:{dev}"), json!({"ts": now}));
+                        dirty = true;
+                    }
+                }
+                if let Some(list) = data.get("entries").and_then(Value::as_array) {
+                    for ent in list {
+                        let Some(id) = ent.get("id").and_then(Value::as_str) else { continue };
+                        if valid_folder_id(id).is_err() || id == self.node_id() {
+                            continue;
+                        }
+                        let e = self.discovered.entry(id.to_string()).or_insert_with(|| json!({"devices": {}}));
+                        if let Some(obj) = e.as_object_mut() {
+                            obj.insert("name".into(), ent.get("name").cloned().unwrap_or(json!(id)));
+                            obj.insert("relay".into(), ent.get("relay").cloned().unwrap_or(json!(false)));
+                            obj.insert("updated_ms".into(), json!(now));
+                            let devs = obj.entry("devices").or_insert_with(|| json!({}));
+                            if let (Some(dst), Some(src)) = (devs.as_object_mut(), ent.get("devices").and_then(Value::as_object)) {
+                                for (d, t) in src {
+                                    let ts = t.as_u64().unwrap_or(0);
+                                    let cur = dst.get(d).and_then(Value::as_u64).unwrap_or(0);
+                                    if ts > cur {
+                                        dst.insert(d.clone(), json!(ts));
+                                    }
+                                }
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            let _ = self.host.kv_set("discovered", &json!(self.discovered));
+        }
+    }
+
     fn cmd_add(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         let mut path: Option<String> = None;
         let mut id: Option<String> = None;
@@ -956,6 +1546,7 @@ impl SyncPlugin {
             id: id.clone(), path: path_str.clone(), topic: topic.clone(), enabled: !disabled, ignore,
             added_ms: self.host.now_ms(), last_scan_ms: 0, last_broadcast_ms: 0, peers: BTreeMap::new(),
             mode, trusted: Vec::new(), max_versions,
+            max_age_days: 0, max_bytes: 0, selected: Vec::new(), discover: false, relay: false, limit_kbps: 0,
         };
         self.folders.push(f.clone());
         self.save_folders();
@@ -1108,7 +1699,7 @@ impl SyncPlugin {
     // 扫描 + 广播
     // -----------------------------------------------------------------------
 
-    fn walk(&self, root: &std::path::Path, dir: &std::path::Path, ignore: &[String], out: &mut Vec<(String, std::path::PathBuf, u64, u64)>) {
+    fn walk(&self, root: &std::path::Path, dir: &std::path::Path, ignore: &[String], out: &mut Vec<(String, std::path::PathBuf, u64, u64, u32, u64)>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for ent in rd.flatten() {
             let p = ent.path();
@@ -1137,7 +1728,7 @@ impl SyncPlugin {
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                out.push((rel, p, md.len(), mtime_ms));
+                out.push((rel, p, md.len(), mtime_ms, file_mode(&md), file_btime_ms(&md)));
             }
         }
     }
@@ -1168,7 +1759,7 @@ impl SyncPlugin {
         }
         let now = self.host.now_ms();
         let receive_only = folder.mode == "receive-only";
-        let mut found: Vec<(String, std::path::PathBuf, u64, u64)> = Vec::new();
+        let mut found: Vec<(String, std::path::PathBuf, u64, u64, u32, u64)> = Vec::new();
         let mut ignore = folder.ignore.clone();
         ignore.extend(load_ignore_file(&root));
         self.walk(&root, &root, &ignore, &mut found);
@@ -1178,14 +1769,18 @@ impl SyncPlugin {
         let limits = self.host.call(json!({"op": "limits"}));
         let max_file = limits.pointer("/data/max_sync_file_bytes").and_then(Value::as_u64).unwrap_or(u64::MAX);
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        for (rel, abs, size, mtime_ms) in found {
+        let mut mode_updates: Vec<(String, u32, u64)> = Vec::new();
+        for (rel, abs, size, mtime_ms, fmode, btime_ms) in found {
+            // 选择性同步（P1）：目录配置了 selected 子路径时，只扫描/同步命中的文件
+            if !path_selected(&folder.selected, &rel) {
+                continue;
+            }
             if size > max_file {
                 self.host.log("warn", &format!("[sync] 跳过超过策略上限的文件 {rel}（{size} > {max_file}）"));
                 continue;
             }
             seen.insert(rel.clone());
             match idx.files.get(&rel) {
-                Some(e) if !e.deleted && e.size == size && e.mtime_ms == mtime_ms => {}
                 _ => {
                     let Some(hash) = self.hash_of(&rel, &abs, size, mtime_ms) else { continue };
                     let same_as_old = idx.files.get(&rel).map(|e| !e.deleted && e.hash == hash).unwrap_or(false);
@@ -1194,9 +1789,22 @@ impl SyncPlugin {
                         self.archive_version(&folder, &rel, &abs, &hash, size, "local");
                         to_upload.push((rel.clone(), hash.clone()));
                     }
-                    idx.files.insert(rel, Entry { size, mtime_ms, hash, deleted: false });
+                    idx.files.insert(rel, Entry { size, mtime_ms, hash, deleted: false, mode: fmode, btime_ms });
                     changed = true;
                 }
+                Some(e) if !e.deleted && e.size == size && e.hash.len() == 64 && e.mtime_ms == mtime_ms && (e.mode == 0 || e.mode == fmode) => {
+                    // 内容未变但权限位变化：只更新索引元数据，不重新上传
+                    if e.mode != fmode {
+                        mode_updates.push((rel.clone(), fmode, btime_ms));
+                    }
+                }
+            }
+        }
+        for (rel, fmode, btime_ms) in mode_updates {
+            if let Some(ent) = idx.files.get_mut(&rel) {
+                ent.mode = fmode;
+                ent.btime_ms = btime_ms;
+                changed = true;
             }
         }
         // 本地删除 → 墓碑
@@ -1260,7 +1868,7 @@ impl SyncPlugin {
         let seq = self.host.random_hex(6);
         let total = chunks.len();
         for (i, chunk) in chunks.iter().enumerate() {
-            let files: Vec<Value> = chunk.iter().map(|(rel, e)| json!([rel, {"size": e.size, "mtime_ms": e.mtime_ms, "hash": e.hash, "deleted": e.deleted}])).collect();
+            let files: Vec<Value> = chunk.iter().map(|(rel, e)| json!([rel, {"size": e.size, "mtime_ms": e.mtime_ms, "hash": e.hash, "deleted": e.deleted, "mode": e.mode, "btime_ms": e.btime_ms}])).collect();
             cx.effect(eff_gossip_send(
                 &folder.topic,
                 json!({
@@ -1309,6 +1917,8 @@ impl SyncPlugin {
                 mtime_ms: obj.get("mtime_ms").and_then(Value::as_u64).unwrap_or(0),
                 hash: obj.get("hash").and_then(Value::as_str).unwrap_or("").to_string(),
                 deleted: obj.get("deleted").and_then(Value::as_bool).unwrap_or(false),
+                mode: obj.get("mode").and_then(Value::as_u64).unwrap_or(0) as u32 & 0o7777,
+                btime_ms: obj.get("btime_ms").and_then(Value::as_u64).unwrap_or(0),
             };
             if !e.deleted && (e.hash.len() != 64 || !e.hash.chars().all(|c| c.is_ascii_hexdigit())) {
                 continue;
@@ -1348,6 +1958,10 @@ impl SyncPlugin {
         let mut need_rebroadcast = false;
         let now = self.host.now_ms();
         for (rel, remote) in entries {
+            // 选择性同步（P1）：未选中的子路径既不下载也不删除本地文件
+            if !path_selected(&folder.selected, &rel) {
+                continue;
+            }
             let abs = root.join(&rel);
             let local = idx.files.get(&rel).cloned();
             // 只收不发：远端永远优先（本地改动被覆盖，覆盖前归档旧版本）
@@ -1431,7 +2045,8 @@ impl SyncPlugin {
                         let key = format!("{folder_id}|{rel}|{}", remote.hash);
                         self.block_wait.insert(key, BlockWait {
                             folder_id: folder_id.to_string(), rel: rel.clone(), hash: remote.hash.clone(),
-                            size: remote.size, mtime_ms: remote.mtime_ms, dest: abs.to_string_lossy().to_string(), first_req_ms: now,
+                            size: remote.size, mtime_ms: remote.mtime_ms, mode: remote.mode, btime_ms: remote.btime_ms,
+                            dest: abs.to_string_lossy().to_string(), first_req_ms: now,
                         });
                         if folder.enabled {
                             cx.effect(eff_gossip_send(&folder.topic, json!({"t": "man_req", "folder": folder_id, "rel": rel, "hash": remote.hash, "device": self.node_id()})));
@@ -1440,7 +2055,7 @@ impl SyncPlugin {
                         let req_id = format!("dl-{}", self.host.random_hex(8));
                         self.pending_downloads.insert(
                             req_id.clone(),
-                            PendingDownload { folder_id: folder_id.to_string(), rel: rel.clone(), hash: remote.hash.clone(), size: remote.size, mtime_ms: remote.mtime_ms, dest: abs.to_string_lossy().to_string(), attempts: 0 },
+                            PendingDownload { folder_id: folder_id.to_string(), rel: rel.clone(), hash: remote.hash.clone(), size: remote.size, mtime_ms: remote.mtime_ms, mode: remote.mode, btime_ms: remote.btime_ms, dest: abs.to_string_lossy().to_string(), attempts: 0 },
                         );
                         cx.effect(eff_blob_download(&req_id, &remote.hash, &abs.to_string_lossy()));
                     }
@@ -1496,15 +2111,8 @@ impl SyncPlugin {
             }
             return;
         }
-        // 还原 mtime，保证新者胜的判定一致
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let Some(t) = std::time::SystemTime::UNIX_EPOCH
-                .checked_add(std::time::Duration::from_millis(p.mtime_ms))
-            {
-                let _ = set_mtime(std::path::Path::new(&p.dest), t);
-            }
-        }
+        // 还原 mtime + 权限位（P1），保证新者胜的判定一致、可执行位等不丢失
+        apply_file_meta(std::path::Path::new(&p.dest), p.mtime_ms, p.mode);
         if let Some(f) = self.folder(&p.folder_id).cloned() {
             self.archive_version(&f, &p.rel, std::path::Path::new(&p.dest), &p.hash, p.size, "remote");
         }
@@ -1513,7 +2121,7 @@ impl SyncPlugin {
             s.bytes_downloaded += p.size;
         });
         let mut idx = self.indexes.get(&p.folder_id).cloned().unwrap_or_default();
-        idx.files.insert(p.rel.clone(), Entry { size: p.size, mtime_ms: p.mtime_ms, hash: p.hash.clone(), deleted: false });
+        idx.files.insert(p.rel.clone(), Entry { size: p.size, mtime_ms: p.mtime_ms, hash: p.hash.clone(), deleted: false, mode: p.mode, btime_ms: p.btime_ms });
         idx.clock += 1;
         self.indexes.insert(p.folder_id.clone(), idx.clone());
         self.save_index(&p.folder_id);
@@ -1527,9 +2135,29 @@ impl SyncPlugin {
     // 块级 rsync 增量：清单请求/响应、块请求/响应、组装完成
     // -----------------------------------------------------------------------
 
+    /// 带缓存的清单获取：文件 size/mtime 未变则直接复用上次清单（按 size+mtime 失效）。
+    fn manifest_cached(&mut self, folder: &Folder, rel: &str) -> Option<FileManifest> {
+        let abs = std::path::Path::new(&folder.path).join(rel);
+        let md = std::fs::metadata(&abs).ok()?;
+        let (size, mtime_ms) = (md.len(), file_mtime_ms(&md));
+        let ck = format!("{}|{}", folder.id, rel);
+        if let Some((s, m, mf)) = self.man_cache.get(&ck) {
+            if *s == size && *m == mtime_ms {
+                return Some(mf.clone());
+            }
+        }
+        let mf = manifest_of_file(&abs, BLOCK_SIZE).ok()?;
+        if self.man_cache.len() > 64 {
+            self.man_cache.clear();
+        }
+        self.man_cache.insert(ck, (size, mtime_ms, mf.clone()));
+        Some(mf)
+    }
+
     fn send_blk_req(&mut self, folder: &Folder, key: &str, now: u64, cx: &mut Ctx) {
         let Some(d) = self.block_downloads.get(key).cloned() else { return };
-        let miss: Vec<usize> = d.have.iter().enumerate().filter(|(_, h)| !**h).map(|(i, _)| i).take(8).collect();
+        let cap = if folder.limit_kbps == 0 { 8usize } else { ((folder.limit_kbps * 1000 / 8) / (BLOCK_SIZE as u64)).max(1) as usize };
+        let miss: Vec<usize> = d.have.iter().enumerate().filter(|(_, h)| !**h).map(|(i, _)| i).take(cap.min(8)).collect();
         if miss.is_empty() { return; }
         if let Some(dd) = self.block_downloads.get_mut(key) { dd.last_req_ms = now; dd.attempts = dd.attempts.saturating_add(1); }
         cx.effect(eff_gossip_send(&folder.topic, json!({"t": "blk_req", "folder": d.folder_id, "rel": d.rel, "hash": d.hash, "blocks": miss, "to": self.node_id(), "device": self.node_id()})));
@@ -1538,8 +2166,7 @@ impl SyncPlugin {
     fn on_man_req(&mut self, from: &str, folder: &Folder, data: &Value, cx: &mut Ctx) {
         let Some(rel) = data.get("rel").and_then(Value::as_str).and_then(|r| safe_rel(r).ok()) else { return };
         let Some(hash) = data.get("hash").and_then(Value::as_str).filter(|h| h.len() == 64) else { return };
-        let abs = std::path::Path::new(&folder.path).join(&rel);
-        let Ok(mf) = manifest_of_file(&abs, BLOCK_SIZE) else { return };
+        let Some(mf) = self.manifest_cached(folder, &rel) else { return };
         if mf.hash != hash { return; }
         self.host.log("info", &format!("[sync] 发送 {} 清单（{} 块）给 {}", rel, mf.blocks.len(), from));
         cx.effect(eff_gossip_send(&folder.topic, json!({"t": "man", "folder": folder.id, "rel": rel, "hash": hash, "manifest": mf, "to": from, "device": self.node_id()})));
@@ -1567,10 +2194,10 @@ impl SyncPlugin {
             // 本地文件已具备全部块：直接按清单组装/确认，无需传输
             let abs = root.join(&rel);
             if manifest_of_file(&abs, mf.block_size as usize).map(|m| m.hash == hash).unwrap_or(false) {
-                self.finish_block_download(&w.folder_id, &w.rel, &hash, w.size, w.mtime_ms, &w.dest, cx);
+                self.finish_block_download(&w.folder_id, &w.rel, &hash, w.size, w.mtime_ms, w.mode, w.btime_ms, &w.dest, cx);
             } else {
                 let req_id = format!("dl-{}", self.host.random_hex(8));
-                self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms, dest: w.dest.clone(), attempts: 0 });
+                self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms, mode: w.mode, btime_ms: w.btime_ms, dest: w.dest.clone(), attempts: 0 });
                 cx.effect(eff_blob_download(&req_id, &hash, &w.dest));
             }
             return;
@@ -1580,6 +2207,7 @@ impl SyncPlugin {
         self.host.log("info", &format!("[sync] {} 清单 {} 块，本地缺 {} 块，开始块增量下载", rel, mf.blocks.len(), missing.len()));
         self.block_downloads.insert(key.clone(), BlockDownload {
             folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms,
+            mode: w.mode, btime_ms: w.btime_ms,
             dest: w.dest, manifest: mf, have, last_req_ms: 0, attempts: 0,
         });
         self.send_blk_req(folder, &key, self.host.now_ms(), cx);
@@ -1590,9 +2218,14 @@ impl SyncPlugin {
         let Some(hash) = data.get("hash").and_then(Value::as_str).filter(|h| h.len() == 64) else { return };
         let to = data.get("to").and_then(Value::as_str).unwrap_or(from);
         let abs = std::path::Path::new(&folder.path).join(&rel);
-        let Ok(mf) = manifest_of_file(&abs, BLOCK_SIZE) else { return };
+        let Some(mf) = self.manifest_cached(folder, &rel) else { return };
         if mf.hash != hash { return; }
         let Some(req) = data.get("blocks").and_then(Value::as_array) else { return };
+        // 出块限速（P1）：limit_kbps>0 时按 1 秒窗口限制发出的原始字节数，超出则本轮不发，请求方按 BLOCK_RETRY_MS 重试
+        let now_ms = self.host.now_ms();
+        let budget = folder.limit_kbps * 1000 / 8;
+        let (win_start, used) = self.serve_rate.get(&folder.id).copied().unwrap_or((now_ms, 0));
+        let (win_start, mut used) = if folder.limit_kbps > 0 && now_ms.saturating_sub(win_start) >= 1000 { (now_ms, 0) } else { (win_start, used) };
         let mut sent = 0u64;
         for (n, idx) in req.iter().filter_map(Value::as_u64).enumerate() {
             if n >= 16 { break; }
@@ -1600,11 +2233,20 @@ impl SyncPlugin {
             if i >= mf.blocks.len() { continue; }
             let Some((bytes, bh)) = read_block(&abs, BLOCK_SIZE, i) else { continue };
             if bh != mf.blocks[i] { continue; }
+            if folder.limit_kbps > 0 && used.saturating_add(bytes.len() as u64) > budget {
+                break;
+            }
+            used = used.saturating_add(bytes.len() as u64);
             sent += 1;
+            // 自动压缩传输：块 ≥ 512B 时尝试 LZ4 块压缩，只有确实变小（≥5%）才压缩并标记 enc=lz4，否则原样发送
+            let (payload, enc) = encode_block_payload(&bytes);
             cx.effect(eff_gossip_send(&folder.topic, json!({
                 "t": "blk", "folder": folder.id, "rel": rel, "hash": hash, "index": i,
-                "data": b64_encode(&bytes), "to": to, "device": self.node_id(),
+                "data": payload, "enc": enc, "size": bytes.len(), "to": to, "device": self.node_id(),
             })));
+        }
+        if folder.limit_kbps > 0 {
+            self.serve_rate.insert(folder.id.clone(), (win_start, used));
         }
         if sent > 0 {
             let fid = folder.id.clone();
@@ -1620,7 +2262,18 @@ impl SyncPlugin {
         let Some(hash) = data.get("hash").and_then(Value::as_str) else { return };
         let Some(index) = data.get("index").and_then(Value::as_u64).map(|v| v as usize) else { return };
         let Some(b64) = data.get("data").and_then(Value::as_str) else { return };
-        let Some(bytes) = b64_decode(b64) else { return };
+        let enc = data.get("enc").and_then(Value::as_str).unwrap_or("raw");
+        let Some(mut bytes) = b64_decode(b64) else { return };
+        if enc == "lz4" {
+            let expect_size = data.get("size").and_then(Value::as_u64).unwrap_or(0) as usize;
+            match lz4_decompress(&bytes, expect_size) {
+                Some(d) => bytes = d,
+                None => {
+                    self.host.log("warn", &format!("[sync] 压缩块解压失败 {rel} #{index}，丢弃等待重发"));
+                    return;
+                }
+            }
+        }
         let key = format!("{}|{}|{}", folder.id, rel, hash);
         let Some(d) = self.block_downloads.get(&key).cloned() else { return };
         if index >= d.manifest.blocks.len() { return; }
@@ -1650,14 +2303,14 @@ impl SyncPlugin {
             match assemble_from_cache(&root, std::path::Path::new(&dd.dest), &dd.manifest) {
                 Ok(()) => {
                     self.host.log("info", &format!("[sync] 块增量组装完成 {}（{} 块）", dd.rel, dd.manifest.blocks.len()));
-                    self.finish_block_download(&dd.folder_id, &dd.rel, &dd.hash, dd.size, dd.mtime_ms, &dd.dest, cx);
+                    self.finish_block_download(&dd.folder_id, &dd.rel, &dd.hash, dd.size, dd.mtime_ms, dd.mode, dd.btime_ms, &dd.dest, cx);
                 }
                 Err(e) => {
                     self.host.log("warn", &format!("[sync] 块组装失败 {}: {e}，回退整文件下载", dd.rel));
                     let req_id = format!("dl-{}", self.host.random_hex(8));
                     let h = dd.hash.clone();
                     let dest = dd.dest.clone();
-                    self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: dd.folder_id, rel: dd.rel, hash: dd.hash, size: dd.size, mtime_ms: dd.mtime_ms, dest: dd.dest, attempts: 0 });
+                    self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: dd.folder_id, rel: dd.rel, hash: dd.hash, size: dd.size, mtime_ms: dd.mtime_ms, mode: dd.mode, btime_ms: dd.btime_ms, dest: dd.dest, attempts: 0 });
                     cx.effect(eff_blob_download(&req_id, &h, &dest));
                 }
             }
@@ -1666,10 +2319,8 @@ impl SyncPlugin {
         }
     }
 
-    fn finish_block_download(&mut self, folder_id: &str, rel: &str, hash: &str, size: u64, mtime_ms: u64, dest: &str, cx: &mut Ctx) {
-        if let Some(t) = std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(mtime_ms)) {
-            let _ = set_mtime(std::path::Path::new(dest), t);
-        }
+    fn finish_block_download(&mut self, folder_id: &str, rel: &str, hash: &str, size: u64, mtime_ms: u64, mode: u32, btime_ms: u64, dest: &str, cx: &mut Ctx) {
+        apply_file_meta(std::path::Path::new(dest), mtime_ms, mode);
         if let Some(f) = self.folder(folder_id).cloned() {
             self.archive_version(&f, rel, std::path::Path::new(dest), hash, size, "remote");
         }
@@ -1678,7 +2329,7 @@ impl SyncPlugin {
             s.bytes_downloaded += size;
         });
         let mut idx = self.indexes.get(folder_id).cloned().unwrap_or_default();
-        idx.files.insert(rel.to_string(), Entry { size, mtime_ms, hash: hash.to_string(), deleted: false });
+        idx.files.insert(rel.to_string(), Entry { size, mtime_ms, hash: hash.to_string(), deleted: false, mode, btime_ms });
         idx.clock += 1;
         self.indexes.insert(folder_id.to_string(), idx.clone());
         self.save_index(folder_id);
@@ -1724,7 +2375,7 @@ impl SyncPlugin {
                 let req_id = format!("dl-{}", self.host.random_hex(8));
                 let dest = w.dest.clone();
                 let hash = w.hash.clone();
-                self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms, dest: w.dest, attempts: 0 });
+                self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms, mode: w.mode, btime_ms: w.btime_ms, dest: w.dest, attempts: 0 });
                 cx.effect(eff_blob_download(&req_id, &hash, &dest));
             }
         }
@@ -1769,6 +2420,26 @@ impl SyncPlugin {
             for f in self.folders.clone() {
                 if f.enabled {
                     cx.effect(eff_gossip_send(&f.topic, json!({"t": "hi", "folder": f.id, "device": self.node_id(), "ts": now})));
+                }
+            }
+            // 全球发现 / 会合中继公告（v16）：discover 的目录广播目录 ID（匿名，无文件内容），relay 节点广播自己；同时发起 who 会合查询
+            let any_disc = self.folders.iter().any(|f| f.discover);
+            let any_relay = self.folders.iter().any(|f| f.relay);
+            if any_disc || any_relay {
+                if !self.discover_joined {
+                    cx.effect(eff_gossip_join(DISCOVER_TOPIC));
+                    self.discover_joined = true;
+                }
+                for f in self.folders.clone() {
+                    if f.discover || f.relay {
+                        cx.effect(eff_gossip_send(DISCOVER_TOPIC, json!({"t": "dir", "id": f.id, "name": f.id, "device": self.node_id(), "relay": f.relay, "ts": now})));
+                    }
+                }
+                if any_relay {
+                    cx.effect(eff_gossip_send(DISCOVER_TOPIC, json!({"t": "relay", "device": self.node_id(), "ts": now})));
+                }
+                if any_disc {
+                    cx.effect(eff_gossip_send(DISCOVER_TOPIC, json!({"t": "who", "device": self.node_id(), "ts": now})));
                 }
             }
         }
@@ -1842,6 +2513,236 @@ impl SyncPlugin {
     }
 }
 
+/// 全局发现 / 会合中继主题（所有启用 discover/relay 的节点都会订阅；只承载目录 ID、设备在线时间等会合元数据，不含任何文件内容）。
+const DISCOVER_TOPIC: &str = "3602b9cbd40d9586f0218265f78796cf0d74891ae14ea66de43b0cc564ab7348"; // = sha256("stardust-sync-discover-v1")，hex 32 字节
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlagKind { Discover, Relay }
+
+fn entry_with_id(id: &str, v: &Value) -> Value {
+    let mut o = v.clone();
+    if let Some(m) = o.as_object_mut() {
+        m.insert("id".into(), json!(id));
+    }
+    o
+}
+
+/// 读取文件权限位（Unix mode & 0o7777；非 Unix 返回 0 = 不保留）。
+fn file_mode(md: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        md.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        0
+    }
+}
+
+/// 文件修改时间（毫秒；失败返回 0）。
+fn file_mtime_ms(md: &std::fs::Metadata) -> u64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 文件创建时间（best-effort；Unix birthtime 支持的文件系统才有值，否则 0）。
+fn file_btime_ms(md: &std::fs::Metadata) -> u64 {
+    md.created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 下载完成后回写元数据：修改时间（mtime）+ 权限位（Unix）。创建时间无法通过标准库回写，只在索引中记录。
+fn apply_file_meta(path: &std::path::Path, mtime_ms: u64, mode: u32) {
+    if mtime_ms > 0 {
+        if let Some(t) = std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(mtime_ms)) {
+            let _ = set_mtime(path, t);
+        }
+    }
+    #[cfg(unix)]
+    if mode != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777));
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+}
+
+/// 选择性同步：selected 为空 = 全部；否则 rel 必须等于某个选中路径或位于其目录下。
+pub fn path_selected(selected: &[String], rel: &str) -> bool {
+    if selected.is_empty() {
+        return true;
+    }
+    selected.iter().any(|p| {
+        let p = p.trim_matches('/');
+        !p.is_empty() && (rel == p || rel.starts_with(&format!("{p}/")))
+    })
+}
+
+/// 自动压缩（P0）：LZ4 raw block 压缩（无第三方依赖）。返回空 Vec 表示放弃压缩。
+pub fn lz4_compress(src: &[u8]) -> Vec<u8> {
+    const HASH_LOG: u32 = 12;
+    const MIN_MATCH: usize = 4;
+    if src.len() < MIN_MATCH + 8 {
+        return Vec::new();
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(src.len());
+    let mut table = vec![u32::MAX; 1 << HASH_LOG];
+    let (mut i, mut anchor) = (0usize, 0usize);
+    let limit = src.len().saturating_sub(12);
+    while i < limit {
+        let seq = u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
+        let h = (seq.wrapping_mul(2654435761) >> (32 - HASH_LOG)) as usize;
+        let cand = table[h];
+        table[h] = i as u32;
+        if cand != u32::MAX && i > cand as usize && i - cand as usize <= 65535
+            && src[cand as usize..cand as usize + 4] == src[i..i + 4]
+        {
+            let mut mlen = 4usize;
+            while i + mlen < src.len() && src[cand as usize + mlen] == src[i + mlen] {
+                mlen += 1;
+            }
+            let lit = i - anchor;
+            let ml = mlen - MIN_MATCH;
+            out.push(((lit.min(15) as u8) << 4) | (ml.min(15) as u8));
+            if lit >= 15 {
+                let mut r = lit - 15;
+                while r >= 255 { out.push(255); r -= 255; }
+                out.push(r as u8);
+            }
+            out.extend_from_slice(&src[anchor..i]);
+            out.extend_from_slice(&((i - cand as usize) as u16).to_le_bytes());
+            if ml >= 15 {
+                let mut r = ml - 15;
+                while r >= 255 { out.push(255); r -= 255; }
+                out.push(r as u8);
+            }
+            i += mlen;
+            anchor = i;
+        } else {
+            i += 1;
+        }
+    }
+    let lit = src.len() - anchor;
+    out.push((lit.min(15) as u8) << 4);
+    if lit >= 15 {
+        let mut r = lit - 15;
+        while r >= 255 { out.push(255); r -= 255; }
+        out.push(r as u8);
+    }
+    out.extend_from_slice(&src[anchor..]);
+    out
+}
+
+/// LZ4 raw block 解压；`expected` 为原始长度，校验不一致返回 None。
+pub fn lz4_decompress(src: &[u8], expected: usize) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(expected.min(64 * 1024 * 1024));
+    let mut i = 0usize;
+    while i < src.len() {
+        let tok = src[i];
+        i += 1;
+        let mut lit = (tok >> 4) as usize;
+        if lit == 15 {
+            loop {
+                let b = *src.get(i)?;
+                i += 1;
+                lit += b as usize;
+                if b != 255 { break; }
+            }
+        }
+        let end = i.checked_add(lit)?;
+        if end > src.len() || out.len() + lit > expected {
+            return None;
+        }
+        out.extend_from_slice(&src[i..end]);
+        i = end;
+        if i >= src.len() {
+            break;
+        }
+        if i + 2 > src.len() {
+            return None;
+        }
+        let off = u16::from_le_bytes([src[i], src[i + 1]]) as usize;
+        i += 2;
+        if off == 0 || off > out.len() {
+            return None;
+        }
+        let mut ml = (tok & 0x0f) as usize;
+        if ml == 15 {
+            loop {
+                let b = *src.get(i)?;
+                i += 1;
+                ml += b as usize;
+                if b != 255 { break; }
+            }
+        }
+        let ml = ml + 4;
+        if out.len() + ml > expected {
+            return None;
+        }
+        let mut pos = out.len() - off;
+        for _ in 0..ml {
+            let b = out[pos];
+            out.push(b);
+            pos += 1;
+        }
+    }
+    if out.len() != expected {
+        return None;
+    }
+    Some(out)
+}
+
+/// 块负载编码：≥512B 且 LZ4 压缩后至少小 5% 才压缩（返回 base64 + "lz4"），否则原样 base64 + "raw"。
+fn encode_block_payload(bytes: &[u8]) -> (String, &'static str) {
+    if bytes.len() >= 512 {
+        let c = lz4_compress(bytes);
+        if !c.is_empty() && c.len() * 100 <= bytes.len() * 95 {
+            return (b64_encode(&c), "lz4");
+        }
+    }
+    (b64_encode(bytes), "raw")
+}
+
+/// 行级差异（LCS，规模上限 600 行；超出则退化为前缀/后缀摘要）。
+fn line_diff(a: &str, b: &str) -> (Vec<String>, usize, usize) {
+    const MAX: usize = 600;
+    let al: Vec<&str> = a.lines().collect();
+    let bl: Vec<&str> = b.lines().collect();
+    if al.len() > MAX || bl.len() > MAX {
+        let mut pre = 0usize;
+        while pre < al.len().min(bl.len()) && al[pre] == bl[pre] { pre += 1; }
+        let (mut sa, mut sb) = (al.len(), bl.len());
+        while sa > pre && sb > pre && al[sa - 1] == bl[sb - 1] { sa -= 1; sb -= 1; }
+        let removed = sa.saturating_sub(pre);
+        let added = sb.saturating_sub(pre);
+        return (vec![format!("(文件较大：前 {pre} 行相同，其后 -{removed} / +{added} 行，已省略逐行差异)")], added, removed);
+    }
+    let (n, m) = (al.len(), bl.len());
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if al[i] == bl[j] { dp[i + 1][j + 1] + 1 } else { dp[i + 1][j].max(dp[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut out, mut added, mut removed) = (0usize, 0usize, Vec::new(), 0usize, 0usize);
+    while i < n && j < m {
+        if al[i] == bl[j] { out.push(format!("  {}", al[i])); i += 1; j += 1; }
+        else if dp[i + 1][j] >= dp[i][j + 1] { out.push(format!("- {}", al[i])); removed += 1; i += 1; }
+        else { out.push(format!("+ {}", bl[j])); added += 1; j += 1; }
+    }
+    while i < n { out.push(format!("- {}", al[i])); removed += 1; i += 1; }
+    while j < m { out.push(format!("+ {}", bl[j])); added += 1; j += 1; }
+    (out, added, removed)
+}
+
 fn set_mtime(path: &std::path::Path, t: std::time::SystemTime) -> std::io::Result<()> {
     let f = std::fs::File::options().write(true).open(path)?;
     f.set_modified(t)
@@ -1864,6 +2765,7 @@ impl Plugin for SyncPlugin {
             }
         }
         let stats: BTreeMap<String, SyncStats> = serde_json::from_value(host.kv_get("stats")).unwrap_or_default();
+        let discovered: BTreeMap<String, Value> = serde_json::from_value(host.kv_get("discovered")).unwrap_or_default();
         SyncPlugin {
             host,
             folders,
@@ -1883,6 +2785,10 @@ impl Plugin for SyncPlugin {
             versions,
             stats,
             stats_dirty: false,
+            discovered,
+            man_cache: BTreeMap::new(),
+            serve_rate: BTreeMap::new(),
+            discover_joined: false,
         }
     }
 
@@ -1892,8 +2798,8 @@ impl Plugin for SyncPlugin {
                 "name": "sync",
                 "title": {"zh": "工作成果同步", "en": "Work Sync"},
                 "description": {
-                    "zh": "多设备工作目录同步：公司/家里自动双向同步，口令派生加密频道，块级增量传输，文件版本历史与一键回滚，设备信任名单，单向/双向模式，冲突保留副本。",
-                    "en": "Multi-device work-folder sync: automatic two-way sync between office and home, password-derived encrypted topic, block-level delta transfer, per-file version history with one-click rollback, trusted-device allowlist, one-way/two-way modes, conflict copies."
+                    "zh": "多设备工作目录同步：公司/家里自动双向同步，口令派生加密频道，块级增量传输与 LZ4 自动压缩，选择性同步子目录，保留权限位与修改/创建时间，版本历史（按数量/时间/空间保留、校验链、差异预览、一键回滚），带宽限速，全局发现与会合中继，设备信任名单，单向/双向模式，冲突保留副本。",
+                    "en": "Multi-device work-folder sync: automatic two-way sync between office and home, password-derived encrypted topic, block-level delta transfer with automatic LZ4 compression, selective sub-folder sync, POSIX mode + mtime/btime preservation, version history (count/age/size retention, hash chain, diff preview, one-click rollback), bandwidth limit, global discovery and rendezvous relay, trusted-device allowlist, one-way/two-way modes, conflict copies."
                 },
                 "icon": "⟳", "category": "sync",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1919,6 +2825,14 @@ impl Plugin for SyncPlugin {
             }
             "mode" => self.cmd_mode(args),
             "stats" => Ok(self.cmd_stats(args)),
+            "select" | "selective" => self.cmd_select(args, cx),
+            "retention" => self.cmd_retention(args),
+            "discover" => self.cmd_flag(args, FlagKind::Discover, cx),
+            "relay" => self.cmd_flag(args, FlagKind::Relay, cx),
+            "discovered" => Ok(self.cmd_discovered()),
+            "limit" => self.cmd_limit(args),
+            "verify" => self.cmd_verify(args),
+            "diff" => self.cmd_diff(args),
             "now" | "sync" => {
                 let only: Option<String> = args.first().filter(|a| !a.starts_with("--")).cloned();
                 let ids: Vec<String> = self.folders.iter().filter(|f| only.as_ref().map(|o| *o == f.id).unwrap_or(true)).filter(|f| f.enabled).map(|f| f.id.clone()).collect();
@@ -1934,12 +2848,26 @@ impl Plugin for SyncPlugin {
                 }
                 Ok(json!({"results": results}))
             }
-            other => Err(format!("未知命令: {other}（可用: add, remove, list, status, conflicts, pause, resume, now, versions, restore, trust, untrust, trusted, mode, stats）")),
+            other => Err(format!("未知命令: {other}（可用: add, remove, list, status, conflicts, pause, resume, now, versions, restore, trust, untrust, trusted, mode, stats, select, retention, discover, relay, discovered, limit, verify, diff）")),
         }
     }
 
     fn on_start(&mut self, cx: &mut Ctx) {
         self.tick = 0;
+        if self.folders.iter().any(|f| f.discover || f.relay) {
+            cx.effect(eff_gossip_join(DISCOVER_TOPIC));
+            self.discover_joined = true;
+            let now = self.host.now_ms();
+            for f in self.folders.clone() {
+                if f.discover || f.relay {
+                    cx.effect(eff_gossip_send(DISCOVER_TOPIC, json!({"t": "dir", "id": f.id, "name": f.id, "device": self.node_id(), "relay": f.relay, "ts": now})));
+                }
+                if f.relay {
+                    cx.effect(eff_gossip_send(DISCOVER_TOPIC, json!({"t": "relay", "device": self.node_id(), "ts": now})));
+                }
+            }
+            cx.effect(eff_gossip_send(DISCOVER_TOPIC, json!({"t": "who", "device": self.node_id(), "ts": now})));
+        }
         for f in self.folders.clone() {
             if !f.enabled {
                 continue;
@@ -1957,7 +2885,11 @@ impl Plugin for SyncPlugin {
                 let topic = ev.get("topic").and_then(Value::as_str).unwrap_or("").to_string();
                 let from = ev.get("from").and_then(Value::as_str).unwrap_or("").to_string();
                 if let Some(data) = ev.get("data") {
-                    self.handle_gossip(&topic, &from, data, cx);
+                    if topic == DISCOVER_TOPIC {
+                        self.handle_discover(&from, data, cx);
+                    } else {
+                        self.handle_gossip(&topic, &from, data, cx);
+                    }
                 }
             }
             Some("blob_added") => self.on_blob_added(ev, cx),
@@ -1985,10 +2917,123 @@ mod tests {
     use super::*;
 
     fn e(size: u64, mtime_ms: u64, hash: &str) -> Entry {
-        Entry { size, mtime_ms, hash: hash.to_string(), deleted: false }
+        Entry { size, mtime_ms, hash: hash.to_string(), deleted: false, mode: 0, btime_ms: 0 }
     }
     fn tomb(mtime_ms: u64) -> Entry {
-        Entry { size: 0, mtime_ms, hash: String::new(), deleted: true }
+        Entry { size: 0, mtime_ms, hash: String::new(), deleted: true, mode: 0, btime_ms: 0 }
+    }
+
+    #[test]
+    fn lz4_block_roundtrip() {
+        // 可压缩：重复文本
+        let mut data = Vec::new();
+        for i in 0..4000u32 {
+            data.extend_from_slice(format!("stardust-sync-line-{} repeated payload;", i % 17).as_bytes());
+        }
+        let c = lz4_compress(&data);
+        assert!(!c.is_empty(), "compressible data must shrink");
+        assert!(c.len() < data.len() / 2, "expected LZ4 to at least halve repetitive data ({} -> {})", data.len(), c.len());
+        assert_eq!(lz4_decompress(&c, data.len()).unwrap(), data);
+        // 小块 / 空块
+        let cs0 = lz4_compress(b"abc");
+        assert!(cs0.is_empty() || lz4_decompress(&cs0, 3).unwrap() == b"abc");
+        let small = b"hello stardust".to_vec();
+        let cs = lz4_compress(&small);
+        if cs.is_empty() { assert_eq!(encode_block_payload(&small).1, "raw"); } else { assert_eq!(lz4_decompress(&cs, small.len()).unwrap(), small); }
+        // 不可压缩（伪随机）：encode_block_payload 必须回退 raw
+        let mut rnd = Vec::with_capacity(2048);
+        let mut x: u32 = 0x1234_5678;
+        for _ in 0..2048 {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            rnd.push((x & 0xff) as u8);
+        }
+        let (b64, enc) = encode_block_payload(&rnd);
+        if enc == "lz4" {
+            let raw = b64_decode(&b64).unwrap();
+            assert_eq!(lz4_decompress(&raw, rnd.len()).unwrap(), rnd);
+        } else {
+            assert_eq!(b64_decode(&b64).unwrap(), rnd);
+        }
+        // 畸形输入不得 panic
+        assert!(lz4_decompress(&[0xff, 0xff], 100).is_none());
+        assert!(lz4_decompress(&[0x00, 0x01, 0x00], 4).is_none());
+        // 截断校验失败
+        let mut bad = c.clone();
+        bad.truncate(bad.len() / 2);
+        let _ = lz4_decompress(&bad, data.len());
+    }
+
+    #[test]
+    fn ignore_rules_negation_and_globstar() {
+        let rules = vec![
+            "*.log".to_string(),
+            "!keep.log".to_string(),
+            "build/".to_string(),
+            "**/tmp/**".to_string(),
+            "docs/**/*.bak".to_string(),
+            "!docs/important.bak".to_string(),
+            "cache".to_string(),
+        ];
+        assert!(is_ignored("a.log", "a.log", &rules));
+        assert!(!is_ignored("keep.log", "keep.log", &rules), "!keep.log re-includes");
+        assert!(!is_ignored("sub/keep.log", "keep.log", &rules), "basename negation applies at any depth");
+        assert!(is_ignored("build/x/y.o", "y.o", &rules));
+        assert!(is_ignored("x/tmp/a/b.txt", "b.txt", &rules));
+        assert!(is_ignored("tmp/a.txt", "a.txt", &rules));
+        assert!(is_ignored("docs/sub/deep/old.bak", "old.bak", &rules));
+        assert!(!is_ignored("docs/important.bak", "important.bak", &rules));
+        assert!(is_ignored("cache", "cache", &rules));
+        assert!(is_ignored("a/cache/file.bin", "file.bin", &rules));
+        assert!(!is_ignored("src/main.rs", "main.rs", &rules));
+        // 空规则、注释不生效
+        assert!(!is_ignored("main.rs", "main.rs", &["  ".to_string(), "# comment".to_string()]));
+        // glob_match 基本行为
+        assert!(glob_match("**/*.tmp", "a/b/c.tmp"));
+        assert!(glob_match("**/*.tmp", "c.tmp"));
+        assert!(glob_match("a/**/b", "a/b"));
+        assert!(glob_match("a/**/b", "a/x/y/b"));
+        assert!(!glob_match("a/**/b", "a/x/y/c"));
+        assert!(glob_match("*.log", "x.log"));
+        assert!(!glob_match("*.log", "x.log.txt"));
+    }
+
+    #[test]
+    fn line_diff_basic() {
+        let (d, add, del) = line_diff("a\nb\nc\n", "a\nB\nc\n");
+        assert_eq!((add, del), (1, 1));
+        assert!(d.iter().any(|x| x == "+ B"));
+        assert!(d.iter().any(|x| x == "- b"));
+        let (d2, a2, r2) = line_diff("x\n", "x\n");
+        assert_eq!((a2, r2), (0, 0));
+        assert_eq!(d2.len(), 1);
+    }
+
+    #[test]
+    fn selective_sync_paths() {
+        let none: Vec<String> = vec![];
+        assert!(path_selected(&none, "a/b.txt"));
+        let sel = vec!["docs".to_string(), "src/app".to_string()];
+        assert!(path_selected(&sel, "docs/a.md"));
+        assert!(path_selected(&sel, "docs/deep/b.md"));
+        assert!(path_selected(&sel, "src/app/main.rs"));
+        assert!(!path_selected(&sel, "src/app2/main.rs"));
+        assert!(!path_selected(&sel, "docs2/a.md"));
+        assert!(!path_selected(&sel, "other.txt"));
+    }
+
+    #[test]
+    fn entry_meta_backward_compatible() {
+        // 旧端 JSON（无 mode/btime_ms）仍可反序列化；新端字段可往返
+        let old: Entry = serde_json::from_value(json!({"size": 3, "mtime_ms": 100, "hash": "aa", "deleted": false})).unwrap();
+        assert_eq!((old.mode, old.btime_ms), (0, 0));
+        let new: Entry = serde_json::from_value(json!({"size": 3, "mtime_ms": 100, "hash": "aa", "deleted": false, "mode": 0o755, "btime_ms": 99})).unwrap();
+        assert_eq!(new.mode, 0o755);
+        assert_eq!(new.btime_ms, 99);
+        let v = serde_json::to_value(&new).unwrap();
+        assert_eq!(v["mode"], 0o755);
+        // 旧端 Folder JSON 无新字段也能加载
+        let f: Folder = serde_json::from_value(json!({"id": "d", "path": "/tmp/x", "topic": "t", "enabled": true, "added_ms": 1})).unwrap();
+        assert!(f.selected.is_empty() && !f.discover && !f.relay && f.max_age_days == 0 && f.max_bytes == 0);
     }
 
     #[test]
@@ -2114,7 +3159,7 @@ mod tests {
         assert_eq!(norm_mode("RECEIVE_ONLY"), "receive-only");
         assert_eq!(norm_mode("weird"), "both");
 
-        let mk = |i: u64, rel: &str| VersionEntry { id: format!("{i}-h"), rel: rel.to_string(), ts_ms: i, size: 1, hash: "a".repeat(64), by: "local".into() };
+        let mk = |i: u64, rel: &str| VersionEntry { id: format!("{i}-h"), rel: rel.to_string(), ts_ms: i, size: 1, hash: "a".repeat(64), by: "local".into(), prev: String::new(), chain: String::new() };
         let list = vec![mk(1, "a.txt"), mk(2, "a.txt"), mk(3, "a.txt"), mk(4, "b.txt")];
         let plan = prune_plan(&list, "a.txt", 2);
         assert_eq!(plan.len(), 1);
