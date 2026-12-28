@@ -643,3 +643,9 @@ docker network create --subnet 10.10.3.0/24 vlan30
 - 回退链扩展为 QUIC → TCP carrier → WSS carrier（自签 TLS + gossip 指纹固定）→ UDP 打洞 + KCP。
 - STUN 发现公网 UDP 映射，`SDPU` 双向打洞，同一套接字复用 KCP（`KcpConn`），请求带 Ed25519 签名与 120 秒时间窗。
 - 边界：仅锥形 NAT；UDP 入站单活动 KCP 会话；ICMP 未接入隧道业务面。
+
+## v11（2026-12-28）assist 的 WebRTC / H.264 / 文件传输
+- 共享抓屏管线（ffmpeg avfoundation/x11grab/gdigrab + 4 秒看门狗回退逐帧抓屏），MJPEG / H.264 fMP4 / WebRTC 共用最新帧。
+- WebRTC 默认 H264 优先（setCodecPreferences），可切 VP8；浏览器 8 秒 ICE 不通自动回退经 P2P 的 H.264·MSE；ICE 配置由 `/rtc/status` 下发。
+- 文件传输升级为 1 MiB 分片上传、断点续传（409 expected）、SHA-256 校验、重名改名、Range 断点下载、拖放/多选/进度/取消；上限默认空闲磁盘 2/3。
+- 边界：WebRTC 媒体不走 P2P 隧道（依赖 TURN 或回退 MSE）；MSE 首片延迟高；浏览器 UI 未做真实点击回归。

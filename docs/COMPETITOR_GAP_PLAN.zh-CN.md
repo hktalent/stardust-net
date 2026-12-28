@@ -254,3 +254,29 @@ QUIC 直连/relay 均失败时按顺序尝试，全部失败返回聚合错误�
 - **WSS 无公网 CA 依赖**：自签证书靠 gossip 指纹固定；若 gossip `hello` 未到达则无法回退 WSS。`hello` 本身经 iroh QUIC 认证，指纹不通过明文网络裸传。
 - **ICMP 仍未接入 tunnel 业务面**（仅 16 字节控制载荷）。
 - 单机双节点测试时 WSS 默认端口冲突会回退临时端口，实际跨机部署每节点独立主机不受影响。
+
+## 14. v11 增量（2026-12-28）：assist 的 WebRTC / H.264 与文件传输升级
+
+### 14.1 共享抓屏管线（ScreenCapture）
+- 新增单个共享抓屏管线：macOS 优先 `ffmpeg -f avfoundation` 连续抓屏（按设备名解析 `Capture screen` 索引，采集固定 30fps 后用 `fps` 滤镜限速，输出 JPEG 流按 SOI/EOI 切帧）；Linux `x11grab`、Windows `gdigrab`；4 秒内未出帧（如系统屏幕录制权限未授予）或 ffmpeg 不可用自动回退到逐帧抓屏（macOS `screencapture`）。
+- MJPEG `/stream`、H.264 `/h264`、WebRTC `ScreenTrack` 三条出口共用同一份最新帧（按 seq 同步，静态画面 MJPEG 仍做字节级去重），不再多个消费者各自重复抓屏。
+- `/config` 支持热调 `max_width / fps / bitrate / quality` 并重启抓屏管线；`/rtc/status` 暴露抓屏模式与当前配置。macOS 默认画质分辨率变为浏览器端可选（原始/1080p/720p/540p）与帧率（4/8/15）。
+
+### 14.2 WebRTC / H.264
+- `RtcSessions._offer` 在 `setRemoteDescription/createAnswer` 前对视频 transceiver 调用 `setCodecPreferences`：默认 **H264 优先（constrained baseline 42001f / 42e01f，packetization-mode=1）**，其次 VP8；`/rtc/offer` 可用 `codec:"vp8"` 切回 VP8，并支持透传 `max_width/fps` 给该会话的 `ScreenTrack`。
+- `ScreenTrack` 改用共享抓屏管线（循环取帧 + `av` 解码为 yuv420p），不再每帧调用 `screencapture`。
+- `/rtc/status` 以浏览器可用格式返回 `ice_servers`（`STARDUST_ASSIST_ICE_SERVERS` / TURN 凭据）；浏览器端 `useRTC` 读取该配置、对 recvonly transceiver 设置 H264 `setCodecPreferences`、Trickle ICE；**8 秒内 ICE 未连通或连接失败自动回退到经加密 P2P 隧道传输的 H.264·MSE**，页面即时提示。
+- 实测（本机 loopback，aiortc 客户端）：请求 `codec=h264` 时 Answer 视频 m-line 首选负载为 H264（`rtpmap:99 H264/90000`、`100 rtx`），请求 `codec=vp8` 时首选为 VP8；连接状态 `connected` 并持续收到视频帧（2880x1800）。
+
+### 14.3 文件传输（经加密 P2P 桥接的 HTTP）
+- 分片上传 API：`POST /file/init`（校验文件名/大小上限 → `upload_id` + 1 MiB `chunk_size`）→ `POST /file/chunk?upload=<id>&offset=<n>`（偏移不符返回 409 + `expected`，客户端据此续传；单块上限 8 MiB）→ `POST /file/complete`（校验总大小与可选 SHA-256，原子 `os.replace`；重名自动改名 `name (1).ext`）→ `POST /file/cancel`；临时文件 `.upload-<id>.part`，2 小时过期清理，最多 16 个并发上传。
+- 下载 `GET /file?name=` 支持单段 `Range`（`bytes=a-b` / `bytes=a-` / `bytes=-suffix`，返回 206 + `Content-Range` + `Accept-Ranges: bytes`，非法/越界 416）；`GET /file` 列表跳过上传临时文件并附带 `free_bytes`、`max_bytes`、`chunk_size`。
+- 大小上限保持默认“磁盘空闲空间 2/3”（`STARDUST_ASSIST_MAX_BYTES` / `STARDUST_ASSIST_DISK_PERCENT` 可改）；超限在 init 阶段即拒绝。
+- 浏览器端：文件选择支持多选，也可把文件拖放到窗口任意位置；1 MiB 分片 XHR 上传，显示进度条/百分比/速率/耗时；支持取消（中止当前块并调用 `/file/cancel` 清理）；≤64 MiB 的文件在上传前计算 SHA-256 交由对端校验；对方文件列表（大小 + 上限提示）与下载按钮。
+- 实测：2.1 MB 随机数据 3 片上传，插入错误 offset 的续传请求返回 409 且续传成功；落盘字节与 SHA-256 一致；重名自动改为 `演示 文件 (1).bin`；SHA-256 不匹配返回 400 且清理临时文件；Range 0-99 / 100- / -50 均返回 206 且内容精确匹配；越界 Range 416；`../etc/passwd` 路径穿越 404；超过上限的 init 返回 400。
+
+### 14.4 诚实边界
+- WebRTC 媒体仍为浏览器与发起方本机辅助进程之间的 UDP/ICE 直连（或自行配置 TURN），不经过星尘 P2P 隧道；跨对称 NAT 时依赖 `STARDUST_ASSIST_ICE_SERVERS` 配置 TURN，否则会在 8 秒后回退到经 P2P 的 H.264·MSE（延迟更高）。
+- H.264 fMP4（MSE）首片延迟受 ffmpeg 与勾屏启动影响，本机高负载实测约 5 秒，之后持续输出；无音频轨、无硬件编码。
+- macOS `ffmpeg avfoundation` 屏幕抓取依赖系统“屏幕录制”权限且设备索引会随虚拟摄像头变化（运行时按名称解析）；权限缺失时 4 秒内自动回退到 `screencapture` 逐帧抓屏（约 1-2 fps）。
+- 浏览器端 UI 逻辑只做了 JS 语法检查与接口级自动化验证，未在真实浏览器里做拖放/点击回归。

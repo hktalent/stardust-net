@@ -3,39 +3,70 @@
 星尘之网 · 远程协助本地网关（assist 子模块内置）
 
 由 assist 子模块在本机随机端口启动，只监听 127.0.0.1：
-- GET /              浏览器查看器（全屏画面 + 鼠标/键盘操作）
-- GET /stream        MJPEG 实时画面流（兼容）
-- GET /h264          H.264 低带宽画面流（ffmpeg ultrafast/zerolatency，fragmented MP4）
-- POST /input        注入鼠标/键盘事件
-- GET /clipboard     读取被协助机器剪贴板文本（仅经加密 P2P 会话访问）
-- POST /clipboard    写入被协助机器剪贴板文本
-- GET /health        就绪探测
+- GET  /                浏览器查看器（实时画面 + 鼠标/键盘操作 + 文件传输）
+- GET  /stream          MJPEG 实时画面流（兼容）
+- GET  /h264            H.264 低带宽画面流（ffmpeg ultrafast/zerolatency，fragmented MP4）
+- GET  /file            列出/下载对方文件（支持 Range 断点续传）
+- POST /file/init       分片上传初始化（返回 upload_id + chunk_size）
+- POST /file/chunk      分片上传（?upload=<id>&offset=<n>，支持断点续传）
+- POST /file/complete   完成上传（校验大小与 SHA-256，原子落盘）
+- POST /file/cancel     取消上传并清理临时文件
+- POST /input           注入鼠标/键盘事件
+- GET  /clipboard       读取被协助机器剪贴板文本
+- POST /clipboard       写入被协助机器剪贴板文本
+- GET  /rtc/status      WebRTC 能力 / ICE 配置 / 抓屏管线状态
+- POST /rtc/offer|/rtc/candidates|/rtc/close  WebRTC 信令（Offer/Answer + Trickle ICE）
+- POST /config          调整画质（最大宽度 / 帧率 / 码率）
+- GET  /health          就绪探测
 
-画面与输入注入按平台尽力而为（不依赖第三方 Python 包）：
-- macOS：screencapture 抓屏；cliclick（若已安装）或 osascript/System Events 注入
-- Linux：scrot / ImageMagick import 抓屏；xdotool 注入
-- Windows：PowerShell 抓屏与 user32 输入注入
+画面管线：单个共享抓屏管线 ScreenCapture（macOS 优先 ffmpeg avfoundation 连续抓屏，Linux
+x11grab，Windows gdigrab，失败自动回退到逐帧抓屏），MJPEG / H.264(fMP4) / WebRTC 三条出口共用
+同一份最新帧，避免多个消费者同时重复抓屏导致卡顿。
+
+WebRTC 视频轨优先协商 H.264（aiortc setCodecPreferences，constrained baseline 42001f 优先），
+可在 /rtc/offer 中传 codec=vp8 切回 VP8；浏览器端 WebRTC 8 秒内未连通会自动回退到经加密 P2P
+隧道传输的 H.264·MSE。
+
+文件传输：默认单文件上限 = 当前磁盘空闲空间的 2/3（STARDUST_ASSIST_MAX_BYTES /
+STARDUST_ASSIST_DISK_PERCENT 可覆盖），分片 1 MiB、断开可续传、SHA-256 校验、重名自动改名。
 
 安全：仅绑定回环地址；外部只能通过星尘之网 assist 子模块的加密 P2P 流（会话 sid + 一次性 token 校验）访问。
 """
 import argparse
+import hashlib
+import io
 import json
 import os
 import platform
+import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SYS = platform.system()
 LOCK = threading.Lock()
-LAST_FRAME = {"jpeg": b"", "w": 0, "h": 0, "ts": 0.0}
 XFER_DIR = os.environ.get("STARDUST_ASSIST_DIR") or os.path.join(os.path.expanduser("~"), "Downloads", "StardustAssist")
 # 文件大小默认上限：当前磁盘空闲空间的 2/3；可用 STARDUST_ASSIST_MAX_BYTES 或 STARDUST_ASSIST_DISK_PERCENT 修改。
 XFER_DISK_PERCENT = int(os.environ.get("STARDUST_ASSIST_DISK_PERCENT", "66") or "66")
+CHUNK_SIZE = 1024 * 1024
+UPLOAD_TTL = 2 * 3600
+
+
+def find_ffmpeg():
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    for c in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg",
+              os.path.expanduser("~/anaconda3/bin/ffmpeg"), os.path.expanduser("~/miniconda3/bin/ffmpeg")):
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
 
 
 def max_xfer_bytes():
@@ -55,6 +86,13 @@ def max_xfer_bytes():
         return 8 * 1024 * 1024 * 1024
 
 
+def free_bytes():
+    try:
+        return shutil.disk_usage(xfer_dir()).free
+    except Exception:
+        return 0
+
+
 def xfer_dir():
     os.makedirs(XFER_DIR, exist_ok=True)
     return XFER_DIR
@@ -67,135 +105,242 @@ def safe_xfer_name(name):
     if len(raw.encode("utf-8")) > 240:
         return None
     return raw
-# 精度/帧率可调：默认 8 FPS、原始分辨率；可通过环境变量或 URL 参数降低分辨率/帧率以节省带宽。
+
+
+# 精度/帧率/码率可调：默认 8 FPS、原始分辨率、1200 kbps；可通过环境变量或 /config 调整。
 CFG = {
     "max_width": int(os.environ.get("STARDUST_ASSIST_MAX_WIDTH", "0") or "0"),
     "fps": float(os.environ.get("STARDUST_ASSIST_FPS", "8") or "8"),
     "quality": int(os.environ.get("STARDUST_ASSIST_QUALITY", "0") or "0"),
+    "bitrate": int(os.environ.get("STARDUST_ASSIST_BITRATE", "1200") or "1200"),
+    "rtc_codec": os.environ.get("STARDUST_ASSIST_RTC_CODEC", "h264") or "h264",
 }
-VIEWER_HTML = r"""<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>星尘之网 · 远程协助</title>
-<style>
-:root{color-scheme:dark}
-body{margin:0;background:#0b0f1a;color:#e8ebf5;font:13px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;height:100vh;display:flex;flex-direction:column}
-header{display:flex;align-items:center;gap:10px;padding:8px 12px;background:#121829;border-bottom:1px solid #26304a;flex:none}
-header b{font-size:14px}.dot{width:8px;height:8px;border-radius:50%;background:#f5b942}.dot.ok{background:#3ddc97}
-#stage{flex:1;min-height:0;display:grid;place-items:center;background:#05070d;overflow:hidden;position:relative}
-#screen{max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;user-select:none;-webkit-user-drag:none}
-#msg{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:#8b96b0;font-size:14px}
-#kb{padding:8px 12px;display:flex;gap:8px;align-items:center;background:#121829;border-top:1px solid #26304a;flex:none}
-#kb input{flex:1;min-width:0;background:#0b0f1a;border:1px solid #26304a;border-radius:8px;color:#e8ebf5;padding:7px 9px;font-size:13px}
-#kb button{background:#4a3fd6;border:none;color:#fff;border-radius:8px;padding:7px 14px;cursor:pointer}
-#kb select{background:#0b0f1a;border:1px solid #26304a;border-radius:8px;color:#e8ebf5;padding:7px 9px;font-size:13px}
-a{color:#8ea8ff}
-.hint{color:#8b96b0;font-size:12px}
-</style></head><body>
-<header><b>星尘之网 · 远程协助</b><span class="dot" id="dot"></span><span class="hint" id="state">正在连接画面…</span><span style="margin-left:auto" class="hint">左键点击 / 双击 / 右键；下方输入框发送键盘文字</span></header>
-<div id="stage"><img id="screen" alt="" draggable="false"><video id="screen-v" autoplay muted playsinline style="display:none;max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;user-select:none"></video><div id="msg">等待对方画面…</div></div>
-<div id="kb"><span class="hint">画面：</span><button onclick="useMjpeg()">MJPEG（兼容）</button><button onclick="useH264()">H.264（低带宽）</button><button onclick="useMSE()">H.264·MSE</button><button onclick="useRTC()">WebRTC（低延迟）</button><span class="hint" id="codec">MJPEG</span></div>
-<div id="kb"><span class="hint">键盘输入：</span><input id="text" placeholder="输入文字后回车发送到对方系统"><button onclick="sendText()">发送</button><button onclick="sendSpecial('enter')">回车</button><button onclick="sendSpecial('esc')">Esc</button></div>
-<div id="kb" style="border-top:none"><span class="hint">剪贴板：</span><input id="clip" placeholder="读取/发送文本到对方剪贴板"><button onclick="getClip()">读取对方</button><button onclick="setClip()">发送到对方</button></div>
-<div id="kb" style="border-top:none"><span class="hint">文件传输：</span><input id="file" type="file" style="flex:0 1 260px"><button onclick="sendFile()">发送到对方</button><select id="remoteFiles" style="flex:1;min-width:80px"><option value="">对方文件（点击刷新）</option></select><button onclick="listFiles()">刷新</button><button onclick="getFile()">下载所选</button></div>
-<script>
-const img=document.getElementById('screen');
-const dot=document.getElementById('dot'), st=document.getElementById('state'), msg=document.getElementById('msg');
-img.onload=()=>{ msg.style.display='none'; dot.classList.add('ok'); st.textContent='实时画面已连接（鼠标点击可操作对方桌面）'; };
-img.onerror=()=>{ st.textContent='画面流重连中…'; };
-const vid=document.getElementById('screen-v'), codecEl=document.getElementById('codec');
-img.src='/stream?ts='+Date.now();
-function useH264(){ stopMse(); stopRtc(); img.style.display='none'; vid.style.display=''; vid.dataset.on='1'; codecEl.textContent='H.264'; vid.src='/h264?ts='+Date.now(); vid.onloadeddata=()=>{ msg.style.display='none'; dot.classList.add('ok'); st.textContent='H.264 实时画面已连接'; }; }
-function useMjpeg(){ stopMse(); stopRtc(); vid.dataset.on=''; vid.style.display='none'; img.style.display=''; codecEl.textContent='MJPEG'; img.src='/stream?ts='+Date.now(); }
-let mseAbort=null, mseTimer=null, rtcPc=null, rtcSid=null;
-function stopMse(){ if(mseAbort){ mseAbort.abort(); mseAbort=null; } if(mseTimer){ clearTimeout(mseTimer); mseTimer=null; } }
-function stopRtc(){ if(rtcPc){ try{ rtcPc.close(); }catch(e){} rtcPc=null; } if(rtcSid){ fetch('/rtc/close',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:rtcSid})}).catch(()=>{}); rtcSid=null; } }
-// MSE 播放器：把 /h264 的 fMP4 分片送入 MediaSource，浏览器硬件解码播放（无插件）。
-function useMSE(){
-  if(!window.MediaSource){ st.textContent='当前浏览器不支持 MSE'; return; }
-  stopRtc(); stopMse(); img.style.display='none'; vid.dataset.on='1'; vid.style.display=''; codecEl.textContent='H.264·MSE';
-  const ms=new MediaSource(), url=URL.createObjectURL(ms);
-  vid.src=url; vid.muted=true; vid.play().catch(()=>{});
-  ms.addEventListener('sourceopen',()=>{
-    let sb; try{ sb=ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"'); }catch(e){ st.textContent='MSE 不支持 H.264: '+e; return; }
-    const queue=[]; let busy=false;
-    function pump(){ if(busy||!queue.length||sb.updating) return; busy=true; try{ sb.appendBuffer(queue.shift()); }catch(e){ busy=false; st.textContent='MSE 追加失败，重连中'; return; } }
-    sb.addEventListener('updateend',()=>{ busy=false; if(!sb.buffered.length || vid.currentTime < sb.buffered.end(sb.buffered.length-1)-2){ vid.currentTime=Math.max(0,sb.buffered.end(sb.buffered.length-1)-1.2); } pump(); });
-    (async function loop(){
-      mseAbort=new AbortController();
-      try{
-        const r=await fetch('/h264?ts='+Date.now(),{signal:mseAbort.signal});
-        if(!r.ok||!r.body) throw new Error('HTTP '+r.status);
-        msg.style.display='none'; dot.classList.add('ok'); st.textContent='H.264·MSE 已连接（MediaSource 分片播放）';
-        const rd=r.body.getReader();
-        while(true){ const {done,value}=await rd.read(); if(done) break; queue.push(value); if(queue.length>16) queue.shift(); pump(); }
-      }catch(e){ if(e.name!=='AbortError'){ st.textContent='MSE 流中断，3 秒后重连…'; } }
-      if(mseAbort){ mseTimer=setTimeout(()=>{ try{ms.endOfStream();}catch(e){} useMSE(); },3000); }
-    })();
-  });
-}
-// WebRTC：通过 /rtc/offer 完成 SDP 信令交换 + Trickle ICE，远端屏幕作为真实视频轨道到达 <video>。
-async function useRTC(){
-  stopMse(); stopRtc(); img.style.display='none'; vid.dataset.on='1'; vid.style.display=''; codecEl.textContent='WebRTC';
-  try{
-    const pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]}); rtcPc=pc;
-    pc.addTransceiver('video',{direction:'recvonly'});
-    pc.ontrack=e=>{ vid.srcObject=e.streams[0]||new MediaStream([e.track]); vid.play().catch(()=>{}); msg.style.display='none'; dot.classList.add('ok'); st.textContent='WebRTC 实时画面已连接（ICE 直连/中继）'; };
-    pc.onconnectionstatechange=()=>{ st.textContent='WebRTC 状态: '+pc.connectionState; if(pc.connectionState==='failed'){ st.textContent='WebRTC 失败（ICE 未打通，尝试配置 TURN）'; } };
-    const cands=[];
-    pc.onicecandidate=e=>{ if(e.candidate){ cands.push({candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex}); if(rtcSid){ fetch('/rtc/candidates',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:rtcSid,candidates:[cands[cands.length-1]]})}).catch(()=>{}); } } };
-    const offer=await pc.createOffer(); await pc.setLocalDescription(offer);
-    // 等本地 ICE 收集（最多 3 秒），随后做 SDP Offer/Answer 信令交换
-    await new Promise(res=>{ let n=0; const t=setInterval(()=>{ if(pc.iceGatheringState==='complete'||++n>30){ clearInterval(t); res(); } },100); });
-    const r=await fetch('/rtc/offer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sdp:pc.localDescription.sdp,type:pc.localDescription.type})}).then(x=>x.json());
-    if(!r.ok) throw new Error(r.error||'信令失败');
-    rtcSid=r.sid;
-    await pc.setRemoteDescription({type:r.type,sdp:r.sdp});
-    if(cands.length) await fetch('/rtc/candidates',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:r.sid,candidates:cands})}).catch(()=>{});
-    st.textContent='WebRTC 信令完成，等待 ICE 连通…';
-  }catch(e){ st.textContent='WebRTC 失败: '+(e.message||e); }
-}
-function send(ev){ return fetch('/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(ev)}).catch(()=>{}); }
-function norm(e){ const el=(vid.dataset.on==='1')?vid:img; const r=el.getBoundingClientRect(); return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}; }
-for(const el of [img,vid]){
-el.addEventListener('click',e=>{ const p=norm(e); send({type:'click',x:p.x,y:p.y,button:e.button,count:1}); });
-el.addEventListener('dblclick',e=>{ const p=norm(e); send({type:'click',x:p.x,y:p.y,button:0,count:2}); });
-el.addEventListener('contextmenu',e=>{ e.preventDefault(); const p=norm(e); send({type:'click',x:p.x,y:p.y,button:2,count:1}); });
-let mv=0; el.addEventListener('mousemove',e=>{ const now=Date.now(); if(now-mv<120) return; mv=now; const p=norm(e); send({type:'move',x:p.x,y:p.y}); });
-}
-function sendText(){ const el=document.getElementById('text'); const v=el.value; if(!v) return; send({type:'type',text:v}); el.value=''; }
-function sendSpecial(k){ send({type:'key',key:k}); }
-async function getClip(){ try{ const r=await fetch('/clipboard').then(x=>x.json()); if(r.ok){ document.getElementById('clip').value=r.text||''; try{ await navigator.clipboard.writeText(r.text||''); }catch(e){} st.textContent='已读取对方剪贴板（并尝试写入本地剪贴板）'; }else st.textContent='读取失败: '+(r.error||''); }catch(e){ st.textContent='读取失败'; } }
-async function listFiles(){ try{ const r=await fetch('/file').then(x=>x.json()); const sel=document.getElementById('remoteFiles'); sel.innerHTML='<option value="">对方文件（点击刷新）</option>'; (r.files||[]).forEach(f=>{ const o=document.createElement('option'); o.value=f.name; o.textContent=f.name+' ('+Math.ceil(f.size/1024)+' KB)'; sel.appendChild(o); }); st.textContent='对方文件 '+(r.files||[]).length+' 个'; }catch(e){ st.textContent='刷新失败'; } }
-function getFile(){ const v=document.getElementById('remoteFiles').value; if(!v){ st.textContent='请先刷新并选择文件'; return; } const a=document.createElement('a'); a.href='/file?name='+encodeURIComponent(v); a.download=v; document.body.appendChild(a); a.click(); a.remove(); st.textContent='已开始下载 '+v; }
-async function sendFile(){ const f=document.getElementById('file').files[0]; if(!f){ st.textContent='请先选择本地文件'; return; } st.textContent='正在发送 '+f.name+' …'; try{ const r=await fetch('/file?name='+encodeURIComponent(f.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f}).then(x=>x.json()); st.textContent=r.ok?('已发送 '+f.name+' 到对方'):('发送失败: '+(r.error||'')); if(r.ok) listFiles(); }catch(e){ st.textContent='发送失败'; } }
-async function setClip(){ const v=document.getElementById('clip').value; try{ const r=await fetch('/clipboard',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})}).then(x=>x.json()); st.textContent=r.ok?'已发送到对方剪贴板':'发送失败: '+(r.error||''); }catch(e){ st.textContent='发送失败'; } }
-document.getElementById('text').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); sendText(); } });
-</script></body></html>"""
+CFG_LOCK = threading.Lock()
 
 
-def run(cmd, timeout=4, input_bytes=None):
+def cfg_get(k, default=None):
+    with CFG_LOCK:
+        return CFG.get(k, default)
+
+
+def cfg_update(**kw):
+    with CFG_LOCK:
+        for k, v in kw.items():
+            if v is not None:
+                CFG[k] = v
+        return dict(CFG)
+
+
+# ---------------------------------------------------------------------------
+# 共享抓屏管线：所有画面出口（MJPEG / H.264 fMP4 / WebRTC）共用最新一帧
+# ---------------------------------------------------------------------------
+def _split_jpeg(buf):
+    """从字节流中切出完整 JPEG 帧。返回 (frames, 剩余字节)。"""
+    frames = []
+    i = 0
+    n = len(buf)
+    while True:
+        s = buf.find(b"\xff\xd8", i)
+        if s < 0:
+            # 未找到帧头：保留末尾 1 字节防止 SOI 被截断
+            rest = buf[-1:] if n else b""
+            return frames, rest
+        e = buf.find(b"\xff\xd9", s + 2)
+        if e < 0:
+            return frames, buf[s:]
+        frames.append(buf[s:e + 2])
+        i = e + 2
+        if i >= n:
+            return frames, b""
+
+
+def _avf_screen_index(ff):
     try:
-        p = subprocess.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
-        return p.returncode, p.stdout
+        p = subprocess.run([ff, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=8)
+        txt = p.stdout.decode("utf-8", "replace")
     except Exception:
-        return -1, b""
+        return None
+    for line in txt.splitlines():
+        if "Capture screen" in line:
+            m = re.search(r"\[(\d+)\]", line)
+            if m:
+                return int(m.group(1))
+    return None
 
 
-def _shrink_mac(path, max_width):
-    """可选降采样/灰度化（仅 macOS 自带 sips）：max_width>0 时限制最大宽度，quality>0 时调 JPEG 质量。"""
-    if SYS != "Darwin" or not shutil.which("sips"):
-        return
-    args = ["sips"]
-    if max_width > 0:
-        args += ["-Z", str(int(max_width))]
-    if CFG.get("quality", 0) > 0:
-        args += ["-s", "formatOptions", str(max(10, min(100, int(CFG["quality"]))))]
-    if len(args) > 1:
-        args += [path]
-        run(args, timeout=4)
+class ScreenCapture:
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.jpeg = b""
+        self.seq = 0
+        self.ts = 0.0
+        self.mode = "none"
+        self._started = False
+        self._stop = threading.Event()
+        self._proc = None
+        self._proc_lock = threading.Lock()
+
+    def start(self):
+        with self.cond:
+            if self._started:
+                return
+            self._started = True
+        threading.Thread(target=self._loop, name="assist-capture", daemon=True).start()
+
+    def set_frame(self, data):
+        if not data:
+            return
+        with self.cond:
+            self.jpeg = data
+            self.seq += 1
+            self.ts = time.time()
+            self.cond.notify_all()
+
+    def latest(self, after_seq=-1, timeout=1.0, max_age=8.0):
+        """等待并返回 (jpeg, seq)。after_seq 给定时等待新帧；超时返回当前帧或空。"""
+        deadline = time.time() + timeout
+        with self.cond:
+            while True:
+                fresh = bool(self.jpeg) and (time.time() - self.ts) <= max_age
+                if fresh and self.seq > after_seq:
+                    return self.jpeg, self.seq
+                remain = deadline - time.time()
+                if remain <= 0:
+                    return (self.jpeg, self.seq) if fresh else (b"", 0)
+                self.cond.wait(min(0.25, remain))
+
+    def reconfigure(self):
+        """画质/帧率变更后重启底层抓屏进程。"""
+        with self._proc_lock:
+            p = self._proc
+        if p is not None:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+    def _ffmpeg_input_args(self, ff):
+        """输入参数。macOS avfoundation 屏幕设备只接受固定帧率（30/60），输出侧再用 fps 滤镜限速。"""
+        fps = max(1, min(15, int(round(float(cfg_get("fps", 8) or 8)))))
+        if SYS == "Darwin":
+            idx = _avf_screen_index(ff)
+            if idx is None:
+                return None
+            # 屏幕设备通常只支持 30fps（部分机型 60fps）；用 30 采集、输出侧 fps 滤镜节流
+            return ["-f", "avfoundation", "-capture_cursor", "1", "-framerate", "30", "-i", "%d:none" % idx]
+        if SYS == "Linux":
+            disp = os.environ.get("DISPLAY", ":0")
+            return ["-f", "x11grab", "-framerate", str(fps), "-i", disp]
+        if SYS == "Windows":
+            return ["-f", "gdigrab", "-framerate", str(fps), "-i", "desktop"]
+        return None
+
+    def _ffmpeg_capture(self, ff):
+        args = self._ffmpeg_input_args(ff)
+        if args is None:
+            return False
+        q = int(cfg_get("quality", 0) or 0)
+        q = max(2, min(20, q if q > 0 else 6))
+        cmd = [ff, "-hide_banner", "-loglevel", "error"] + args
+        mw = int(cfg_get("max_width", 0) or 0)
+        out_fps = max(1, min(15, int(round(float(cfg_get("fps", 8) or 8)))))
+        vf = ["fps=%d" % out_fps]
+        if mw > 0:
+            vf.append("scale='min(%d,iw)':-2" % mw)
+        cmd += ["-vf", ",".join(vf)]
+        cmd += ["-c:v", "mjpeg", "-q:v", str(q), "-f", "image2pipe", "-"]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        except Exception:
+            return False
+        with self._proc_lock:
+            self._proc = proc
+        self.mode = "ffmpeg-" + SYS.lower()
+        buf = b""
+        got = False
+        first = threading.Event()
+
+        def _watchdog():
+            # 4 秒内没有出帧（如系统屏幕录制权限未授予）则放弃 ffmpeg，回退逐帧抓屏
+            if not first.wait(4.0):
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_watchdog, name="assist-capture-wd", daemon=True).start()
+        try:
+            while not self._stop.is_set():
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                frames, buf = _split_jpeg(buf)
+                for fr in frames:
+                    if not first.is_set():
+                        first.set()
+                    got = True
+                    self.set_frame(fr)
+        except Exception as e:
+            try:
+                sys.stderr.write("[assist capture] %r\n" % (e,))
+            except Exception:
+                pass
+        finally:
+            with self._proc_lock:
+                if self._proc is proc:
+                    self._proc = None
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        return got
+
+    def _fallback_loop(self):
+        self.mode = "screencapture" if SYS == "Darwin" else "fallback"
+        fps = max(1.0, min(15.0, float(cfg_get("fps", 8) or 8)))
+        while not self._stop.is_set():
+            t0 = time.time()
+            mw = int(cfg_get("max_width", 0) or 0)
+            data, _, _ = grab_frame(mw)
+            if data:
+                self.set_frame(data)
+            dt = 1.0 / fps - (time.time() - t0)
+            if dt > 0:
+                self._stop.wait(dt)
+            else:
+                time.sleep(0.05)
+
+    def _loop(self):
+        ff = find_ffmpeg()
+        while not self._stop.is_set():
+            if ff:
+                try:
+                    if self._ffmpeg_capture(ff):
+                        if self._stop.is_set():
+                            break
+                        time.sleep(0.1)
+                        continue
+                except Exception as e:
+                    try:
+                        sys.stderr.write("[assist capture] ffmpeg failed: %r\n" % (e,))
+                    except Exception:
+                        pass
+                ff = None
+            self._fallback_loop()
+        self.mode = "stopped"
+
+
+CAPTURE = ScreenCapture()
 
 
 def grab_frame(max_width=0):
-    """抓取一帧屏幕 JPEG，返回 (bytes, w, h)。w/h 为 0 表示未知。"""
+    """抓取一帧屏幕 JPEG（逐帧回退路径），返回 (bytes, w, h)。w/h 为 0 表示未知。"""
     if SYS == "Darwin":
         fd, path = tempfile.mkstemp(suffix=".jpg", prefix="star-assist-")
         os.close(fd)
@@ -248,6 +393,29 @@ def grab_frame(max_width=0):
             return data, 0, 0
         return b"", 0, 0
     return b"", 0, 0
+
+
+def run(cmd, timeout=4, input_bytes=None):
+    try:
+        p = subprocess.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+        return p.returncode, p.stdout
+    except Exception:
+        return -1, b""
+
+
+def _shrink_mac(path, max_width):
+    """可选降采样/灰度化（仅 macOS 自带 sips）：max_width>0 时限制最大宽度，quality>0 时调 JPEG 质量。"""
+    if SYS != "Darwin" or not shutil.which("sips"):
+        return
+    args = ["sips"]
+    if max_width > 0:
+        args += ["-Z", str(int(max_width))]
+    q = int(cfg_get("quality", 0) or 0)
+    if q > 0:
+        args += ["-s", "formatOptions", str(max(10, min(100, q)))]
+    if len(args) > 1:
+        args += [path]
+        run(args, timeout=4)
 
 
 def screen_size():
@@ -428,10 +596,159 @@ def set_clipboard(text):
         return False, str(e)
 
 
+# ---------------------------------------------------------------------------
+# 文件传输：分片上传（断点续传 + SHA-256 校验）+ Range 下载
+# ---------------------------------------------------------------------------
+UPLOADS = {}
+UPLOADS_LOCK = threading.Lock()
 
+
+def _cleanup_uploads():
+    now = time.time()
+    with UPLOADS_LOCK:
+        dead = [k for k, u in UPLOADS.items() if now - u["ts"] > UPLOAD_TTL]
+        for k in dead:
+            u = UPLOADS.pop(k)
+            try:
+                os.remove(u["tmp"])
+            except OSError:
+                pass
+
+
+def _unique_dest(name):
+    dest = os.path.join(xfer_dir(), name)
+    if not os.path.exists(dest):
+        return dest, name
+    stem, ext = os.path.splitext(name)
+    for i in range(1, 1000):
+        cand = "%s (%d)%s" % (stem, i, ext)
+        p = os.path.join(xfer_dir(), cand)
+        if not os.path.exists(p):
+            return p, cand
+    return None, None
+
+
+def file_init(name, size, sha256=""):
+    safe = safe_xfer_name(name)
+    if not safe:
+        return None, "invalid file name"
+    try:
+        size = int(size)
+    except Exception:
+        return None, "bad size"
+    if size < 0:
+        return None, "bad size"
+    limit = max_xfer_bytes()
+    if size > limit:
+        return None, "file too large (%d > limit %d bytes)" % (size, limit)
+    _cleanup_uploads()
+    with UPLOADS_LOCK:
+        if len(UPLOADS) >= 16:
+            return None, "too many concurrent uploads"
+        uid = secrets.token_hex(12)
+        tmp = os.path.join(xfer_dir(), ".upload-" + uid + ".part")
+        with open(tmp, "wb"):
+            pass
+        UPLOADS[uid] = {
+            "name": safe,
+            "size": size,
+            "tmp": tmp,
+            "received": 0,
+            "sha256": str(sha256 or "").strip().lower()[:64],
+            "hasher": hashlib.sha256(),
+            "ts": time.time(),
+        }
+    return {"upload_id": uid, "chunk_size": CHUNK_SIZE, "offset": 0}, None
+
+
+def file_chunk(uid, offset, data):
+    with UPLOADS_LOCK:
+        u = UPLOADS.get(uid)
+        if not u:
+            return 404, {"ok": False, "error": "unknown upload_id"}
+        if offset != u["received"]:
+            return 409, {"ok": False, "error": "offset mismatch", "expected": u["received"]}
+        if len(data) == 0:
+            return 200, {"ok": True, "received": u["received"], "size": u["size"]}
+        if u["received"] + len(data) > u["size"]:
+            return 400, {"ok": False, "error": "chunk exceeds declared size"}
+        with open(u["tmp"], "ab") as f:
+            f.write(data)
+        u["received"] += len(data)
+        u["hasher"].update(data)
+        u["ts"] = time.time()
+        return 200, {"ok": True, "received": u["received"], "size": u["size"]}
+
+
+def file_complete(uid):
+    with UPLOADS_LOCK:
+        u = UPLOADS.get(uid)
+        if not u:
+            return 404, {"ok": False, "error": "unknown upload_id"}
+        if u["received"] != u["size"]:
+            return 400, {"ok": False, "error": "incomplete", "received": u["received"], "size": u["size"]}
+        digest = u["hasher"].hexdigest()
+        if u["sha256"] and u["sha256"] != digest:
+            try:
+                os.remove(u["tmp"])
+            except OSError:
+                pass
+            UPLOADS.pop(uid, None)
+            return 400, {"ok": False, "error": "sha256 mismatch", "sha256": digest}
+        dest, final = _unique_dest(u["name"])
+        if not dest:
+            return 500, {"ok": False, "error": "cannot allocate destination name"}
+        try:
+            os.replace(u["tmp"], dest)
+        except Exception as e:
+            return 500, {"ok": False, "error": str(e)}
+        UPLOADS.pop(uid, None)
+        return 200, {"ok": True, "name": final, "size": u["size"], "sha256": digest}
+
+
+def file_cancel(uid):
+    with UPLOADS_LOCK:
+        u = UPLOADS.pop(uid, None)
+    if not u:
+        return 404, {"ok": False, "error": "unknown upload_id"}
+    try:
+        os.remove(u["tmp"])
+    except OSError:
+        pass
+    return 200, {"ok": True}
+
+
+def parse_range(header, total):
+    """解析单段 Range: bytes=start-end / bytes=start- / bytes=-suffix。返回 (start, end) 或 None（非法/不可满足时返回 'bad'）。"""
+    if not header:
+        return None
+    m = re.match(r"^\s*bytes=(\d*)-(\d*)\s*$", header)
+    if not m:
+        return "bad"
+    a, b = m.group(1), m.group(2)
+    if a == "" and b == "":
+        return "bad"
+    if a == "":
+        n = int(b)
+        if n <= 0:
+            return "bad"
+        start = max(0, total - n)
+        end = total - 1
+    else:
+        start = int(a)
+        end = int(b) if b != "" else total - 1
+    if start > end or start >= total:
+        return "bad"
+    end = min(end, total - 1)
+    return start, end
+
+
+# ---------------------------------------------------------------------------
+# H.264 fMP4 流（MSE 用）
+# ---------------------------------------------------------------------------
 def h264_stream(handler, max_w, fps):
-    """用 ffmpeg 把抓屏 JPEG 管道的画面实时编码为 H.264 fragmented MP4 输出。无 ffmpeg 返回 False。"""
-    ff = shutil.which("ffmpeg")
+    """用 ffmpeg 把共享抓屏管线的最新帧编码为 H.264 fragmented MP4 输出。无 ffmpeg 返回 False。"""
+    ff = find_ffmpeg()
     if not ff:
         return False
     fps = max(1.0, min(15.0, float(fps)))
@@ -440,20 +757,32 @@ def h264_stream(handler, max_w, fps):
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("Connection", "close")
     handler.end_headers()
-    cmd = [ff, "-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-fflags", "nobuffer", "-flags", "low_delay", "-i", "-",
-           "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
-           "-g", str(max(1, int(fps * 2))), "-b:v", "1200k", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "200000", "-flush_packets", "1", "-f", "mp4", "pipe:1"]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    bitrate = max(200, min(12000, int(cfg_get("bitrate", 1200) or 1200)))
+    cmd = [ff, "-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps),
+           "-fflags", "nobuffer", "-flags", "low_delay", "-i", "-"]
+    if max_w and max_w > 0:
+        cmd += ["-vf", "scale='min(%d,iw)':-2" % int(max_w)]
+    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-level", "3.1",
+            "-pix_fmt", "yuv420p", "-g", str(max(1, int(fps * 2))), "-b:v", "%dk" % bitrate,
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "200000",
+            "-flush_packets", "1", "-f", "mp4", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     stop = threading.Event()
+    CAPTURE.start()
 
     def feeder():
+        last = -1
         try:
             while not stop.is_set():
-                data, _, _ = grab_frame(max_w)
-                if data:
+                t0 = time.time()
+                data, seq = CAPTURE.latest(after_seq=last, timeout=max(0.3, 1.0 / fps))
+                if data and seq != last:
+                    last = seq
                     proc.stdin.write(data)
                     proc.stdin.flush()
-                time.sleep(max(0.0, 1.0 / fps))
+                dt = 1.0 / fps - (time.time() - t0)
+                if dt > 0:
+                    stop.wait(dt)
         except Exception as e:
             try:
                 sys.stderr.write("[assist h264 feeder] %r\n" % (e,))
@@ -465,16 +794,7 @@ def h264_stream(handler, max_w, fps):
             except Exception:
                 pass
 
-    def err_reader():
-        try:
-            for line in proc.stderr:
-                sys.stderr.write("[assist h264 ffmpeg] " + line.decode("utf-8", "replace"))
-        except Exception:
-            pass
-
-    threading.Thread(target=err_reader, daemon=True).start()
-    t = threading.Thread(target=feeder, daemon=True)
-    t.start()
+    threading.Thread(target=feeder, daemon=True).start()
     try:
         while True:
             chunk = os.read(proc.stdout.fileno(), 65536)
@@ -493,25 +813,45 @@ def h264_stream(handler, max_w, fps):
     return True
 
 
-
 # ---------------------------------------------------------------------------
 # WebRTC：信令（Offer/Answer + Trickle ICE）与真实视频轨道（aiortc）
 # ---------------------------------------------------------------------------
 try:
     import asyncio as _asyncio
-    from aiortc import RTCPeerConnection as _RTCPeerConnection, RTCSessionDescription as _RTCSessionDescription, RTCIceCandidate as _RTCIceCandidate, VideoStreamTrack as _VideoStreamTrack, RTCConfiguration as _RTCConfiguration, RTCIceServer as _RTCIceServer
+    from aiortc import (RTCPeerConnection as _RTCPeerConnection, RTCSessionDescription as _RTCSessionDescription,
+                        RTCIceCandidate as _RTCIceCandidate, VideoStreamTrack as _VideoStreamTrack,
+                        RTCConfiguration as _RTCConfiguration, RTCIceServer as _RTCIceServer)
     import av as _av
     HAS_WEBRTC = True
+    _RTC_IMPORT_ERR = ""
 except Exception as _rtc_err:  # aiortc 是可选的：未安装时退化为仅信令/ICE 交换
     HAS_WEBRTC = False
     _RTC_IMPORT_ERR = repr(_rtc_err)
 
 
+def ice_server_urls():
+    raw = os.environ.get("STARDUST_ASSIST_ICE_SERVERS", "stun:stun.l.google.com:19302")
+    return [u.strip() for u in raw.split(",") if u.strip()]
+
+
+def ice_servers_browser():
+    urls = ice_server_urls()
+    if not urls:
+        return []
+    user = os.environ.get("STARDUST_ASSIST_TURN_USER", "")
+    pwd = os.environ.get("STARDUST_ASSIST_TURN_PASS", "")
+    out = {"urls": urls}
+    if user:
+        out["username"] = user
+    if pwd:
+        out["credential"] = pwd
+    return [out]
+
+
 def ice_servers_cfg():
     """ICE 服务器来自环境变量 STARDUST_ASSIST_ICE_SERVERS（逗号分隔的 stun:/turn: URL）；
     TURN 凭据来自 STARDUST_ASSIST_TURN_USER / STARDUST_ASSIST_TURN_PASS。"""
-    raw = os.environ.get("STARDUST_ASSIST_ICE_SERVERS", "stun:stun.l.google.com:19302")
-    urls = [u.strip() for u in raw.split(",") if u.strip()]
+    urls = ice_server_urls()
     out = []
     if urls and HAS_WEBRTC:
         user = os.environ.get("STARDUST_ASSIST_TURN_USER", "")
@@ -525,34 +865,38 @@ def ice_servers_cfg():
 
 if HAS_WEBRTC:
     class ScreenTrack(_VideoStreamTrack):
-        """把抓屏帧作为 WebRTC 视频轨道：每帧 JPEG -> av.VideoFrame -> 浏览器 <video>。"""
+        """把共享抓屏管线的最新帧作为 WebRTC 视频轨道：JPEG -> av.VideoFrame -> 浏览器 <video>。"""
         kind = "video"
 
-        def __init__(self):
+        def __init__(self, max_width=None, fps=None):
             super().__init__()
             self._stopped = threading.Event()
-            self._max_w = int(CFG.get("max_width", 0) or 0)
-            self._fps = max(1.0, min(15.0, float(CFG.get("fps", 8) or 8)))
+            self._max_w = int(max_width if max_width is not None else (cfg_get("max_width", 0) or 0))
+            self._fps = max(1.0, min(15.0, float(fps if fps is not None else (cfg_get("fps", 8) or 8))))
+            self._last = -1
+            CAPTURE.start()
 
         async def recv(self):
-            if self._stopped.is_set():
-                raise Exception("track stopped")
-            t0 = time.time()
-            data, _, _ = await _asyncio.to_thread(grab_frame, self._max_w)
-            if not data:
-                await _asyncio.sleep(0.2)
-                return await self.recv()
-            try:
-                with _av.open(__import__("io").BytesIO(data)) as container:
-                    frame = next(container.decode(video=0))
-                    frame = frame.reformat(format="yuv420p")
-            except Exception:
-                await _asyncio.sleep(0.1)
-                return await self.recv()
-            delay = 1.0 / self._fps - (time.time() - t0)
-            if delay > 0:
-                await _asyncio.sleep(delay)
-            return frame
+            while True:
+                if self._stopped.is_set():
+                    raise Exception("track stopped")
+                t0 = time.time()
+                data, seq = CAPTURE.latest(after_seq=self._last, timeout=max(0.05, 1.0 / max(self._fps, 1.0)), max_age=5.0)
+                if not data or seq == self._last:
+                    await _asyncio.sleep(0.02)
+                    continue
+                self._last = seq
+                try:
+                    with _av.open(io.BytesIO(data)) as container:
+                        frame = next(container.decode(video=0))
+                        frame = frame.reformat(format="yuv420p")
+                except Exception:
+                    await _asyncio.sleep(0.05)
+                    continue
+                delay = 1.0 / self._fps - (time.time() - t0)
+                if delay > 0:
+                    await _asyncio.sleep(delay)
+                return frame
 
         def stop(self):
             self._stopped.set()
@@ -572,21 +916,53 @@ class RtcSessions:
         _asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
 
-    def submit(self, coro, timeout=15):
+    def submit(self, coro, timeout=20):
         fut = _asyncio.run_coroutine_threadsafe(coro, self.loop)
         return fut.result(timeout=timeout)
 
-    async def _offer(self, sid, sdp, typ):
-        pc = self.sessions.get(sid)
-        if pc is not None:
-            await pc.close()
+    @staticmethod
+    def _apply_codec_preference(pc, codec):
+        """在 createAnswer 前设置视频编解码偏好：默认 H264（constrained baseline 42001f 优先）。"""
+        codec = (codec or "h264").lower()
+        if codec not in ("h264", "vp8", "auto"):
+            codec = "h264"
+        try:
+            from aiortc.codecs import get_capabilities
+            caps = get_capabilities("video").codecs
+            h264 = [c for c in caps if c.mimeType == "video/H264"]
+            vp8 = [c for c in caps if c.mimeType == "video/VP8"]
+            rtx = [c for c in caps if c.mimeType == "video/rtx"]
+            if codec == "vp8":
+                prefs = vp8 + h264 + rtx
+            else:
+                prefs = h264 + vp8 + rtx
+            for tr in pc.getTransceivers():
+                try:
+                    if tr.kind == "video":
+                        tr.setCodecPreferences(prefs)
+                except Exception:
+                    pass
+        except Exception as e:
+            sys.stderr.write("[assist rtc] codec preference failed: %r\n" % (e,))
+
+    async def _offer(self, sid, sdp, typ, codec=None, max_width=None, fps=None):
+        old = self.sessions.get(sid)
+        if old is not None:
+            await old.close()
         pc = _RTCPeerConnection(configuration=_RTCConfiguration(iceServers=ice_servers_cfg()))
         self.sessions[sid] = pc
         candidates = []
         pc.on("icecandidate", lambda c: candidates.append(c))
-        pc.on("connectionstatechange", lambda: sys.stderr.write("[assist rtc] %s state=%s\n" % (sid, pc.connectionState)) if pc.connectionState in ("failed", "closed") else None)
-        if HAS_WEBRTC:
-            pc.addTrack(ScreenTrack())
+
+        def _on_state():
+            st = pc.connectionState
+            if st in ("failed", "closed"):
+                sys.stderr.write("[assist rtc] %s state=%s\n" % (sid, st))
+
+        pc.on("connectionstatechange", _on_state)
+        track = ScreenTrack(max_width=max_width, fps=fps)
+        pc.addTrack(track)
+        self._apply_codec_preference(pc, codec or cfg_get("rtc_codec", "h264"))
         await pc.setRemoteDescription(_RTCSessionDescription(sdp=sdp, type=typ or "offer"))
         ans = await pc.createAnswer()
         await pc.setLocalDescription(ans)
@@ -597,8 +973,8 @@ class RtcSessions:
             await _asyncio.sleep(0.1)
         return sid, self.sessions[sid].localDescription.sdp
 
-    def offer(self, sid, sdp, typ="offer"):
-        return self.submit(self._offer(sid, sdp, typ))
+    def offer(self, sid, sdp, typ="offer", codec=None, max_width=None, fps=None):
+        return self.submit(self._offer(sid, sdp, typ, codec, max_width, fps))
 
     async def _add_candidates(self, sid, cands):
         pc = self.sessions.get(sid)
@@ -628,6 +1004,209 @@ class RtcSessions:
 _rtc = RtcSessions() if HAS_WEBRTC else None
 
 
+VIEWER_HTML = r"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>星尘之网 · 远程协助</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;background:#0b0f1a;color:#e8ebf5;font:13px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;height:100vh;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:10px;padding:8px 12px;background:#121829;border-bottom:1px solid #26304a;flex:none;flex-wrap:wrap}
+header b{font-size:14px}.dot{width:8px;height:8px;border-radius:50%;background:#f5b942}.dot.ok{background:#3ddc97}
+#stage{flex:1;min-height:0;display:grid;place-items:center;background:#05070d;overflow:hidden;position:relative}
+#screen{max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;user-select:none;-webkit-user-drag:none}
+#msg{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:#8b96b0;font-size:14px}
+#kb{padding:8px 12px;display:flex;gap:8px;align-items:center;background:#121829;border-top:1px solid #26304a;flex:none;flex-wrap:wrap}
+#kb input,#kb select{flex:1;min-width:0;background:#0b0f1a;border:1px solid #26304a;border-radius:8px;color:#e8ebf5;padding:7px 9px;font-size:13px}
+#kb button{background:#4a3fd6;border:none;color:#fff;border-radius:8px;padding:7px 14px;cursor:pointer}
+#kb button.ghost{background:#1c2438;border:1px solid #2c3854}
+#kb button:disabled{opacity:.55;cursor:default}
+#xferbox{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
+#xferrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#xferrow select{flex:1;min-width:120px}
+#upwrap{display:none;height:6px;background:#0b0f1a;border-radius:4px;overflow:hidden}
+#upbar{height:100%;width:0;background:#3ddc97;transition:width .15s linear}
+a{color:#8ea8ff}
+.hint{color:#8b96b0;font-size:12px}
+</style></head><body>
+<header><b>星尘之网 · 远程协助</b><span class="dot" id="dot"></span><span class="hint" id="state">正在连接画面…</span><span style="margin-left:auto" class="hint">左键点击 / 双击 / 右键；下方输入框发送键盘文字</span></header>
+<div id="stage"><img id="screen" alt="" draggable="false"><video id="screen-v" autoplay muted playsinline style="display:none;max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;user-select:none"></video><div id="msg">等待对方画面…</div></div>
+<div id="kb"><span class="hint">画面：</span><button onclick="setMode('mjpeg')">MJPEG（兼容）</button><button onclick="setMode('h264')">H.264（低带宽）</button><button onclick="setMode('mse')">H.264·MSE</button><button onclick="setMode('rtc')">WebRTC·H.264（低延迟）</button><span class="hint" id="codec">MJPEG</span>
+<span class="hint" style="margin-left:8px">画质：</span><select id="res"><option value="0">原始分辨率</option><option value="1920">1080p</option><option value="1280" selected>720p</option><option value="960">540p</option></select><span class="hint">帧率：</span><select id="fps"><option value="4">4</option><option value="8" selected>8</option><option value="15">15</option></select><button class="ghost" onclick="applyCfg()">应用</button></div>
+<div id="kb"><span class="hint">键盘输入：</span><input id="text" placeholder="输入文字后回车发送到对方系统"><button onclick="sendText()">发送</button><button class="ghost" onclick="sendSpecial('enter')">回车</button><button class="ghost" onclick="sendSpecial('esc')">Esc</button></div>
+<div id="kb" style="border-top:none"><span class="hint">剪贴板：</span><input id="clip" placeholder="读取/发送文本到对方剪贴板"><button onclick="getClip()">读取对方</button><button onclick="setClip()">发送到对方</button></div>
+<div id="kb" style="border-top:none"><div id="xferbox">
+<div id="xferrow"><span class="hint">文件传输：</span><input id="file" type="file" multiple style="flex:0 1 240px"><button onclick="enqueueFiles(document.getElementById('file').files);document.getElementById('file').value=''">发送到对方</button><button class="ghost" id="cancelUp" onclick="cancelUpload()" disabled>取消上传</button><span class="hint" id="upStatus"></span></div>
+<div id="upwrap"><div id="upbar"></div></div>
+<div id="xferrow"><span class="hint">对方文件：</span><select id="remoteFiles" style="flex:1;min-width:100px"><option value="">对方文件（点击刷新）</option></select><button class="ghost" onclick="listFiles()">刷新</button><button onclick="downloadFile()">下载所选</button><span class="hint" id="downStatus"></span></div>
+</div></div>
+<script>
+const img=document.getElementById('screen');
+const dot=document.getElementById('dot'), st=document.getElementById('state'), msg=document.getElementById('msg');
+img.onload=()=>{ msg.style.display='none'; dot.classList.add('ok'); st.textContent='实时画面已连接（鼠标点击可操作对方桌面）'; };
+img.onerror=()=>{ st.textContent='画面流重连中…'; };
+const vid=document.getElementById('screen-v'), codecEl=document.getElementById('codec');
+let mode='mjpeg', mseAbort=null, mseTimer=null, rtcPc=null, rtcSid=null, rtcFallbackTimer=null;
+function qs(){ const r=document.getElementById('res').value||'0', f=document.getElementById('fps').value||'8'; return {max:parseInt(r,10)||0, fps:parseFloat(f)||8}; }
+function streamUrl(base,extra){ const q=qs(); return base+'?max='+q.max+'&fps='+q.fps+'&ts='+Date.now()+(extra||''); }
+function stopMse(){ if(mseAbort){ mseAbort.abort(); mseAbort=null; } if(mseTimer){ clearTimeout(mseTimer); mseTimer=null; } }
+function stopRtc(){ if(rtcFallbackTimer){ clearTimeout(rtcFallbackTimer); rtcFallbackTimer=null; } if(rtcPc){ try{ rtcPc.close(); }catch(e){} rtcPc=null; } if(rtcSid){ fetch('/rtc/close',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:rtcSid})}).catch(()=>{}); rtcSid=null; } }
+function stopAll(){ stopMse(); stopRtc(); }
+function setMode(m){
+  stopAll();
+  if(m==='mjpeg'){ mode='mjpeg'; vid.dataset.on=''; vid.style.display='none'; vid.srcObject=null; img.style.display=''; codecEl.textContent='MJPEG'; st.textContent='正在连接 MJPEG…'; img.src=streamUrl('/stream'); }
+  else if(m==='h264'){ mode='h264'; img.style.display='none'; vid.dataset.on='1'; vid.style.display=''; vid.srcObject=null; codecEl.textContent='H.264'; st.textContent='正在连接 H.264…'; vid.src=streamUrl('/h264'); vid.onloadeddata=()=>{ msg.style.display='none'; dot.classList.add('ok'); st.textContent='H.264 实时画面已连接'; }; }
+  else if(m==='mse'){ useMSE(); }
+  else if(m==='rtc'){ useRTC(); }
+}
+function useMSE(){
+  if(!window.MediaSource){ st.textContent='当前浏览器不支持 MSE'; return; }
+  stopAll(); mode='mse'; img.style.display='none'; vid.dataset.on='1'; vid.style.display=''; vid.srcObject=null; codecEl.textContent='H.264·MSE';
+  const ms=new MediaSource(), url=URL.createObjectURL(ms);
+  vid.src=url; vid.muted=true; vid.play().catch(()=>{});
+  ms.addEventListener('sourceopen',()=>{
+    let sb; try{ sb=ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"'); }catch(e){ st.textContent='MSE 不支持 H.264: '+e; return; }
+    const queue=[]; let busy=false;
+    function pump(){ if(busy||!queue.length||sb.updating) return; busy=true; try{ sb.appendBuffer(queue.shift()); }catch(e){ busy=false; st.textContent='MSE 追加失败，重连中'; return; } }
+    sb.addEventListener('updateend',()=>{ busy=false; try{ if(!sb.buffered.length || vid.currentTime < sb.buffered.end(sb.buffered.length-1)-2){ vid.currentTime=Math.max(0,sb.buffered.end(sb.buffered.length-1)-1.2); } }catch(e){} pump(); });
+    (async function loop(){
+      mseAbort=new AbortController();
+      try{
+        const r=await fetch(streamUrl('/h264'),{signal:mseAbort.signal});
+        if(!r.ok||!r.body) throw new Error('HTTP '+r.status);
+        msg.style.display='none'; dot.classList.add('ok'); st.textContent='H.264·MSE 已连接（MediaSource 分片播放）';
+        const rd=r.body.getReader();
+        while(true){ const {done,value}=await rd.read(); if(done) break; queue.push(value); if(queue.length>16) queue.shift(); pump(); }
+      }catch(e){ if(e.name!=='AbortError'){ st.textContent='MSE 流中断，3 秒后重连…'; } }
+      if(mode==='mse' && mseAbort){ mseTimer=setTimeout(()=>{ try{ms.endOfStream();}catch(e){} if(mode==='mse') useMSE(); },3000); }
+    })();
+  });
+}
+async function rtcIce(){ try{ const r=await fetch('/rtc/status').then(x=>x.json()); return r.ice_servers||[]; }catch(e){ return []; } }
+// WebRTC：/rtc/offer 完成 SDP 信令 + Trickle ICE，远端屏幕作为真实视频轨道到达 <video>；H.264 优先。
+// 若 8 秒内 ICE 未连通（跨 NAT/防火墙），自动回退到经加密 P2P 隧道传输的 H.264·MSE。
+async function useRTC(){
+  stopAll(); mode='rtc'; img.style.display='none'; vid.dataset.on='1'; vid.style.display=''; vid.srcObject=null; codecEl.textContent='WebRTC·H.264';
+  try{
+    const ice=await rtcIce();
+    const pc=new RTCPeerConnection({iceServers:ice,bundlePolicy:'max-bundle'}); rtcPc=pc;
+    const tr=pc.addTransceiver('video',{direction:'recvonly'});
+    try{
+      const caps=(RTCRtpReceiver.getCapabilities&&RTCRtpReceiver.getCapabilities('video'))
+        ? RTCRtpReceiver.getCapabilities('video').codecs : [];
+      const h264=caps.filter(c=>/H264/i.test(c.mimeType));
+      if(h264.length && tr.setCodecPreferences) tr.setCodecPreferences(h264);
+    }catch(e){}
+    pc.ontrack=e=>{ vid.srcObject=e.streams[0]||new MediaStream([e.track]); vid.play().catch(()=>{}); msg.style.display='none'; dot.classList.add('ok'); st.textContent='WebRTC 实时画面已连接（H.264，ICE 直连/中继）'; };
+    pc.onconnectionstatechange=()=>{
+      const cs=pc.connectionState;
+      if(cs==='connected'){ if(rtcFallbackTimer){ clearTimeout(rtcFallbackTimer); rtcFallbackTimer=null; } st.textContent='WebRTC 已连接（H.264）'; }
+      else if(cs==='failed'){ st.textContent='WebRTC 无法直连，自动回退 H.264·MSE（经加密 P2P）…'; if(mode==='rtc') useMSE(); }
+      else st.textContent='WebRTC 状态: '+cs;
+    };
+    const cands=[];
+    pc.onicecandidate=e=>{ if(e.candidate){ cands.push({candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex}); if(rtcSid){ fetch('/rtc/candidates',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:rtcSid,candidates:[cands[cands.length-1]]})}).catch(()=>{}); } } };
+    const offer=await pc.createOffer(); await pc.setLocalDescription(offer);
+    await new Promise(res=>{ let n=0; const t=setInterval(()=>{ if(pc.iceGatheringState==='complete'||++n>30){ clearInterval(t); res(); } },100); });
+    const q=qs();
+    const r=await fetch('/rtc/offer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sdp:pc.localDescription.sdp,type:pc.localDescription.type,codec:'h264',max_width:q.max,fps:q.fps})}).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||'信令失败');
+    rtcSid=r.sid;
+    await pc.setRemoteDescription({type:r.type,sdp:r.sdp});
+    if(cands.length) await fetch('/rtc/candidates',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:r.sid,candidates:cands})}).catch(()=>{});
+    st.textContent='WebRTC 信令完成，等待 ICE 连通…';
+    if(rtcFallbackTimer) clearTimeout(rtcFallbackTimer);
+    rtcFallbackTimer=setTimeout(()=>{ if(mode==='rtc' && rtcPc && rtcPc.connectionState!=='connected'){ st.textContent='WebRTC 8 秒内未连通，自动回退 H.264·MSE（经加密 P2P）…'; useMSE(); } },8000);
+  }catch(e){ st.textContent='WebRTC 失败: '+(e.message||e)+'，回退 H.264·MSE'; if(mode==='rtc') setTimeout(()=>{ if(mode==='rtc') useMSE(); },1200); }
+}
+async function applyCfg(){
+  const q=qs();
+  try{ await fetch('/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({max_width:q.max,fps:q.fps})}); }catch(e){}
+  setMode(mode);
+}
+function send(ev){ return fetch('/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(ev)}).catch(()=>{}); }
+function norm(e){ const el=(vid.dataset.on==='1')?vid:img; const r=el.getBoundingClientRect(); return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}; }
+for(const el of [img,vid]){
+el.addEventListener('click',e=>{ const p=norm(e); send({type:'click',x:p.x,y:p.y,button:e.button,count:1}); });
+el.addEventListener('dblclick',e=>{ const p=norm(e); send({type:'click',x:p.x,y:p.y,button:0,count:2}); });
+el.addEventListener('contextmenu',e=>{ e.preventDefault(); const p=norm(e); send({type:'click',x:p.x,y:p.y,button:2,count:1}); });
+let mv=0; el.addEventListener('mousemove',e=>{ const now=Date.now(); if(now-mv<120) return; mv=now; const p=norm(e); send({type:'move',x:p.x,y:p.y}); });
+}
+function sendText(){ const el=document.getElementById('text'); const v=el.value; if(!v) return; send({type:'type',text:v}); el.value=''; }
+function sendSpecial(k){ send({type:'key',key:k}); }
+async function getClip(){ try{ const r=await fetch('/clipboard').then(x=>x.json()); if(r.ok){ document.getElementById('clip').value=r.text||''; try{ await navigator.clipboard.writeText(r.text||''); }catch(e){} st.textContent='已读取对方剪贴板（并尝试写入本地剪贴板）'; }else st.textContent='读取失败: '+(r.error||''); }catch(e){ st.textContent='读取失败'; } }
+async function setClip(){ const v=document.getElementById('clip').value; try{ const r=await fetch('/clipboard',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})}).then(x=>x.json()); st.textContent=r.ok?'已发送到对方剪贴板':'发送失败: '+(r.error||''); }catch(e){ st.textContent='发送失败'; } }
+async function listFiles(){ try{ const r=await fetch('/file').then(x=>x.json()); const sel=document.getElementById('remoteFiles'); const cur=sel.value; sel.innerHTML='<option value="">对方文件（点击刷新）</option>'; (r.files||[]).forEach(f=>{ const o=document.createElement('option'); o.value=f.name; o.textContent=f.name+' ('+fmtSize(f.size)+')'; sel.appendChild(o); }); if(cur) sel.value=cur; st.textContent='对方文件 '+(r.files||[]).length+' 个，上限 '+fmtSize(r.max_bytes||0); }catch(e){ st.textContent='刷新失败'; } }
+function fmtSize(n){ n=Number(n)||0; if(n<1024) return n+' B'; if(n<1048576) return (n/1024).toFixed(1)+' KB'; if(n<1073741824) return (n/1048576).toFixed(1)+' MB'; return (n/1073741824).toFixed(2)+' GB'; }
+function fmtRate(bps){ return fmtSize(bps)+'/s'; }
+// ----- 上传：1 MiB 分片 + 断点续传 + SHA-256（浏览器支持时）+ 进度/速度/取消 -----
+let upQueue=[], upAbort=false, upActive=null;
+function enqueueFiles(files){ if(!files||!files.length) return; for(const f of files) upQueue.push(f); if(!upActive) pumpUpload(); }
+function cancelUpload(){ upAbort=true; if(upActive&&upActive.xhr){ try{ upActive.xhr.abort(); }catch(e){} } upQueue=[]; setStatus('upStatus','已取消上传'); setBar(0,false); document.getElementById('cancelUp').disabled=true; }
+function setBar(p,show){ const w=document.getElementById('upwrap'), b=document.getElementById('upbar'); w.style.display=show?'block':'none'; b.style.width=Math.max(0,Math.min(100,p*100)).toFixed(1)+'%'; }
+function setStatus(id,t){ document.getElementById(id).textContent=t; }
+async function sha256Hex(buf){ try{ const h=await crypto.subtle.digest('SHA-256',buf); return Array.from(new Uint8Array(h)).map(b=>b.toString(16).padStart(2,'0')).join(''); }catch(e){ return ''; } }
+function xhrChunk(url,blob,onProgress){ return new Promise((resolve,reject)=>{ const x=new XMLHttpRequest(); upActive={xhr:x}; x.open('POST',url); x.setRequestHeader('Content-Type','application/octet-stream'); x.upload.onprogress=e=>{ if(e.lengthComputable&&onProgress) onProgress(e.loaded,e.total); }; x.onload=()=>{ let j=null; try{ j=JSON.parse(x.responseText); }catch(e){} resolve({status:x.status,j:j}); }; x.onerror=()=>reject(new Error('网络错误')); x.onabort=()=>reject(new Error('aborted')); x.send(blob); }); }
+async function pumpUpload(){
+  upAbort=false; const cancelBtn=document.getElementById('cancelUp'); cancelBtn.disabled=false;
+  while(upQueue.length && !upAbort){
+    const f=upQueue.shift();
+    try{ await uploadOne(f); }catch(e){ if(!upAbort) setStatus('upStatus','发送失败: '+(e.message||e)); }
+  }
+  upActive=null; cancelBtn.disabled=true; if(!upAbort) setBar(0,false); listFiles();
+}
+async function uploadOne(f){
+  setStatus('upStatus','准备 '+f.name+' ('+fmtSize(f.size)+')…'); setBar(0,true);
+  // 大文件直接跳过浏览器端整文件哈希（避免内存占用）；小于 64 MiB 计算 SHA-256 供对方校验
+  const wantHash = f.size<=64*1024*1024;
+  const sha = wantHash ? await sha256Hex(await f.arrayBuffer()) : '';
+  const init=await fetch('/file/init',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:f.name,size:f.size,sha256:sha})}).then(x=>x.json());
+  if(!init.ok) throw new Error(init.error||'init 失败');
+  const uid=init.upload_id, cs=init.chunk_size||1048576; let off=Math.max(0,init.offset||0);
+  const t0=performance.now(); let lastT=t0, sentAtLast=off;
+  setStatus('upStatus','发送 '+f.name+'… 0%');
+  while(off<f.size && !upAbort){
+    const slice=f.slice(off,Math.min(f.size,off+cs));
+    let res;
+    try{ res=await xhrChunk('/file/chunk?upload='+encodeURIComponent(uid)+'&offset='+off,slice,null); }
+    catch(e){ if(upAbort){ await fetch('/file/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({upload_id:uid})}).catch(()=>{}); throw e; } throw e; }
+    if(res.status===409 && res.j && typeof res.j.expected==='number'){ off=res.j.expected; continue; }
+    if(!res.j || !res.j.ok) throw new Error((res.j&&res.j.error)||('HTTP '+res.status));
+    off=res.j.received;
+    const now=performance.now(); const p=off/Math.max(1,f.size); setBar(p,true);
+    const dt=(now-t0)/1000, sp=dt>0?off/dt:0;
+    setStatus('upStatus','发送 '+f.name+'… '+(p*100).toFixed(0)+'%  '+fmtSize(off)+'/'+fmtSize(f.size)+'  '+fmtRate(sp));
+  }
+  if(upAbort) throw new Error('aborted');
+  const done=await fetch('/file/complete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({upload_id:uid})}).then(x=>x.json());
+  if(!done.ok) throw new Error(done.error||'complete 失败');
+  const sec=(performance.now()-t0)/1000;
+  setStatus('upStatus','已发送 '+done.name+' ('+fmtSize(done.size)+', '+sec.toFixed(1)+'s)'+(done.sha256?' · SHA-256 已校验':''));
+}
+function downloadFile(){
+  const sel=document.getElementById('remoteFiles'); const name=sel.value;
+  if(!name){ setStatus('downStatus','请先刷新并选择文件'); return; }
+  const a=document.createElement('a'); a.href='/file?name='+encodeURIComponent(name); a.download=name; document.body.appendChild(a); a.click(); a.remove();
+  setStatus('downStatus','已开始下载 '+name);
+}
+document.getElementById('text').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); sendText(); } });
+// 拖放文件到窗口任意位置即可发送到对方
+window.addEventListener('dragover',e=>{ e.preventDefault(); });
+window.addEventListener('drop',e=>{ e.preventDefault(); if(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length) enqueueFiles(e.dataTransfer.files); });
+msg.textContent='等待对方画面…';
+img.src=streamUrl('/stream');
+listFiles();
+</script></body></html>"""
+
+
+def _qs_dict(path):
+    qs = {}
+    if "?" in path:
+        for kv in path.split("?", 1)[1].split("&"):
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                qs[urllib.parse.unquote(k)] = urllib.parse.unquote(v)
+    return qs
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -648,168 +1227,247 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _json(self, code, obj):
+        self._send(code, "application/json", json.dumps(obj).encode("utf-8"))
+
+    def _read_json(self, limit=2 * 1024 * 1024):
+        n = int(self.headers.get("Content-Length", "0") or 0)
+        if n < 0 or n > limit:
+            raise ValueError("body too large")
+        return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        qs = _qs_dict(self.path)
         if path == "/rtc/status":
-            self._send(200, "application/json", json.dumps({"ok": True, "webrtc": HAS_WEBRTC, "ice_servers": os.environ.get("STARDUST_ASSIST_ICE_SERVERS", "stun:stun.l.google.com:19302"), "sessions": len(_rtc.sessions) if _rtc else 0}).encode("utf-8"))
+            self._json(200, {
+                "ok": True, "webrtc": HAS_WEBRTC, "ice_servers": ice_servers_browser(),
+                "sessions": len(_rtc.sessions) if _rtc else 0,
+                "capture": CAPTURE.mode, "config": {"max_width": cfg_get("max_width", 0), "fps": cfg_get("fps", 8), "bitrate": cfg_get("bitrate", 1200)},
+            })
             return
         if path == "/clipboard":
             ok, text = get_clipboard()
-            body = json.dumps({"ok": ok, "text": text if ok else "", "error": "" if ok else text}).encode("utf-8")
-            self._send(200 if ok else 500, "application/json", body)
+            self._json(200 if ok else 500, {"ok": ok, "text": text if ok else "", "error": "" if ok else text})
             return
         if path == "/file":
-            qs = {}
-            if "?" in self.path:
-                for kv in self.path.split("?", 1)[1].split("&"):
-                    if "=" in kv:
-                        k, v = kv.split("=", 1)
-                        from urllib.parse import unquote
-                        qs[unquote(k)] = unquote(v)
             name = qs.get("name", "")
             if not name:
                 files = []
                 try:
                     for n in os.listdir(xfer_dir()):
                         fp = os.path.join(xfer_dir(), n)
-                        if os.path.isfile(fp):
+                        if os.path.isfile(fp) and not n.startswith(".upload-"):
                             files.append({"name": n, "size": os.path.getsize(fp), "mtime": int(os.path.getmtime(fp) * 1000)})
                 except Exception:
                     pass
                 files.sort(key=lambda x: x["name"])
-                self._send(200, "application/json", json.dumps({"ok": True, "dir": xfer_dir(), "files": files, "max_bytes": max_xfer_bytes()}).encode("utf-8"))
+                self._json(200, {"ok": True, "dir": xfer_dir(), "files": files, "max_bytes": max_xfer_bytes(), "free_bytes": free_bytes(), "chunk_size": CHUNK_SIZE})
                 return
             safe = safe_xfer_name(name)
             fp = os.path.join(xfer_dir(), safe) if safe else None
             if not fp or not os.path.isfile(fp):
-                self._send(404, "application/json", b'{"ok":false,"error":"file not found"}')
+                self._json(404, {"ok": False, "error": "file not found"})
                 return
             try:
                 size = os.path.getsize(fp)
-                self.send_response(200)
+                rng = parse_range(self.headers.get("Range", ""), size)
+                if rng == "bad":
+                    self._send(416, "application/json", b'{"ok":false,"error":"range not satisfiable"}', {"Content-Range": "bytes */%d" % size})
+                    return
+                if rng is None:
+                    start, end, code = 0, size - 1, 200
+                else:
+                    start, end, code = rng[0], rng[1], 206
+                length = max(0, end - start + 1)
+                self.send_response(code)
                 self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(size))
-                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + __import__("urllib.parse").parse.quote(safe))
+                self.send_header("Content-Length", str(length))
+                self.send_header("Accept-Ranges", "bytes")
+                if code == 206:
+                    self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(safe))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
+                remaining = length
                 with open(fp, "rb") as fh:
-                    while True:
-                        chunk = fh.read(65536)
+                    fh.seek(start)
+                    while remaining > 0:
+                        chunk = fh.read(min(65536, remaining))
                         if not chunk:
                             break
                         self.wfile.write(chunk)
+                        remaining -= len(chunk)
             except Exception:
                 pass
             return
         if path == "/health":
-            self._send(200, "application/json", json.dumps({"ok": True, "platform": SYS}).encode())
+            self._json(200, {"ok": True, "platform": SYS, "capture": CAPTURE.mode})
             return
         if path == "/":
             self._send(200, "text/html; charset=utf-8", VIEWER_HTML.encode("utf-8"))
             return
         if path == "/h264":
-            qs = {}
-            if "?" in self.path:
-                for kv in self.path.split("?", 1)[1].split("&"):
-                    if "=" in kv:
-                        k, v = kv.split("=", 1)
-                        qs[k] = v
             try:
-                max_w = int(qs.get("max", CFG.get("max_width", 0)) or 0)
-                fps = float(qs.get("fps", CFG.get("fps", 8)) or 8)
+                max_w = int(qs.get("max", cfg_get("max_width", 0)) or 0)
+                fps = float(qs.get("fps", cfg_get("fps", 8)) or 8)
             except Exception:
                 max_w, fps = 0, 8.0
+            max_w = max(0, min(3840, max_w))
             if not h264_stream(self, max_w, fps):
-                self._send(503, "application/json", b'{"ok":false,"error":"ffmpeg/libx264 unavailable"}')
+                self._json(503, {"ok": False, "error": "ffmpeg/libx264 unavailable"})
             return
         if path == "/stream":
-            # 可选参数：?max=1280 限制画面宽度（降低精度/带宽）；?fps=8 限制帧率。
-            qs = {}
-            if "?" in self.path:
-                for kv in self.path.split("?", 1)[1].split("&"):
-                    if "=" in kv:
-                        k, v = kv.split("=", 1)
-                        qs[k] = v
             try:
-                max_w = int(qs.get("max", CFG.get("max_width", 0)) or 0)
+                max_w = int(qs.get("max", cfg_get("max_width", 0)) or 0)
+                max_w = max(0, min(3840, max_w))
             except Exception:
                 max_w = 0
             try:
-                fps = float(qs.get("fps", CFG.get("fps", 8)) or 8)
+                fps = float(qs.get("fps", cfg_get("fps", 8)) or 8)
+                fps = max(1.0, min(30.0, fps))
             except Exception:
                 fps = 8.0
-            max_w = max(0, min(3840, max_w))
-            fps = max(1.0, min(30.0, fps))
+            CAPTURE.start()
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=stardustframe")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
             prev = b""
+            last = -1
             try:
                 while True:
-                    t0 = time.time()
-                    data, _, _ = grab_frame(max_w)
-                    if data:
-                        # 静态画面去重：与上一帧字节相同则不再写网络（浏览器保持上一帧），显著降低静默桌面带宽。
+                    data, seq = CAPTURE.latest(after_seq=last, timeout=1.5)
+                    if data and seq != last:
+                        last = seq
+                        # 静态画面去重：与上一帧字节相同则不再写网络，显著降低静默桌面带宽。
                         if data != prev:
                             prev = data
                             self.wfile.write(b"--stardustframe\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(data)).encode() + b"\r\n\r\n")
                             self.wfile.write(data)
                             self.wfile.write(b"\r\n")
                             self.wfile.flush()
-                        time.sleep(max(0.0, 1.0 / fps - (time.time() - t0)))
+                        time.sleep(max(0.0, 1.0 / fps - 0.0) if fps < 4 else 0)
                     else:
-                        time.sleep(0.4)
+                        time.sleep(0.2)
             except Exception:
                 return
-        self._send(404, "application/json", b'{"ok":false,"error":"not found"}')
+        self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
-        if path in ("/rtc/offer", "/rtc/candidates", "/rtc/close"):
+        qs = _qs_dict(self.path)
+        if path == "/config":
             try:
-                n = int(self.headers.get("Content-Length", "0") or 0)
-                if n < 0 or n > 2 * 1024 * 1024:
-                    raise ValueError("body too large")
-                body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+                body = self._read_json(65536)
             except Exception as e:
-                self._send(400, "application/json", json.dumps({"ok": False, "error": str(e)}).encode())
+                self._json(400, {"ok": False, "error": str(e)})
                 return
-            if path == "/rtc/close":
-                if _rtc: _rtc.close(body.get("sid", ""))
-                self._send(200, "application/json", b'{"ok":true}')
+            try:
+                if "max_width" in body:
+                    cfg_update(max_width=max(0, min(3840, int(body.get("max_width") or 0))))
+                if "fps" in body:
+                    cfg_update(fps=max(1.0, min(15.0, float(body.get("fps") or 8))))
+                if "bitrate" in body:
+                    cfg_update(bitrate=max(200, min(12000, int(body.get("bitrate") or 1200))))
+                if "quality" in body:
+                    cfg_update(quality=max(0, min(100, int(body.get("quality") or 0))))
+            except Exception as e:
+                self._json(400, {"ok": False, "error": str(e)})
+                return
+            CAPTURE.reconfigure()
+            self._json(200, {"ok": True, "config": {"max_width": cfg_get("max_width", 0), "fps": cfg_get("fps", 8), "bitrate": cfg_get("bitrate", 1200)}})
+            return
+        if path == "/rtc/offer":
+            try:
+                body = self._read_json()
+            except Exception as e:
+                self._json(400, {"ok": False, "error": str(e)})
                 return
             if _rtc is None:
-                self._send(503, "application/json", json.dumps({"ok": False, "error": "WebRTC 媒体未启用：请安装 aiortc（pip install aiortc）", "detail": _RTC_IMPORT_ERR if 'RTC' in dir() else ''}).encode())
+                self._json(503, {"ok": False, "error": "WebRTC 媒体未启用：请安装 aiortc（pip install aiortc）", "detail": _RTC_IMPORT_ERR})
                 return
             try:
-                if path == "/rtc/offer":
-                    sid, answer_sdp = _rtc.offer(body.get("sid") or ("v-" + __import__("secrets").token_hex(6)), body.get("sdp", ""), body.get("type", "offer"))
-                    self._send(200, "application/json", json.dumps({"ok": True, "sid": sid, "type": "answer", "sdp": answer_sdp}).encode("utf-8"))
-                else:
-                    added = _rtc.add_candidates(body.get("sid", ""), body.get("candidates") or [])
-                    self._send(200, "application/json", json.dumps({"ok": True, "added": added}).encode("utf-8"))
+                sid = body.get("sid") or ("v-" + secrets.token_hex(6))
+                mw = body.get("max_width")
+                fps = body.get("fps")
+                sid, answer_sdp = _rtc.offer(sid, body.get("sdp", ""), body.get("type", "offer"), body.get("codec"), mw, fps)
+                self._json(200, {"ok": True, "sid": sid, "type": "answer", "sdp": answer_sdp})
             except Exception as e:
-                self._send(500, "application/json", json.dumps({"ok": False, "error": str(e)}).encode("utf-8"))
+                self._json(500, {"ok": False, "error": str(e)})
+            return
+        if path in ("/rtc/candidates", "/rtc/close"):
+            try:
+                body = self._read_json()
+            except Exception as e:
+                self._json(400, {"ok": False, "error": str(e)})
+                return
+            if path == "/rtc/close":
+                if _rtc:
+                    _rtc.close(body.get("sid", ""))
+                self._json(200, {"ok": True})
+                return
+            if _rtc is None:
+                self._json(503, {"ok": False, "error": "WebRTC 媒体未启用"})
+                return
+            try:
+                added = _rtc.add_candidates(body.get("sid", ""), body.get("candidates") or [])
+                self._json(200, {"ok": True, "added": added})
+            except Exception as e:
+                self._json(500, {"ok": False, "error": str(e)})
+            return
+        # ----- 分片上传 -----
+        if path == "/file/init":
+            try:
+                body = self._read_json(65536)
+                res, err = file_init(body.get("name", ""), body.get("size"), body.get("sha256", ""))
+            except Exception as e:
+                res, err = None, str(e)
+            if err:
+                self._json(400, {"ok": False, "error": err})
+            else:
+                self._json(200, {"ok": True, **res})
+            return
+        if path == "/file/chunk":
+            uid = qs.get("upload", "")
+            try:
+                off = int(qs.get("offset", "0"))
+                n = int(self.headers.get("Content-Length", "0") or 0)
+                if n < 0 or n > 8 * 1024 * 1024:
+                    raise ValueError("chunk too large (max 8 MiB)")
+                data = self.rfile.read(n) if n else b""
+                code, res = file_chunk(uid, off, data)
+            except Exception as e:
+                code, res = 400, {"ok": False, "error": str(e)}
+            self._json(code, res)
+            return
+        if path == "/file/complete":
+            try:
+                body = self._read_json(65536)
+                code, res = file_complete(body.get("upload_id", ""))
+            except Exception as e:
+                code, res = 400, {"ok": False, "error": str(e)}
+            self._json(code, res)
+            return
+        if path == "/file/cancel":
+            try:
+                body = self._read_json(65536)
+                code, res = file_cancel(body.get("upload_id", ""))
+            except Exception as e:
+                code, res = 400, {"ok": False, "error": str(e)}
+            self._json(code, res)
             return
         if path == "/file":
-            qs = {}
-            if "?" in self.path:
-                for kv in self.path.split("?", 1)[1].split("&"):
-                    if "=" in kv:
-                        k, v = kv.split("=", 1)
-                        from urllib.parse import unquote
-                        qs[unquote(k)] = unquote(v)
             safe = safe_xfer_name(qs.get("name", ""))
             if not safe:
-                self._send(400, "application/json", b'{"ok":false,"error":"invalid file name"}')
+                self._json(400, {"ok": False, "error": "invalid file name"})
                 return
             try:
                 n = int(self.headers.get("Content-Length", "0") or 0)
                 if n < 0 or n > max_xfer_bytes():
                     raise ValueError("file too large (limit %d bytes, set STARDUST_ASSIST_MAX_BYTES to change)" % max_xfer_bytes())
-                tmp = os.path.join(xfer_dir(), ".upload-" + __import__("secrets").token_hex(8) + ".part")
+                tmp = os.path.join(xfer_dir(), ".upload-" + secrets.token_hex(8) + ".part")
                 got = 0
                 with open(tmp, "wb") as out:
                     while got < n:
@@ -820,16 +1478,18 @@ class Handler(BaseHTTPRequestHandler):
                         got += len(chunk)
                 if got != n:
                     raise ValueError("incomplete upload")
-                dest = os.path.join(xfer_dir(), safe)
+                dest, final = _unique_dest(safe)
+                if not dest:
+                    raise ValueError("cannot allocate destination name")
                 os.replace(tmp, dest)
-                self._send(200, "application/json", json.dumps({"ok": True, "name": safe, "size": got}).encode("utf-8"))
+                self._json(200, {"ok": True, "name": final, "size": got})
             except Exception as e:
                 try:
                     if 'tmp' in locals() and os.path.exists(tmp):
                         os.remove(tmp)
                 except Exception:
                     pass
-                self._send(500, "application/json", json.dumps({"ok": False, "error": str(e)}).encode("utf-8"))
+                self._json(500, {"ok": False, "error": str(e)})
             return
         if path == "/clipboard":
             try:
@@ -840,10 +1500,10 @@ class Handler(BaseHTTPRequestHandler):
                 ok, err = set_clipboard(str(ev.get("text", "")))
             except Exception as e:
                 ok, err = False, str(e)
-            self._send(200 if ok else 500, "application/json", json.dumps({"ok": ok, "error": err}).encode("utf-8"))
+            self._json(200 if ok else 500, {"ok": ok, "error": err})
             return
         if path != "/input":
-            self._send(404, "application/json", b'{"ok":false,"error":"not found"}')
+            self._json(404, {"ok": False, "error": "not found"})
             return
         try:
             n = int(self.headers.get("Content-Length", "0") or 0)
@@ -851,7 +1511,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("bad length")
             ev = json.loads(self.rfile.read(n).decode("utf-8", errors="replace"))
         except Exception:
-            self._send(400, "application/json", b'{"ok":false,"error":"bad json"}')
+            self._json(400, {"ok": False, "error": "bad json"})
             return
         t = ev.get("type")
         ok, err = True, ""
@@ -868,7 +1528,7 @@ class Handler(BaseHTTPRequestHandler):
                 ok, err = False, "unknown input type"
         except Exception as e:
             ok, err = False, str(e)
-        self._send(200, "application/json", json.dumps({"ok": ok, "error": err}).encode("utf-8"))
+        self._json(200, {"ok": ok, "error": err})
 
 
 def main():
@@ -876,6 +1536,7 @@ def main():
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--bind", default="127.0.0.1")
     args = ap.parse_args()
+    CAPTURE.start()
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     srv.daemon_threads = True
     try:
