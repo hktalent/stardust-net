@@ -294,6 +294,27 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
             <div id="blocked-list"></div>
           </div>
         </div>
+
+        <div class="card" style="margin-top:16px">
+          <h3><span data-i="audit.title">审计日志</span> <span class="sub" data-i="audit.sub">管理操作留痕（本地 JSONL，可导出）</span></h3>
+          <div class="row" style="margin-bottom:10px;flex-wrap:wrap">
+            <select id="audit-filter" onchange="loadAudit()" style="width:auto">
+              <option value="" data-i="audit.all">全部操作</option>
+              <option value="channel_">频道操作</option>
+              <option value="channel_join_">加入申请/审批</option>
+              <option value="channel_kick">移出成员</option>
+              <option value="channel_recall">撤回消息</option>
+              <option value="plugin_">应用启用/停用/更新</option>
+              <option value="policy_">安全与权限变更</option>
+              <option value="device_">多端设备操作</option>
+            </select>
+            <button class="sm" onclick="loadAudit()" data-i="audit.refresh">刷新</button>
+            <button class="sm" onclick="exportAudit()" data-i="audit.export">导出 JSONL</button>
+            <span class="spacer"></span>
+            <span class="sm muted" id="audit-stats"></span>
+          </div>
+          <div id="audit-table"></div>
+        </div>
       </section>
 
       <!-- ============ Node settings ============ -->
@@ -504,6 +525,20 @@ const I18N = {
   "policy.adjust": "调整",
   "policy.blocked": "拉黑管理",
   "policy.blockedSub": "拉黑后拒绝该设备全部请求",
+  "audit.title": "审计日志",
+  "audit.sub": "管理操作留痕（本地 JSONL，可导出）",
+  "audit.all": "全部操作",
+  "audit.refresh": "刷新",
+  "audit.export": "导出 JSONL",
+  "audit.total": "累计 {n} 条",
+  "audit.col.time": "时间",
+  "audit.col.actor": "操作方",
+  "audit.col.action": "操作",
+  "audit.col.target": "对象",
+  "audit.col.result": "结果",
+  "audit.ok": "成功",
+  "audit.fail": "拒绝/失败",
+  "audit.empty": "暂无审计记录",
   "policy.block": "拉黑",
   "policy.unblock": "解除",
   "policy.trustEmpty": "暂无奖惩记录",
@@ -751,6 +786,20 @@ const I18N = {
   "policy.adjust": "Adjust",
   "policy.blocked": "Blocklist",
   "policy.blockedSub": "Blocked contacts are denied every request",
+  "audit.title": "Audit log",
+  "audit.sub": "Trail of administrative actions (local JSONL, exportable)",
+  "audit.all": "All actions",
+  "audit.refresh": "Refresh",
+  "audit.export": "Export JSONL",
+  "audit.total": "{n} total",
+  "audit.col.time": "Time",
+  "audit.col.actor": "Actor",
+  "audit.col.action": "Action",
+  "audit.col.target": "Target",
+  "audit.col.result": "Result",
+  "audit.ok": "OK",
+  "audit.fail": "Denied/Failed",
+  "audit.empty": "No audit entries yet",
   "policy.block": "Block",
   "policy.unblock": "Unblock",
   "policy.trustEmpty": "No trust records yet",
@@ -1382,7 +1431,31 @@ async function loadPolicy(){
   $('blocked-list').innerHTML = bl.length ? `<table><thead><tr><th>${t('policy.col.blocked')}</th><th></th></tr></thead><tbody>${
     bl.map(x => `<tr><td class="mono">${esc(x)}</td><td><button class="sm" onclick="unblockPeer(decodeURIComponent('${q(x)}'))">${t('policy.unblock')}</button></td></tr>`).join('')
   }</tbody></table>` : `<div class="empty">${t('policy.blockedEmpty')}</div>`;
+  await loadAudit();
 }
+let AUDIT_ROWS = [];
+async function loadAudit(){
+  try{
+    const action = ($('audit-filter') && $('audit-filter').value) || '';
+    const req = {cmd:'audit_list', limit:200}; if(action) req.action = action;
+    const out = await ipc(req);
+    const rows = (Array.isArray(out) ? out : (out && out.entries) || []).slice().reverse();
+    AUDIT_ROWS = rows;
+    let statsTxt = '';
+    try{ const st = await ipc({cmd:'audit_stats'}); const total = st && (st.total != null ? st.total : (st.count != null ? st.count : null)); if(total != null) statsTxt = t('audit.total',{n: total}); }catch(e){}
+    $('audit-stats').textContent = statsTxt;
+    $('audit-table').innerHTML = rows.length ? `<table><thead><tr><th>${t('audit.col.time')}</th><th>${t('audit.col.actor')}</th><th>${t('audit.col.action')}</th><th>${t('audit.col.target')}</th><th>${t('audit.col.result')}</th></tr></thead><tbody>${
+      rows.map(r => `<tr><td class="sm muted">${esc(fmtTs(r.ts_ms))}</td><td>${esc(r.actor||'')}</td><td class="mono">${esc(r.action||'')}</td><td class="mono" title="${esc(r.target||'')}">${esc(short(r.target||''))}</td><td>${r.ok === false ? `<span style="color:var(--red)">${t('audit.fail')}</span>` : `<span style="color:var(--green)">${t('audit.ok')}</span>`}</td></tr>`).join('')
+    }</tbody></table>` : `<div class="empty">${t('audit.empty')}</div>`;
+  }catch(e){ /* 审计列表不可用不应影响安全页其余内容 */ }
+}
+window.exportAudit = () => {
+  try{
+    const blob = new Blob([AUDIT_ROWS.map(r => JSON.stringify(r)).join('\n') + '\n'], {type:'application/x-ndjson'});
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'stardust-audit.jsonl'; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+  }catch(e){ toast(String(e.message||e), 'err'); }
+};
 window.savePolicy = async () => {
   const wl = Array.from(document.querySelectorAll('.pol-wl:checked')).map(e => e.value);
   if(!wl.length){ toast(t('policy.wlMin'),'err'); return; }

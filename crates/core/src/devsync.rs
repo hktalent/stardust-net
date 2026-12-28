@@ -170,6 +170,7 @@ pub async fn pair_start(shared: &Arc<Shared>, my_name: Option<&str>) -> Result<V
     st.pending_pair = Some(PendingPair { code: code.clone(), topic: topic.clone(), expires_ms });
     st.pair_topic = Some(topic);
     save(shared, &st);
+    crate::audit::log(&shared.paths.root, "core", "device_pair_start", &code, true, json!({}));
     Ok(json!({"code": code, "expires_ms": expires_ms, "ttl_s": PAIR_TTL_MS / 1000}))
 }
 
@@ -188,6 +189,7 @@ pub async fn join(shared: &Arc<Shared>, raw_code: &str, my_name: Option<&str>) -
     st.pair_topic = Some(topic.clone());
     st.pending_join = Some(PendingJoin { code: code.clone(), topic: topic.clone(), expires_ms: now_ms() + 5 * 60 * 1000 });
     save(shared, &st);
+    crate::audit::log(&shared.paths.root, "core", "device_join_request", &code, true, json!({}));
     let my_name = if st.my_name.is_empty() { "设备".to_string() } else { st.my_name.clone() };
     hub.send(&topic, &json!({"t": "join", "from": shared.node_id(), "name": my_name}))
         .await
@@ -218,6 +220,9 @@ pub fn remove(shared: &Shared, node_id: &str) -> Value {
     st.devices.retain(|d| d.node_id != node_id);
     let removed = st.devices.len() != before;
     save(shared, &st);
+    if removed {
+        crate::audit::log(&shared.paths.root, "core", "device_remove", node_id, true, json!({}));
+    }
     json!({"removed": removed, "devices": st.devices})
 }
 
@@ -229,6 +234,7 @@ pub fn unlink_all(shared: &Shared) -> Value {
     st.group_key = None;
     st.sync_topic = None;
     save(shared, &st);
+    crate::audit::log(&shared.paths.root, "core", "device_unlink_all", "", true, json!({"removed": n}));
     json!({"removed": n})
 }
 
@@ -419,6 +425,7 @@ pub async fn handle_gossip(shared: &Arc<Shared>, hub: &Arc<GossipHub>, topic: &s
                 let my_name = if st.my_name.is_empty() { "设备".to_string() } else { st.my_name.clone() };
                 let welcome = json!({"t": "welcome", "to": from, "group_key": gk, "devices": st.devices, "name": my_name});
                 let _ = hub.send(topic, &welcome).await;
+                crate::audit::log(&shared.paths.root, "core", "device_paired", from, true, json!({"devices": st.devices.len()}));
                 let _ = shared.events_tx.send(("devices".into(), json!({"type": "devices_changed", "action": "paired", "peer": from})));
             }
             "welcome" => {

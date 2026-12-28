@@ -196,7 +196,43 @@ pub struct Channel {
     pub cursor_ts: u64,
     #[serde(default)]
     pub cursor_id: String,
+    /// 群主设备号（创建者节点 ID）。空表示旧数据（开放频道）。
+    #[serde(default)]
+    pub owner_id: String,
+    /// 企业模式：加入需要群主/管理员审批。
+    #[serde(default)]
+    pub approval: bool,
+    /// 公告模式：仅群主/管理员可发言（只读频道）。
+    #[serde(default)]
+    pub readonly: bool,
+    /// 持久化成员名册（含角色与审批状态）。
+    #[serde(default)]
+    pub roster: Vec<RosterEntry>,
+    /// 黑名单（被移出的设备号，重新申请入群会被拒绝）。
+    #[serde(default)]
+    pub banned: Vec<String>,
+    /// 本机为加入方时：已提交加入申请、等待群主/管理员审批（通过前不接收/不发言）。
+    #[serde(default)]
+    pub pending_join: bool,
 }
+
+/// 成员名册条目：角色 owner/admin/member，状态 approved/pending/rejected。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RosterEntry {
+    pub node_id: String,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default = "default_role")]
+    pub role: String,
+    #[serde(default = "default_status")]
+    pub status: String,
+    #[serde(default)]
+    pub added_ms: u64,
+    #[serde(default)]
+    pub updated_ms: u64,
+}
+fn default_role() -> String { "member".to_string() }
+fn default_status() -> String { "approved".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Member {
@@ -286,6 +322,11 @@ pub struct DiscoveredChannel {
     #[serde(default)]
     pub members: u64,
     pub last_seen_ms: u64,
+    /// 公开频道公告的企业属性（加入需审批 / 公告只读），供加入前预判。
+    #[serde(default)]
+    pub approval: bool,
+    #[serde(default)]
+    pub readonly: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -555,6 +596,8 @@ impl SocialPlugin {
                 "nick": d.owner_nick,
                 "desc": d.desc,
                 "members": d.members,
+                "approval": d.approval,
+                "readonly": d.readonly,
                 "ts": d.last_seen_ms,
             }))
             .collect()
@@ -574,10 +617,12 @@ impl SocialPlugin {
         let owner_nick = if owner.is_empty() { format!("节点 {}", &from.chars().take(8).collect::<String>()) } else { owner.to_string() };
         let desc = v.get("desc").and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>();
         let members = v.get("members").and_then(Value::as_u64).unwrap_or(0);
+        let approval = v.get("approval").and_then(Value::as_bool).unwrap_or(false);
+        let readonly = v.get("readonly").and_then(Value::as_bool).unwrap_or(false);
         let now = self.host.now_ms();
         let prev = self.discovered.get(topic);
         let changed = match prev {
-            Some(d) => d.desc != desc || d.members != members || d.owner_nick != owner_nick || now.saturating_sub(d.last_seen_ms) > 10_000,
+            Some(d) => d.desc != desc || d.members != members || d.owner_nick != owner_nick || d.approval != approval || d.readonly != readonly || now.saturating_sub(d.last_seen_ms) > 10_000,
             None => true,
         };
         if !changed {
@@ -585,7 +630,7 @@ impl SocialPlugin {
         }
         self.discovered.insert(
             topic.to_string(),
-            DiscoveredChannel { name: name.to_string(), topic: topic.to_string(), owner_nick, desc, members, last_seen_ms: now },
+            DiscoveredChannel { name: name.to_string(), topic: topic.to_string(), owner_nick, desc, members, last_seen_ms: now, approval, readonly },
         );
         self.trim_channel_cache();
         true
@@ -645,6 +690,9 @@ impl SocialPlugin {
                 "nick": self.profile.nickname,
                 "desc": ch.desc,
                 "members": ch.members.len() as u64 + 1,
+                "approval": ch.approval,
+                "readonly": ch.readonly,
+                "owner": ch.owner_id,
                 "ts": self.host.now_ms(),
             }),
         ));
@@ -668,6 +716,156 @@ impl SocialPlugin {
             body["re"] = json!(1);
         }
         cx.effect(eff_gossip_send(&ch.topic, body));
+    }
+
+    // -----------------------------------------------------------------------
+    // 企业级：角色 / 成员名册 / 审批辅助
+    // -----------------------------------------------------------------------
+    fn audit(&self, action: &str, target: &str, detail: Value, ok: bool) {
+        let _ = self.host.call(json!({"op": "audit_log", "action": action, "target": target, "ok": ok, "detail": detail}));
+    }
+
+    /// 我在该频道的角色：owner / admin / member / guest（尚未通过审批）。
+    fn my_role(&self, ch: &Channel) -> String {
+        let me = self.node_id();
+        if ch.creator || (!ch.owner_id.is_empty() && ch.owner_id == me) {
+            return "owner".into();
+        }
+        if let Some(r) = ch.roster.iter().find(|r| r.node_id == me && r.status == "approved") {
+            return if r.role == "admin" { "admin".into() } else { "member".into() };
+        }
+        if !ch.approval && !ch.readonly && ch.roster.is_empty() {
+            return "member".into();
+        }
+        "guest".into()
+    }
+
+    fn is_manager(&self, ch: &Channel) -> bool {
+        matches!(self.my_role(ch).as_str(), "owner" | "admin")
+    }
+
+    /// 频道是否处于企业托管模式（有群主 / 需审批 / 只读 / 非空名册）。
+    fn managed(ch: &Channel) -> bool {
+        ch.approval || ch.readonly || !ch.owner_id.is_empty() || !ch.roster.is_empty()
+    }
+
+    /// 某节点是否为频道管理者（群主或管理员）。
+    fn sender_is_manager(ch: &Channel, from: &str) -> bool {
+        if !ch.owner_id.is_empty() && ch.owner_id == from {
+            return true;
+        }
+        ch.roster.iter().any(|r| r.node_id == from && r.status == "approved" && (r.role == "owner" || r.role == "admin"))
+    }
+
+    /// 某节点是否可参与频道（接收/请求历史/握手）：黑名单拒绝；需审批频道须在名册已批准；
+    /// 未开启审批的频道（含只读公告频道）任何未被拉黑节点都可加入并阅读。
+    fn can_participate(ch: &Channel, from: &str) -> bool {
+        if ch.banned.iter().any(|b| b == from) {
+            return false;
+        }
+        if !ch.approval {
+            return true;
+        }
+        (!ch.owner_id.is_empty() && ch.owner_id == from)
+            || ch.roster.iter().any(|r| r.node_id == from && r.status == "approved")
+    }
+
+    /// 校验某节点能否在当前频道发言（黑名单、审批、只读公告模式）。
+    fn sender_allowed(ch: &Channel, from: &str) -> bool {
+        if !Self::can_participate(ch, from) {
+            return false;
+        }
+        if ch.readonly {
+            return Self::sender_is_manager(ch, from);
+        }
+        true
+    }
+
+    fn roster_upsert(ch: &mut Channel, node_id: &str, nickname: &str, role: &str, status: &str, now: u64) {
+        if let Some(r) = ch.roster.iter_mut().find(|r| r.node_id == node_id) {
+            if !nickname.is_empty() {
+                r.nickname = nickname.chars().take(48).collect();
+            }
+            r.role = role.to_string();
+            r.status = status.to_string();
+            r.updated_ms = now;
+        } else {
+            ch.roster.push(RosterEntry {
+                node_id: node_id.to_string(),
+                nickname: nickname.chars().take(48).collect(),
+                role: role.to_string(),
+                status: status.to_string(),
+                added_ms: now,
+                updated_ms: now,
+            });
+        }
+    }
+
+    fn roster_view(ch: &Channel, me: &str) -> Value {
+        let items: Vec<Value> = ch
+            .roster
+            .iter()
+            .map(|r| {
+                json!({
+                    "node_id": r.node_id,
+                    "nickname": if r.node_id == me { format!("{}（我）", r.nickname) } else { r.nickname.clone() },
+                    "role": r.role,
+                    "status": r.status,
+                    "online": r.node_id == me || ch.members.contains_key(&r.node_id),
+                    "added_ms": r.added_ms,
+                    "updated_ms": r.updated_ms,
+                    "self": r.node_id == me,
+                })
+            })
+            .collect();
+        json!(items)
+    }
+
+    /// 广播当前名册（仅群主/管理员调用）。
+    fn broadcast_roster(&self, cx: &mut Ctx, ch: &Channel) {
+        cx.effect(eff_gossip_send(
+            &ch.topic,
+            json!({
+                "t": "roster",
+                "ch": Self::wire_ch(ch),
+                "owner": ch.owner_id,
+                "approval": ch.approval,
+                "readonly": ch.readonly,
+                "members": ch.roster,
+                "banned": ch.banned,
+                "ts": self.host.now_ms(),
+            }),
+        ));
+    }
+
+    fn send_join_request(&self, cx: &mut Ctx, ch: &Channel) {
+        let mut body = json!({
+            "t": "join_req",
+            "ch": Self::wire_ch(ch),
+            "nick": self.display_nick(ch),
+            "gender": if ch.anon { "n" } else { self.profile.gender.as_str() },
+            "ts": self.host.now_ms(),
+        });
+        if !ch.anon {
+            if let Some(h) = &self.profile.avatar_hash {
+                body["avatar"] = json!(h);
+            }
+        }
+        cx.effect(eff_gossip_send(&ch.topic, body));
+    }
+
+    fn send_join_decision(&self, cx: &mut Ctx, ch: &Channel, to: &str, allow: bool, reason: &str) {
+        cx.effect(eff_gossip_send(
+            &ch.topic,
+            json!({
+                "t": "join_decision",
+                "ch": Self::wire_ch(ch),
+                "to": to,
+                "allow": allow,
+                "reason": reason,
+                "ts": self.host.now_ms(),
+            }),
+        ));
     }
 
     fn members_view(ch: &Channel, me: &str) -> Value {
@@ -795,8 +993,291 @@ impl SocialPlugin {
                 Ok(json!({"left": name}))
             }
             "list" | "ls" => Ok(self.channels_view()),
-            other => Err(format!("未知子命令: channel {other}（可用: create, join, leave, list）")),
+            "approve" => {
+                let (name, target) = two_args(rest, "用法: social channel approve <频道> <设备号>")?;
+                self.cmd_channel_decision(name, target, true, cx)
+            }
+            "deny" | "reject" => {
+                let (name, target) = two_args(rest, "用法: social channel deny <频道> <设备号>")?;
+                self.cmd_channel_decision(name, target, false, cx)
+            }
+            "requests" | "pending" => {
+                let name = rest.first().ok_or("用法: social channel requests <频道>")?;
+                let ch = self.find_channel(name).ok_or_else(|| format!("未加入频道 {name}"))?;
+                let items: Vec<Value> = ch
+                    .roster
+                    .iter()
+                    .filter(|r| r.status == "pending")
+                    .map(|r| json!({"node_id": r.node_id, "nickname": r.nickname, "ts_ms": r.updated_ms}))
+                    .collect();
+                Ok(json!({"channel": name, "pending": items, "count": items.len()}))
+            }
+            "members" | "roster" => {
+                let name = rest.first().ok_or("用法: social channel members <频道>")?;
+                let ch = self.find_channel(name).ok_or_else(|| format!("未加入频道 {name}"))?;
+                Ok(json!({
+                    "channel": name,
+                    "my_role": self.my_role(ch),
+                    "approval": ch.approval,
+                    "readonly": ch.readonly,
+                    "pending_join": ch.pending_join,
+                    "roster": Self::roster_view(ch, &self.node_id()),
+                    "online": Self::members_view(ch, &self.node_id()),
+                    "banned": ch.banned,
+                }))
+            }
+            "role" => {
+                if rest.len() < 3 {
+                    return Err("用法: social channel role <频道> <设备号> admin|member".into());
+                }
+                self.cmd_channel_role(&rest[0], &rest[1], &rest[2], cx)
+            }
+            "kick" | "remove-member" => {
+                let (name, target) = two_args(rest, "用法: social channel kick <频道> <设备号>")?;
+                self.cmd_channel_kick(name, target, cx)
+            }
+            "unban" => {
+                let (name, target) = two_args(rest, "用法: social channel unban <频道> <设备号>")?;
+                self.cmd_channel_unban(name, target, cx)
+            }
+            other => Err(format!("未知子命令: channel {other}（可用: create, join, leave, list, members, requests, approve, deny, role, kick, unban）")),
         }
+    }
+
+    /// 审批加入申请：`approve` 允许加入，`deny` 拒绝。
+    fn cmd_channel_decision(&mut self, name: &str, target: &str, allow: bool, cx: &mut Ctx) -> Result<Value, String> {
+        let now = self.host.now_ms();
+        let ch = self.find_channel(name).cloned().ok_or_else(|| format!("未加入频道 {name}"))?;
+        if !self.is_manager(&ch) {
+            self.audit("channel_approve", &format!("{name}/{target}"), json!({"denied": "not_manager"}), false);
+            return Err("只有群主或管理员可以审批加入申请".into());
+        }
+        if target == self.node_id() {
+            return Err("不能审批自己".into());
+        }
+        let prev = ch.roster.iter().find(|r| r.node_id == target).cloned();
+        if prev.is_none() && !allow {
+            return Err("没有该设备的加入申请".into());
+        }
+        if allow && ch.banned.iter().any(|b| b == target) {
+            return Err("该设备在频道黑名单中，请先执行 social channel unban 解除拉黑".into());
+        }
+        let nick = prev.as_ref().map(|r| r.nickname.clone()).unwrap_or_default();
+        let role = match prev.as_ref().map(|r| r.role.as_str()) {
+            Some("admin") => "admin",
+            Some("owner") => "owner",
+            _ => "member",
+        };
+        if let Some(c) = self.channels.iter_mut().find(|c| c.name == name) {
+            if allow {
+                Self::roster_upsert(c, target, &nick, role, "approved", now);
+            } else {
+                Self::roster_upsert(c, target, &nick, role, "rejected", now);
+                c.members.remove(target);
+            }
+        }
+        let c = self.find_channel(name).unwrap().clone();
+        self.broadcast_roster(cx, &c);
+        self.send_join_decision(cx, &c, target, allow, if allow { "群主/管理员已批准加入" } else { "群主/管理员拒绝了加入申请" });
+        self.save_channels();
+        self.audit(
+            if allow { "channel_approve" } else { "channel_deny" },
+            &format!("{name}/{target}"),
+            json!({"by": self.node_id(), "allow": allow}),
+            true,
+        );
+        cx.effect(eff_notify(
+            "social/roster",
+            json!({"channel": name, "approved": if allow { json!(target) } else { Value::Null }, "denied": if allow { Value::Null } else { json!(target) }}),
+        ));
+        Ok(json!({"channel": name, "node_id": target, "approved": allow, "my_role": self.my_role(&c), "roster": Self::roster_view(&c, &self.node_id())}))
+    }
+
+    /// 设置/取消管理员（仅群主）。
+    fn cmd_channel_role(&mut self, name: &str, target: &str, role: &str, cx: &mut Ctx) -> Result<Value, String> {
+        if role != "admin" && role != "member" {
+            return Err("角色只能是 admin（管理员）或 member（普通成员）".into());
+        }
+        let now = self.host.now_ms();
+        let ch = self.find_channel(name).cloned().ok_or_else(|| format!("未加入频道 {name}"))?;
+        if self.my_role(&ch) != "owner" {
+            return Err("只有群主可以设置管理员".into());
+        }
+        if target == self.node_id() || target == ch.owner_id {
+            return Err("不能修改群主自己的角色".into());
+        }
+        let Some(r) = ch.roster.iter().find(|r| r.node_id == target && r.status == "approved").cloned() else {
+            return Err("该设备不是已批准的频道成员".into());
+        };
+        if let Some(c) = self.channels.iter_mut().find(|c| c.name == name) {
+            Self::roster_upsert(c, target, &r.nickname, role, "approved", now);
+        }
+        let c = self.find_channel(name).unwrap().clone();
+        self.broadcast_roster(cx, &c);
+        self.save_channels();
+        self.audit("channel_role", &format!("{name}/{target}"), json!({"role": role}), true);
+        cx.effect(eff_notify("social/roster", json!({"channel": name, "role_changed": target, "role": role})));
+        Ok(json!({"channel": name, "node_id": target, "role": role, "roster": Self::roster_view(&c, &self.node_id())}))
+    }
+
+    /// 移出成员并拉黑（群主/管理员；管理员不能移出群主或其他管理员）。
+    fn cmd_channel_kick(&mut self, name: &str, target: &str, cx: &mut Ctx) -> Result<Value, String> {
+        let ch = self.find_channel(name).cloned().ok_or_else(|| format!("未加入频道 {name}"))?;
+        let my = self.my_role(&ch);
+        if my != "owner" && my != "admin" {
+            return Err("只有群主或管理员可以移出成员".into());
+        }
+        if target == self.node_id() {
+            return Err("不能移出自己，如需退出请用 social channel leave".into());
+        }
+        if target == ch.owner_id {
+            return Err("不能移出群主".into());
+        }
+        if ch.roster.iter().any(|r| r.node_id == target && r.role == "admin") && my != "owner" {
+            return Err("只有群主可以移出管理员".into());
+        }
+        if !ch.roster.iter().any(|r| r.node_id == target) && !ch.members.contains_key(target) {
+            return Err("该设备不在频道成员中".into());
+        }
+        if let Some(c) = self.channels.iter_mut().find(|c| c.name == name) {
+            c.roster.retain(|r| r.node_id != target);
+            c.members.remove(target);
+            if !c.banned.iter().any(|b| b == target) {
+                c.banned.push(target.to_string());
+            }
+            if c.banned.len() > 2000 {
+                let n = c.banned.len() - 2000;
+                c.banned.drain(0..n);
+            }
+        }
+        let c = self.find_channel(name).unwrap().clone();
+        cx.effect(eff_gossip_send(
+            &c.topic,
+            json!({"t": "kick", "ch": Self::wire_ch(&c), "to": target, "by": self.node_id(), "ts": self.host.now_ms()}),
+        ));
+        self.broadcast_roster(cx, &c);
+        self.save_channels();
+        self.audit("channel_kick", &format!("{name}/{target}"), json!({"by": self.node_id()}), true);
+        cx.effect(eff_notify("social/roster", json!({"channel": name, "kicked": target})));
+        Ok(json!({"channel": name, "kicked": target, "banned": c.banned, "roster": Self::roster_view(&c, &self.node_id())}))
+    }
+
+    /// 解除拉黑（群主/管理员）。
+    fn cmd_channel_unban(&mut self, name: &str, target: &str, cx: &mut Ctx) -> Result<Value, String> {
+        let ch = self.find_channel(name).cloned().ok_or_else(|| format!("未加入频道 {name}"))?;
+        if !self.is_manager(&ch) {
+            return Err("只有群主或管理员可以解除拉黑".into());
+        }
+        if !ch.banned.iter().any(|b| b == target) {
+            return Ok(json!({"channel": name, "node_id": target, "banned": false, "note": "该设备不在黑名单中"}));
+        }
+        if let Some(c) = self.channels.iter_mut().find(|c| c.name == name) {
+            c.banned.retain(|b| b != target);
+        }
+        let c = self.find_channel(name).unwrap().clone();
+        self.broadcast_roster(cx, &c);
+        self.save_channels();
+        self.audit("channel_unban", &format!("{name}/{target}"), json!({"by": self.node_id()}), true);
+        Ok(json!({"channel": name, "node_id": target, "unbanned": true}))
+    }
+
+    /// 撤回消息：本人消息或群主/管理员可撤回（本地删除 + 核心消息库删除 + 广播 del 让对端同步删除）。
+    fn cmd_recall(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        let ch_name = args.first().ok_or("用法: social recall <频道> <消息id>")?;
+        let id = args.get(1).ok_or("用法: social recall <频道> <消息id>")?;
+        let ch = self.find_channel(ch_name).cloned().ok_or_else(|| format!("未加入频道 {ch_name}"))?;
+        let list = self.messages.get(ch_name).cloned().unwrap_or_default();
+        let Some(msg) = list.iter().find(|m| &m.id == id).cloned() else {
+            return Err(format!("未找到消息 {id}（用 social recv {ch_name} 查看消息 id）"));
+        };
+        if !(msg.mine || self.is_manager(&ch)) {
+            return Err("只能撤回自己的消息，或由群主/管理员撤回频道内任意消息".into());
+        }
+        if let Some(l) = self.messages.get_mut(ch_name) {
+            l.retain(|m| m.id != *id);
+        }
+        self.save_messages();
+        let _ = self.host.call(json!({"op": "msg_delete", "channel": ch_name, "key": id}));
+        self.outbox.remove(id);
+        self.save_outbox();
+        cx.effect(eff_gossip_send(&ch.topic, json!({"t": "del", "ch": Self::wire_ch(&ch), "id": id, "by": self.node_id(), "ts": self.host.now_ms()})));
+        self.audit("channel_recall", &format!("{ch_name}/{id}"), json!({"by": self.node_id(), "own": msg.mine}), true);
+        cx.effect(eff_notify("social/recall", json!({"channel": ch_name, "id": id})));
+        Ok(json!({"recalled": id, "channel": ch_name, "own": msg.mine}))
+    }
+
+    /// 导出频道记录（审计/归档）：`social export <频道> [--format md|json] [--out 路径]`。
+    fn cmd_export(&mut self, args: &[String]) -> Result<Value, String> {
+        let ch_name = args.first().ok_or("用法: social export <频道> [--format md|json] [--out 路径]")?;
+        let ch = self.find_channel(ch_name).cloned().ok_or_else(|| format!("未加入频道 {ch_name}"))?;
+        let mut fmt = "md".to_string();
+        let mut out: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--format" | "-f" => {
+                    i += 1;
+                    fmt = args.get(i).cloned().ok_or("--format 缺少参数值")?;
+                }
+                "--out" | "-o" => {
+                    i += 1;
+                    out = Some(args.get(i).cloned().ok_or("--out 缺少参数值")?);
+                }
+                a => return Err(format!("未知参数: {a}")),
+            }
+            i += 1;
+        }
+        let list = self.messages.get(ch_name).cloned().unwrap_or_default();
+        let now = self.host.now_ms();
+        let me = self.node_id();
+        let (ext, content) = match fmt.as_str() {
+            "json" => {
+                let body = json!({
+                    "channel": ch.name,
+                    "topic": ch.topic,
+                    "owner_id": ch.owner_id,
+                    "approval": ch.approval,
+                    "readonly": ch.readonly,
+                    "roster": ch.roster,
+                    "banned": ch.banned,
+                    "exported_ms": now,
+                    "exported_by": me,
+                    "messages": list,
+                });
+                ("json", serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".into()))
+            }
+            "md" | "markdown" => {
+                let mut s = String::new();
+                s.push_str(&format!("# 频道记录：{}\n\n- 频道主题：{}\n- 群主：{}\n- 加入审批：{}\n- 公告只读：{}\n- 导出时间（毫秒）：{now}\n- 消息数：{}\n\n## 成员名册\n\n", ch.name, ch.desc, if ch.owner_id.is_empty() { "-" } else { &ch.owner_id }, if ch.approval { "是" } else { "否" }, if ch.readonly { "是" } else { "否" }, list.len()));
+                for r in &ch.roster {
+                    s.push_str(&format!("- {}（{}，{}，{}）\n", r.node_id, r.nickname, r.role, r.status));
+                }
+                s.push_str("\n## 消息记录\n\n");
+                for m in &list {
+                    let who = if m.mine { format!("{}（我）", m.nickname) } else { m.nickname.clone() };
+                    let att = if m.attachments.is_empty() { String::new() } else { format!(" [附件: {}]", m.attachments.iter().map(|a| format!("{} ({}, {} 字节, sha256 {})", a.name, a.kind, a.size, a.hash)).collect::<Vec<_>>().join("; ")) };
+                    s.push_str(&format!("- `{}` `[{}]` **{}** (`{}`): {}{}\n", m.id, m.ts_ms, who, m.from, m.text.replace('\n', " "), att));
+                }
+                ("md", s)
+            }
+            other => return Err(format!("不支持的导出格式: {other}（可用 md / json）")),
+        };
+        let path = match out {
+            Some(p) => p,
+            None => {
+                let dir = format!("{}/exports", self.host.storage_dir());
+                std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+                format!("{}/{}-{}.{}", dir, sanitize_file_name(ch_name), now, ext)
+            }
+        };
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(&path, content.as_bytes()).map_err(|e| format!("写入导出文件失败: {e}"))?;
+        self.audit("channel_export", &format!("{ch_name}"), json!({"format": ext, "messages": list.len()}), true);
+        Ok(json!({"exported": true, "channel": ch.name, "path": path, "format": ext, "messages": list.len()}))
     }
 
     fn channels_view(&self) -> Value {
@@ -816,6 +1297,14 @@ impl SocialPlugin {
                     "receive": c.receive.to_vec(),
                     "members_online": c.members.len(),
                     "members": Self::members_view(c, &me),
+                    "approval": c.approval,
+                    "readonly": c.readonly,
+                    "pending_join": c.pending_join,
+                    "owner_id": c.owner_id,
+                    "my_role": self.my_role(c),
+                    "roster": Self::roster_view(c, &me),
+                    "pending_requests": c.roster.iter().filter(|r| r.status == "pending").count(),
+                    "banned": c.banned,
                     "unread_hint": format!("stardust social recv {}", c.name),
                 })
             })
@@ -829,6 +1318,8 @@ impl SocialPlugin {
         let mut token: Option<String> = None;
         let mut desc = String::new();
         let mut receive = ReceiveFilter::default();
+        let mut approval = false;
+        let mut readonly = false;
         let mut i = 0;
         while i < args.len() {
             let next = |i: &mut usize| -> Result<String, String> {
@@ -840,6 +1331,8 @@ impl SocialPlugin {
                 "--token" => token = Some(next(&mut i)?),
                 "--desc" | "--title" => desc = next(&mut i)?,
                 "--receive" => receive = ReceiveFilter::from_csv(&next(&mut i)?)?,
+                "--approval" | "--approve" | "--join-approval" => approval = true,
+                "--readonly" | "--announcement" | "--announce" => readonly = true,
                 a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
                 a => name = Some(a.to_string()),
             }
@@ -874,6 +1367,12 @@ impl SocialPlugin {
                 alone_since_ms: self.host.now_ms(),
                 cursor_ts: 0,
                 cursor_id: String::new(),
+                owner_id: self.node_id(),
+                approval: false,
+                readonly: false,
+                roster: vec![RosterEntry { node_id: self.node_id(), nickname: self.profile.nickname.clone(), role: "owner".into(), status: "approved".into(), added_ms: 0, updated_ms: 0 }],
+                banned: Vec::new(),
+                pending_join: false,
             };
             self.add_channel(ch, cx);
             cx.effect(eff_notify("social/channels", json!({"created": label, "anon": true})));
@@ -905,17 +1404,26 @@ impl SocialPlugin {
             alone_since_ms: self.host.now_ms(),
             cursor_ts: 0,
             cursor_id: String::new(),
+            owner_id: self.node_id(),
+            approval,
+            readonly,
+            roster: vec![RosterEntry { node_id: self.node_id(), nickname: self.profile.nickname.clone(), role: "owner".into(), status: "approved".into(), added_ms: 0, updated_ms: 0 }],
+            banned: Vec::new(),
+            pending_join: false,
         };
         self.add_channel(ch, cx);
         let c = self.find_channel(&name).unwrap().clone();
         self.announce_channel_discovery(cx, &c);
-        cx.effect(eff_notify("social/channels", json!({"created": name, "anon": false})));
+        self.audit("channel_create", &format!("{}/{}", name, c.owner_id), json!({"approval": approval, "readonly": readonly}), true);
+        cx.effect(eff_notify("social/channels", json!({"created": name, "anon": false, "approval": approval, "readonly": readonly})));
         Ok(json!({
             "channel": name,
             "public": true,
             "topic": c.topic,
+            "approval": approval,
+            "readonly": readonly,
             "discoverable": "已加入公共发现主题；其他节点可用 `stardust social discover` 检索并加入",
-            "note": "公开频道：所有成员下线后频道自动删除、不再广播。",
+            "note": if approval { "企业频道：加入需群主/管理员批准；批准后成员才能看到并发送消息。" } else if readonly { "公告频道：仅群主/管理员可发言。" } else { "公开频道：所有成员下线后频道自动删除、不再广播。" },
         }))
     }
 
@@ -961,6 +1469,12 @@ impl SocialPlugin {
                 alone_since_ms: self.host.now_ms(),
                 cursor_ts: 0,
                 cursor_id: String::new(),
+                owner_id: String::new(),
+                approval: false,
+                readonly: false,
+                roster: Vec::new(),
+                banned: Vec::new(),
+                pending_join: false,
             };
             self.add_channel(ch, cx);
             let c = self.find_channel(&l).unwrap().clone();
@@ -976,6 +1490,7 @@ impl SocialPlugin {
         }
         let topic = self.topic_for(&name, false, None);
         let disc = self.discovered.get(&topic).cloned();
+        let need_approval = disc.as_ref().map(|d| d.approval).unwrap_or(false);
         let ch = Channel {
             name: name.clone(),
             topic,
@@ -990,9 +1505,22 @@ impl SocialPlugin {
             alone_since_ms: self.host.now_ms(),
             cursor_ts: 0,
             cursor_id: String::new(),
+            owner_id: String::new(),
+            approval: need_approval,
+            readonly: disc.as_ref().map(|d| d.readonly).unwrap_or(false),
+            roster: Vec::new(),
+            banned: Vec::new(),
+            pending_join: need_approval,
         };
         self.add_channel(ch, cx);
         let c = self.find_channel(&name).unwrap().clone();
+        if need_approval {
+            // 企业频道：提交加入申请，等待群主/管理员批准；通过前不广播 hi、不拉取历史、不显示他人消息
+            self.send_join_request(cx, &c);
+            self.audit("channel_join_request", &format!("{name}/{}", self.node_id()), json!({}), true);
+            cx.effect(eff_notify("social/channels", json!({"joined": name, "pending_approval": true})));
+            return Ok(json!({"joined": name, "public": true, "pending_approval": true, "topic": c.topic, "note": "该频道需群主/管理员批准；已提交申请，批准后自动进入并同步历史消息。"}));
+        }
         self.send_hi(cx, &c, false);
         self.send_history_request(cx, &c);
         cx.effect(eff_notify("social/channels", json!({"joined": name})));
@@ -1035,6 +1563,7 @@ impl SocialPlugin {
             "channels": items.iter().map(|d| json!({
                 "name": d.name, "owner_nick": d.owner_nick, "desc": d.desc, "members": d.members,
                 "topic": d.topic, "joined": joined.contains(&d.name.as_str()),
+                "approval": d.approval, "readonly": d.readonly,
                 "last_seen_ms": d.last_seen_ms,
                 "join": format!("stardust social channel join {}", d.name),
             })).collect::<Vec<_>>(),
@@ -1282,6 +1811,15 @@ impl SocialPlugin {
             return Err("消息内容不能为空".into());
         }
         let ch = self.find_channel(ch_name).cloned().ok_or_else(|| format!("未加入频道 {ch_name}（先 social channel join {ch_name}）"))?;
+        if ch.pending_join {
+            return Err("频道加入申请尚未通过群主/管理员审批，暂不能发言".into());
+        }
+        if ch.banned.iter().any(|b| b == &self.node_id()) {
+            return Err("你已被移出该频道（黑名单），无法发言".into());
+        }
+        if ch.readonly && !self.is_manager(&ch) {
+            return Err("该频道为公告模式，仅群主或管理员可以发言".into());
+        }
         let id = self.new_msg_id();
         let ts = self.host.now_ms();
         let msg = Message {
@@ -1451,6 +1989,8 @@ impl SocialPlugin {
                     desc: data.get("desc").and_then(Value::as_str).unwrap_or("").to_string(),
                     members: data.get("members").and_then(Value::as_u64).unwrap_or(0),
                     last_seen_ms: self.host.now_ms(),
+                    approval: data.get("approval").and_then(Value::as_bool).unwrap_or(false),
+                    readonly: data.get("readonly").and_then(Value::as_bool).unwrap_or(false),
                 };
                 self.discovered.insert(topic.to_string(), entry);
                 self.trim_channel_cache();
@@ -1600,7 +2140,21 @@ impl SocialPlugin {
                 if nick.is_empty() {
                     return;
                 }
+                // 企业频道：被拉黑/需审批但尚未通过的节点，hi 一律忽略
+                if !Self::can_participate(&ch, from) {
+                    return;
+                }
                 let is_new = !ch.members.contains_key(from);
+                // 兼容旧成员：企业频道里已获准通信但尚不在名册的节点，由管理者补登名册并广播
+                if Self::managed(&ch) && self.is_manager(&ch) && !ch.roster.iter().any(|r| r.node_id == from) {
+                    if let Some(c) = self.channels.iter_mut().find(|c| c.topic == topic) {
+                        Self::roster_upsert(c, from, &nick, "member", "approved", now);
+                    }
+                    if let Some(c) = self.find_channel_by_topic(topic).cloned() {
+                        self.broadcast_roster(cx, &c);
+                        self.save_channels();
+                    }
+                }
                 let m = Member {
                     node_id: from.to_string(),
                     nickname: nick,
@@ -1663,8 +2217,180 @@ impl SocialPlugin {
                 }
                 self.handle_ack(id, from, cx);
             }
-            Some("hist_req") => self.handle_hist_req(from, &ch, data, cx),
-            Some("hist") => self.handle_history(from, &ch, data, cx),
+            Some("hist_req") => {
+                if !Self::can_participate(&ch, from) {
+                    return;
+                }
+                self.handle_hist_req(from, &ch, data, cx)
+            }
+            Some("hist") => {
+                if !Self::can_participate(&ch, from) {
+                    return;
+                }
+                self.handle_history(from, &ch, data, cx)
+            }
+            Some("join_req") => {
+                if from.is_empty() || from == self.node_id() {
+                    return;
+                }
+                let wire_ch = data.get("ch").and_then(Value::as_str).unwrap_or("");
+                if !ch.anon && wire_ch != ch.name {
+                    return;
+                }
+                if ch.anon && !wire_ch.is_empty() {
+                    return;
+                }
+                if !self.is_manager(&ch) {
+                    return;
+                }
+                if ch.banned.iter().any(|b| b == from) {
+                    self.send_join_decision(cx, &ch, from, false, "已被移出该频道（黑名单）");
+                    return;
+                }
+                if ch.roster.iter().any(|r| r.node_id == from && r.status == "approved") {
+                    self.send_join_decision(cx, &ch, from, true, "已是频道成员");
+                    return;
+                }
+                let nick = data.get("nick").and_then(Value::as_str).unwrap_or("").chars().take(48).collect::<String>();
+                let nick = if nick.is_empty() { format!("节点 {}", &from.chars().take(8).collect::<String>()) } else { nick };
+                if let Some(c) = self.channels.iter_mut().find(|c| c.topic == topic) {
+                    if c.approval || Self::managed(c) {
+                        Self::roster_upsert(c, from, &nick, "member", "pending", now);
+                    } else {
+                        // 未开启审批的开放频道：自动通过
+                        Self::roster_upsert(c, from, &nick, "member", "approved", now);
+                    }
+                } else {
+                    return;
+                }
+                let c = self.find_channel_by_topic(topic).cloned().unwrap();
+                let auto_ok = !c.approval;
+                if auto_ok {
+                    self.broadcast_roster(cx, &c);
+                    self.send_join_decision(cx, &c, from, true, "开放频道自动通过");
+                } else {
+                    self.broadcast_roster(cx, &c);
+                    self.host.log("info", &format!("[social] 频道 {} 收到 {}（{}）的加入申请，等待审批", c.name, nick, from));
+                    self.audit("channel_join_request", &format!("{}/{}", c.name, from), json!({"nickname": nick}), true);
+                    cx.effect(eff_notify("social/join_request", json!({"channel": c.name, "node_id": from, "nickname": nick})));
+                }
+                self.save_channels();
+            }
+            Some("join_decision") => {
+                let me = self.node_id();
+                let to = data.get("to").and_then(Value::as_str).unwrap_or("");
+                if to != me || from == me {
+                    return;
+                }
+                let allow = data.get("allow").and_then(Value::as_bool).unwrap_or(false);
+                let reason = data.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
+                // 只接受群主/管理者的决定（群主由 roster 广播或频道 owner_id 得到；无法确定时以首个 allow 为准）
+                let authorized = from == ch.owner_id || Self::sender_is_manager(&ch, from) || ch.roster.is_empty();
+                if !authorized {
+                    return;
+                }
+                if allow {
+                    let my_nick = self.display_nick(&ch);
+                    if let Some(c) = self.channels.iter_mut().find(|c| c.topic == topic) {
+                        c.pending_join = false;
+                        if !c.owner_id.is_empty() && c.owner_id != from && !Self::sender_is_manager(c, from) {
+                            // 由管理员批准：记录群主（若尚未知）
+                        } else if c.owner_id.is_empty() {
+                            c.owner_id = from.to_string();
+                        }
+                        Self::roster_upsert(c, &me, &my_nick, "member", "approved", now);
+                    }
+                    let c = self.find_channel_by_topic(topic).cloned().unwrap();
+                    self.save_channels();
+                    self.audit("channel_join_approved", &format!("{}/{}", c.name, me), json!({"by": from}), true);
+                    self.send_hi(cx, &c, false);
+                    self.send_history_request(cx, &c);
+                    cx.effect(eff_notify("social/channels", json!({"joined": c.name, "approved": true, "pending_approval": false})));
+                    cx.effect(eff_notify("social/roster", json!({"channel": c.name, "approved": me, "by": from})));
+                } else {
+                    let name = ch.name.clone();
+                    self.channels.retain(|c| c.topic != topic);
+                    self.save_channels();
+                    cx.effect(eff_gossip_leave(topic));
+                    self.audit("channel_join_denied", &format!("{name}/{}", me), json!({"by": from, "reason": reason}), true);
+                    cx.effect(eff_notify("social/join_denied", json!({"channel": name, "reason": reason, "by": from})));
+                }
+            }
+            Some("roster") => {
+                // 仅接受群主/管理者广播的名册
+                if from == self.node_id() {
+                    return;
+                }
+                let authorized = (!ch.owner_id.is_empty() && from == ch.owner_id) || Self::sender_is_manager(&ch, from);
+                if (!ch.owner_id.is_empty() && from == ch.owner_id) || authorized {
+                    let owner = data.get("owner").and_then(Value::as_str).unwrap_or("").to_string();
+                    let roster: Vec<RosterEntry> = data.get("members").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                    let banned: Vec<String> = data.get("banned").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                    if let Some(c) = self.channels.iter_mut().find(|c| c.topic == topic) {
+                        if !owner.is_empty() {
+                            c.owner_id = owner;
+                        }
+                        c.approval = data.get("approval").and_then(Value::as_bool).unwrap_or(c.approval);
+                        c.readonly = data.get("readonly").and_then(Value::as_bool).unwrap_or(c.readonly);
+                        c.roster = roster;
+                        c.banned = banned;
+                    }
+                    self.save_channels();
+                    cx.effect(eff_notify("social/roster", json!({"channel": ch.name, "updated": true})));
+                }
+            }
+            Some("kick") => {
+                let me = self.node_id();
+                let to = data.get("to").and_then(Value::as_str).unwrap_or("");
+                if from == me || to.is_empty() || !Self::sender_is_manager(&ch, from) {
+                    return;
+                }
+                if to == me {
+                    let name = ch.name.clone();
+                    let by = from.to_string();
+                    self.channels.retain(|c| c.topic != topic);
+                    self.save_channels();
+                    cx.effect(eff_gossip_leave(topic));
+                    self.audit("channel_kicked", &format!("{name}/{}", me), json!({"by": by}), true);
+                    cx.effect(eff_notify("social/kicked", json!({"channel": name, "by": by, "reason": "你已被群主/管理员移出该频道"})));
+                } else if let Some(c) = self.channels.iter_mut().find(|c| c.topic == topic) {
+                    c.roster.retain(|r| r.node_id != to);
+                    c.members.remove(to);
+                    if !c.banned.iter().any(|b| b == to) {
+                        c.banned.push(to.to_string());
+                    }
+                    self.save_channels();
+                    cx.effect(eff_notify("social/roster", json!({"channel": ch.name, "kicked": to})));
+                }
+            }
+            Some("del") => {
+                // 撤回消息：作者本人或群主/管理员可撤回
+                if from.is_empty() || from == self.node_id() {
+                    return;
+                }
+                let id = data.get("id").and_then(Value::as_str).unwrap_or("");
+                if id.is_empty() {
+                    return;
+                }
+                let wire_ch = data.get("ch").and_then(Value::as_str).unwrap_or("");
+                if !ch.anon && wire_ch != ch.name {
+                    return;
+                }
+                if ch.anon && !wire_ch.is_empty() {
+                    return;
+                }
+                let list = self.messages.get(&ch.name).cloned().unwrap_or_default();
+                let Some(msg) = list.iter().find(|m| m.id == id).cloned() else { return };
+                if !(Self::sender_is_manager(&ch, from) || msg.from == from) {
+                    return;
+                }
+                if let Some(l) = self.messages.get_mut(&ch.name) {
+                    l.retain(|m| m.id != id);
+                }
+                self.save_messages();
+                let _ = self.host.call(json!({"op": "msg_delete", "channel": ch.name, "key": id}));
+                cx.effect(eff_notify("social/recall", json!({"channel": ch.name, "id": id, "by": from, "remote": true})));
+            }
             Some("msg") => {
                 // 自己发出的广播被 gossip 回环/重传回来时直接忽略：本地已在 cmd_send 记账
                 if from.is_empty() || from == self.node_id() {
@@ -1676,6 +2402,10 @@ impl SocialPlugin {
                     return;
                 }
                 if ch.anon && !wire_ch.is_empty() {
+                    return;
+                }
+                // 企业频道：未通过审批 / 被拉黑 / 公告模式下普通成员的消息一律丢弃
+                if !Self::sender_allowed(&ch, from) {
                     return;
                 }
                 let mut text = data.get("text").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1949,8 +2679,14 @@ impl SocialPlugin {
         // 3) 周期性：公开频道发现公告 + 频道内 hi 心跳 + 发现表过期清理
         if self.tick % HI_INTERVAL_TICKS == 0 {
             for c in self.channels.clone() {
+                if c.pending_join {
+                    self.send_join_request(cx, &c);
+                    continue;
+                }
                 self.send_hi(cx, &c, false);
-                self.announce_channel_discovery(cx, &c);
+                if !c.approval || self.is_manager(&c) {
+                    self.announce_channel_discovery(cx, &c);
+                }
             }
             let before = self.discovered.len();
             let now2 = self.host.now_ms();
@@ -1965,6 +2701,13 @@ impl SocialPlugin {
                 self.request_channel_cache(cx, false);
             }
         }
+    }
+}
+
+fn two_args<'a>(rest: &'a [String], usage: &str) -> Result<(&'a str, &'a str), String> {
+    match (rest.first(), rest.get(1)) {
+        (Some(a), Some(b)) => Ok((a.as_str(), b.as_str())),
+        _ => Err(usage.to_string()),
     }
 }
 
@@ -2070,8 +2813,10 @@ impl Plugin for SocialPlugin {
             "send-file" | "sendfile" => self.cmd_send_file(args, cx),
             "recv" | "messages" | "history" => self.cmd_recv(args),
             "clear" | "purge" => self.cmd_clear(args),
+            "recall" | "unsend" => self.cmd_recall(args, cx),
+            "export" => self.cmd_export(args),
             "outbox" | "pending" => Ok(json!({"count": self.outbox.len(), "outbox": self.outbox.values().cloned().collect::<Vec<_>>()})),
-            other => Err(format!("未知命令: {other}（可用: whoami, profile, channel, channels, discover, send, send-file, recv, clear）")),
+            other => Err(format!("未知命令: {other}（可用: whoami, profile, channel, channels, discover, send, send-file, recv, clear, recall, export）")),
         }
     }
 
@@ -2079,7 +2824,12 @@ impl Plugin for SocialPlugin {
         cx.effect(eff_gossip_join(&self.discovery_topic));
         for c in self.channels.clone() {
             cx.effect(eff_gossip_join(&c.topic));
-            if c.public {
+            if c.pending_join {
+                // 企业频道：仍在等待审批，重启后重新提交申请（不广播 hi、不拉历史）
+                self.send_join_request(cx, &c);
+                continue;
+            }
+            if c.public && self.is_manager(&c) {
                 self.announce_channel_discovery(cx, &c);
             }
             self.send_hi(cx, &c, false);
@@ -2150,6 +2900,47 @@ stardust_sdk::export_plugin!(SocialPlugin);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ent_channel() -> Channel {
+        Channel {
+            name: "corp".into(), topic: "t".into(), public: true, anon: false, creator: true, token: None,
+            desc: String::new(), receive: ReceiveFilter::default(), joined_ms: 0, members: BTreeMap::new(),
+            alone_since_ms: 0, cursor_ts: 0, cursor_id: String::new(), owner_id: "owner".into(),
+            approval: true, readonly: false,
+            roster: vec![
+                RosterEntry { node_id: "owner".into(), nickname: "o".into(), role: "owner".into(), status: "approved".into(), added_ms: 0, updated_ms: 0 },
+                RosterEntry { node_id: "m".into(), nickname: "m".into(), role: "member".into(), status: "pending".into(), added_ms: 0, updated_ms: 0 },
+            ],
+            banned: vec![], pending_join: false,
+        }
+    }
+
+    #[test]
+    fn enterprise_sender_allowed_matrix() {
+        let mut ch = ent_channel();
+        assert!(SocialPlugin::sender_allowed(&ch, "owner"));
+        assert!(!SocialPlugin::sender_allowed(&ch, "m"), "待审批成员不能发言");
+        assert!(!SocialPlugin::sender_allowed(&ch, "stranger"), "未申请节点被拒绝");
+        SocialPlugin::roster_upsert(&mut ch, "m", "m", "member", "approved", 1);
+        assert!(SocialPlugin::sender_allowed(&ch, "m"));
+        ch.readonly = true;
+        assert!(!SocialPlugin::sender_allowed(&ch, "m"), "公告模式普通成员只读");
+        assert!(SocialPlugin::sender_allowed(&ch, "owner"), "公告模式群主可发言");
+        SocialPlugin::roster_upsert(&mut ch, "m", "m", "admin", "approved", 2);
+        assert!(SocialPlugin::sender_allowed(&ch, "m"), "公告模式管理员可发言");
+        ch.readonly = false;
+        ch.banned.push("m".into());
+        assert!(!SocialPlugin::sender_allowed(&ch, "m"), "黑名单拒绝");
+        // 旧数据开放频道（无群主/无名册/非审批/非只读）保持兼容
+        let legacy = Channel { owner_id: String::new(), approval: false, readonly: false, roster: vec![], banned: vec![], pending_join: false, ..ent_channel() };
+        assert!(SocialPlugin::sender_allowed(&legacy, "anyone"));
+        // roster_upsert 不产生重复条目，且更新角色/状态
+        SocialPlugin::roster_upsert(&mut ch, "m", "m2", "member", "approved", 3);
+        let m: Vec<_> = ch.roster.iter().filter(|r| r.node_id == "m").collect();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].role, "member");
+        assert_eq!(m[0].nickname, "m2");
+    }
 
     #[test]
     fn channel_names() {

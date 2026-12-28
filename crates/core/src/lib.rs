@@ -16,6 +16,7 @@
 //! - [`runtime`]：守护进程装配
 //! - [`util`]：时间、随机数等小工具
 
+pub mod audit;
 pub mod carrier;
 pub mod carrier_bridge;
 pub mod config;

@@ -316,3 +316,52 @@ QUIC 直连/relay 均失败时按顺序尝试，全部失败返回聚合错误�
 - 消息库为单进程 JSONL 追加 + 内存索引，非 SQLite：无全文索引（子串扫描）、单频道 5000 条上限、不做跨进程并发写保护。
 - 多端同步依赖 gossip 最终可达（跨 NAT 场景仍依赖 relay/打洞/加速节点）；同一设备被重复加入会按 node_id 去重；解除配对不会撤销已同步到对方的历史消息。
 - 控制台新卡片与术语替换做了 JS 语法检查、i18n 键完整性检查与接口级自动化（devices/配对/消息库）验证，未在真实浏览器做逐页视觉回归。
+
+## 16. v13（2026-12-28）企业级功能：审批入群、成员名册、公告只读、撤回、导出、审计日志
+
+> 对标：钉钉/飞书/企业微信/Slack/Teams/Discord 的群成员管控与审计合规能力。定位：不依赖中心服务器，把“谁能进群、谁能发言、谁被移出、谁做了什么”全部放在 P2P 频道协议 + 本地审计里。
+
+### 16.1 频道模型扩展（`plugins/social/src/lib.rs`）
+- `Channel` 新增（全部 `#[serde(default)]`，旧数据/开放频道完全兼容）：`owner_id`（群主设备号）、`approval`（加入需审批）、`readonly`（公告只读：仅群主/管理员发言）、`roster: Vec<RosterEntry>`（成员名册）、`banned: Vec<String>`（黑名单）、`pending_join`（本机为加入方、等待审批）。
+- `RosterEntry{node_id,nickname,role,status,added_ms,updated_ms}`：`role ∈ owner|admin|member`，`status ∈ approved|pending|rejected`。同一 `node_id` 只保留一条（`roster_upsert` 幂等更新）。
+- `DiscoveredChannel` 增 `approval / readonly`，发现公告（`chan`、批量 `cache`）与 `social discover` 输出均带上，加入前即可预判；审批频道只由群主/管理员广播发现公告（成员不再代发，减少伪造面）。
+- 命令：`social channel create <名> [--approval] [--readonly] [--desc ..] [--receive ..] [--anon]`；`channels` 输出新增 `approval/readonly/pending_join/owner_id/my_role/roster/pending_requests/banned`。
+
+### 16.2 加入审批流（应用层，走已签名 gossip）
+1. 加入方 `channel join <公开频道>`：发现记录带 `approval` → 本地建立 `pending_join=true` 的频道、订阅频道主题、发 `join_req{ch,nick,gender,avatar}`，**不** 发 `hi`、**不** 拉历史、**不** 显示他人消息，`send` 被本地拒绝。
+2. 群主/管理员收到 `join_req`：黑名单直接回 `join_decision{allow:false}`；已批准回 `allow:true`；否则写入名册 `pending`、广播 `roster`、通知 `social/join_request`、记审计 `channel_join_request`。
+3. 审批：`social channel requests <ch>` 查看待审批；`social channel approve <ch> <node_id>` / `deny <ch> <node_id>` 更新名册并广播 `roster` + `join_decision`，记审计 `channel_approve / channel_deny`。
+4. 加入方收到 `join_decision`（`to==me` 且来自群主/已批准管理员）：`allow` → `pending_join=false`、写入本机名册、发 `hi` 并请求历史；`deny` → 删除本地频道、退订主题、通知 `social/join_denied`。
+5. 值守：`on_start`/心跳对 `pending_join` 频道自动重发 `join_req`（弱网/重启不丢申请）。
+
+### 16.3 权限与路由校验
+- `can_participate(ch, from)`：黑名单拒绝；未开启审批的频道（含只读公告）任何未被拉黑节点可参与；需审批频道必须是群主或名册 `approved`。用于 `hi / hist_req / hist` 的接收处理。
+- `sender_allowed(ch, from)`：在 `can_participate` 之上叠加 `readonly` 判断（仅群主/已批准管理员可发言）。用于 `msg` 与本地 `send`。
+- 管理者判定 `sender_is_manager`：群主或名册中 `approved` 且 `role=admin`。`roster` 广播只在发送者为群主/管理员时接受；`kick` 只在发送者为管理者时接受。
+- 名册成员管理：`social channel members <ch>`（名册+在线+黑名单）、`role <ch> <node_id> admin|member`（仅群主）、`kick <ch> <node_id>`（群主/管理员；管理员不能踢群主或其他管理员；移出即入黑名单）、`unban <ch> <node_id>`、`members` 广播。
+- 兼容：旧数据频道 `owner_id` 为空、无名册、非审批非只读 → 行为与之前完全一致；已获准通信但不在名册的旧成员，在管理者收到其 `hi` 时自动补登名册并广播。
+
+### 16.4 消息撤回与频道导出
+- `social recall <ch> <msg_id>`（或 `unsend`）：本人消息或群主/管理员可撤回 → 本地删除 + 核心消息库 `msg_delete` + 移除 outbox 重试 + 广播 `del{ch,id}`；对端仅当发送者为该消息作者或频道管理者时才删除（防伪造撤回），并同步 `msg_delete`。
+- `social export <ch> [--format md|json] [--out 路径]`：默认写到 `<storage_dir>/exports/<频道>-<ts>.md`；Markdown 含频道元信息、成员名册、消息记录（id/时间/昵称/设备号/正文/附件名/类型/大小/sha256）；JSON 为结构化全量。导出动作记审计 `channel_export`。
+
+### 16.5 核心审计日志（`crates/core/src/audit.rs`）
+- 追加写 JSONL `<data_dir>/audit/audit.jsonl`，每条 `{ts_ms,actor,action,target,ok,detail}`；单文件 ≥8 MiB 轮转为 `audit.jsonl.1`；`list(root,limit,action_prefix)` 返回最近 ≤1000 条（时间升序），`stats(root)` 返回条数/字节/路径。
+- 宿主能力 `audit_log`（需 `action`，actor 取调用插件名）/`audit_list`；IPC `audit_list`（`limit`、`action` 前缀过滤）/`audit_stats`。
+- 核心已埋点：`plugin_load / plugin_unload / plugin_check_update / policy_set / policy_block / policy_unblock / device_unlink / stop`；设备配对 `device_pair_start / device_join_request / device_paired / device_remove / device_unlink_all`。
+- 社交插件已埋点：`channel_create / channel_join_request / channel_join_approved / channel_join_denied / channel_approve / channel_deny / channel_role / channel_kick / channel_kicked / channel_unban / channel_recall / channel_export`（越权审批失败也记 `ok=false`）。
+
+### 16.6 界面
+- 社交应用（`plugins/social/ui/`）：创建公开频道行新增「加入需审批」「公告只读（仅管理者发言）」两个开关；频道列表与聊天头部显示 需审批/公告只读/待审批/待审批 N 徽标；聊天工具栏新增 👥 按钮（有带审批时显示数量），点开浮动图层「成员与审批」：在线状态、角色、状态徽标，以及 批准/拒绝/移出/设为管理员/取消管理员/解除拉黑 操作；不支持管理的用户只读查看名册与黑名单。中英双语文案 138 键对齐。
+- 控制台（`crates/core/src/web_ui.html`）：安全与权限页新增「审计日志」卡片——按动作前缀筛选（全部/频道/加入审批/移出/撤回/应用/安全/多端设备）、刷新、导出 JSONL（浏览器下载）、累计条数，表格展示时间/操作方/操作/对象/结果；中英双语各 259 键对齐。
+
+### 16.7 验证
+- `cargo test --workspace` 全过：core 59、social 9（新增 `enterprise_sender_allowed_matrix`）、sync 7、dedup 5、tunnel 5、assist 3、mplay 3、rcm 3、sdk 1。
+- 两节点回环 e2e（`/tmp/sd_ent_e2e.py`，独立数据目录 + 本地 social 插件）：创建需审批频道 → 发现带审批标记 → 加入进入待审批 → 待审批期间发言被拒且看不到审批前消息 → 群主收到申请并批准 → 成员角色生效、历史补齐、可发言、对端收到 → 公告只读频道成员发言被拒、群主公告送达 → 设置管理员同步 → 撤回本地与对端同步删除 → 移出并拉黑、被移出者重新申请被拒 → 解除拉黑 → Markdown/JSON 导出非空 → 审计包含全部动作 → 拒绝申请后加入方移除本地频道。共 50+ 项断言全部 PASS。
+
+### 16.8 诚实边界
+- gossip 无传输层 ACL：审批频道中未通过者在网络层仍可能收到频道主题的密文广播，只能做到应用层忽略且不向其回复/不推送历史；若要“网络层不可见”，需为审批频道引入群密钥轮换（下一阶段：每次审批/移出轮换频道密钥并重新分发）。
+- 名册与黑名单以群主/管理者的广播为准：多管理者并发修改靠最后写入，无冲突合并；被移出者已在本机落盘的历史消息无法远程抹除（撤回只能删除在线可达对端上的该条消息）。
+- 审批、撤回、角色广播依赖 gossip 最终可达：离线期间的决定在对方上线后不会自动补发（`roster` 仅在变更时广播一次，下一次心跳握手时管理者收到 `hi` 不会重发名册；可后续加定时 `roster` 刷新）。
+- 审计日志为单机本地文件：仅追加不防篡改（无签名/哈希链），无集中收集与远程导出；`actor` 仅区分 `core` 与插件名，不区分同一插件内不同操作者。
+- 界面仅做 JS 语法检查、i18n 键对齐与接口级自动化验证，未在真实浏览器做逐页视觉回归。

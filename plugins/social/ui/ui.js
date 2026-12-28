@@ -158,7 +158,10 @@ function renderChannels(){
   const bd = $('ch-badge'); if (bd) { bd.textContent = chs.length ? String(chs.length) : ''; bd.classList.toggle('hidden', !chs.length); }
   $('channel-list').innerHTML = chs.length ? chs.map(c => {
     const sel = state.social.sel === c.name ? 'sel' : '';
-    const badges = (c.public ? `<span class="badge v">${t('social.public')}</span>` : `<span class="badge a">${t('social.anon')}</span>`) + (c.creator ? `<span class="badge">${t('social.mine')}</span>` : '');
+    const badges = (c.public ? `<span class="badge v">${t('social.public')}</span>` : `<span class="badge a">${t('social.anon')}</span>`) + (c.creator ? `<span class="badge">${t('social.mine')}</span>` : '')
+      + (c.approval ? `<span class="badge">${t('social.entApprovalShort')}</span>` : '') + (c.readonly ? `<span class="badge">${t('social.entReadonlyShort')}</span>` : '')
+      + (c.pending_join ? `<span class="badge a">${t('social.entPendingShort')}</span>` : '')
+      + (c.pending_requests ? `<span class="badge" style="background:#c2410c;color:#fff">${t('social.entRequestsBadge',{n:c.pending_requests})}</span>` : '');
     const others = (c.members||[]).filter(m=>!m.self).map(m=>m.nickname);
     return `<div class="item ${sel}" onclick="selectChannel(decodeURIComponent('${q(c.name)}'))">
       <div style="flex:1;min-width:0"><div class="row" style="gap:6px"><b>${esc(c.name)}</b>${window.SD&&SD.core&&SD.core.fields?SD.core.fields.render('channel', c.name):''}${badges}</div>
@@ -306,8 +309,58 @@ function renderChatHead(){
   $('chat-title').textContent = c ? c.name : t('social.chat.none');
   $('chat-badges').innerHTML = c ? ((c.public?`<span class="badge v">${t('social.public')}</span>`:`<span class="badge a">${t('social.anon')}</span>`) + ' <span class="badge">' + t('social.recvTag',{x: (c.receive||[]).join('/')||t('social.recvNone')}) + '</span>' + (c.anon && c.token ? ` <button class="sm ghost" onclick="copyAnonToken('${esc(c.token)}')" title="${esc(c.token)}">${t('social.copyToken')}</button>` : '')) : '';
   const others = c ? (c.members||[]).filter(m=>!m.self).map(m=>m.nickname) : [];
-  $('chat-members').textContent = c ? t('social.chat.online',{names: others.length ? others.join(', ') : t('social.onlyMe')}) : '';
+  $('chat-members').textContent = c ? (c.pending_join ? t('social.entPendingBanner') : t('social.chat.online',{names: others.length ? others.join(', ') : t('social.onlyMe')})) : '';
+  const rb = $('chat-roster-btn');
+  if (rb) {
+    rb.hidden = !c;
+    if (c) {
+      const n = (c.pending_requests || 0);
+      $('chat-roster-n').textContent = n ? `(${n})` : '';
+      rb.title = t('social.rosterTip');
+    }
+  }
 }
+/* ---- 企业频道：成员名册与加入审批浮动图层 ---- */
+window.openRoster = async (name) => {
+  if (!name) return;
+  state.social.rosterCh = name;
+  openSdDialog('roster');
+  try { await renderRoster(); } catch(e) { toast(e.message, 'err'); }
+};
+window.renderRoster = async () => {
+  const name = state.social.rosterCh; if (!name) return;
+  const out = await call('social','channel','members', name);
+  const roleOf = (r) => (r.role === 'owner' ? t('social.roleOwner') : r.role === 'admin' ? t('social.roleAdmin') : t('social.roleMember'));
+  const stOf = (r) => (r.status === 'approved' ? t('social.stApproved') : r.status === 'pending' ? t('social.stPending') : t('social.stRejected'));
+  const my = out.my_role || 'member';
+  const isMgr = my === 'owner' || my === 'admin';
+  $('roster-sub').textContent = `${name} · ${t('social.myRole')}: ${roleOf({role:my})}${out.approval ? ' · ' + t('social.entApprovalShort') : ''}${out.readonly ? ' · ' + t('social.entReadonlyShort') : ''}`;
+  const rows = (out.roster || []).map(r => {
+    const stCls = r.status === 'pending' ? 'background:#c2410c;color:#fff' : (r.status === 'approved' ? 'background:#15803d;color:#fff' : '');
+    const dot = r.online ? '🟢' : '⚪';
+    let acts = '';
+    if (isMgr && r.status === 'pending') acts += ` <button class="sm primary" onclick="rosterAct('approve', decodeURIComponent('${q(r.node_id)}'))">${t('social.actApprove')}</button> <button class="sm danger" onclick="rosterAct('deny', decodeURIComponent('${q(r.node_id)}'))">${t('social.actDeny')}</button>`;
+    if (isMgr && r.status === 'approved' && !r.self && r.role !== 'owner') acts += ` <button class="sm danger" onclick="rosterAct('kick', decodeURIComponent('${q(r.node_id)}'))">${t('social.actKick')}</button>`;
+    if (my === 'owner' && r.status === 'approved' && !r.self && r.role !== 'owner') acts += ` <button class="sm ghost" onclick="rosterAct('role', decodeURIComponent('${q(r.node_id)}'), '${r.role === 'admin' ? 'member' : 'admin'}')">${r.role === 'admin' ? t('social.actDemote') : t('social.actPromote')}</button>`;
+    return `<div class="row" style="gap:6px;align-items:center;padding:4px 0;border-bottom:1px solid var(--line)">
+      <span>${dot}</span><div style="flex:1;min-width:0"><b>${esc(r.nickname || t('social.unnamed'))}</b> <span class="sm muted">${window.SD&&SD.core&&SD.core.fields?SD.core.fields.render('node_id', r.node_id):esc(String(r.node_id).slice(0,10)+'…')}</span>
+      <div class="sm muted">${roleOf(r)} · ${stOf(r)}</div></div>
+      <span class="badge" style="${stCls}">${stOf(r)}</span>${acts}</div>`;
+  }).join('');
+  const banned = (out.banned || []).map(b => `<div class="row" style="gap:6px;padding:3px 0"><span class="sm muted" style="flex:1">${esc(String(b).slice(0,16))}…</span>${isMgr?`<button class="sm ghost" onclick="rosterAct('unban', decodeURIComponent('${q(b)}'))">${t('social.actUnban')}</button>`:''}</div>`).join('');
+  $('roster-body').innerHTML = (rows || `<div class="empty">${t('social.rosterEmpty')}</div>`)
+    + (banned ? `<div class="sm muted" style="margin-top:10px"><b>${t('social.bannedTitle')}</b></div>${banned}` : '')
+    + (isMgr ? `<div class="hint" style="margin-top:8px">${t('social.rosterHint')}</div>` : '');
+};
+window.rosterAct = async (act, nodeId, role) => {
+  const name = state.social.rosterCh; if (!name) return;
+  try {
+    if (act === 'role') await call('social','channel','role', name, nodeId, role);
+    else await call('social','channel', act, name, nodeId);
+    toast(t('social.rosterDone'), 'ok');
+    await renderRoster(); await loadChannels();
+  } catch(e) { toast(e.message, 'err'); }
+};
 /* ---- 随机默认值：创建/发起聊天无需手工填写，回车即可开启聊天 ---- */
 const SD_CH_WORDS = ['星尘','夜航','极光','深空','雾海','回声','蓝图','量子','流星','暗礁','云隙','月台','微光','长风','浮岛','碎星'];
 const SD_DESC_ZH = ['随便聊聊','匿名闲聊','摸鱼中','随便看看','夜聊','在线等'];
@@ -355,6 +408,8 @@ window.createChannel = async (anon) => {
     } else {
       if(!name){ toast(t('social.needName'),'err'); return; }
       const args = ['create', name, '--receive', $('new-ch-recv').value, '--desc', $('new-ch-desc').value.trim()];
+      if ($('new-ch-approval') && $('new-ch-approval').checked) args.push('--approval');
+      if ($('new-ch-readonly') && $('new-ch-readonly').checked) args.push('--readonly');
       await call('social','channel',...args);
       toast(t('social.publicCreated',{name}), 'ok'); state.social.sel = name;
       $('new-ch-name').value=''; $('new-ch-desc').value='';
@@ -380,7 +435,7 @@ window.joinAnon = async () => {
   }catch(e){ toast(e.message,'err'); }
 };
 window.joinPublic = async (name) => {
-  try{ const r = await call('social','channel','join', name); toast(t('social.joinedPublic',{name:r.joined}), 'ok'); state.social.sel = r.joined; closeSdDialog('discover'); closeSdDialog('channels'); await loadChannels(); await loadMessages(); }
+  try{ const r = await call('social','channel','join', name); toast(r.pending_approval ? t('social.entJoinSent') : t('social.joinedPublic',{name:r.joined}), r.pending_approval ? 'ok' : 'ok'); state.social.sel = r.joined; closeSdDialog('discover'); closeSdDialog('channels'); await loadChannels(); await loadMessages(); }
   catch(e){ toast(e.message,'err'); }
 };
 window.discoverChannels = async (quiet) => {

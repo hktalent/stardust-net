@@ -23,6 +23,7 @@
                 <span id="chat-badges"></span>
                 <span class="spacer"></span>
                 <span class="sm muted" id="chat-members"></span>
+                <button class="sm ghost" id="chat-roster-btn" onclick="openRoster(state.social.sel)" data-i-title="social.rosterTip" title="成员与审批" hidden>👥<span id="chat-roster-n"></span></button>
                 <button class="sm ghost" onclick="loadMessages()" data-i="social.chat.refresh">刷新消息</button>
               </div>
               <div class="chat-tools">
@@ -126,6 +127,10 @@
                     <option value="none" data-i="social.recvNone">不接收附件</option>
                   </select>
                 </div>
+                <div class="row" style="flex-wrap:wrap;gap:10px">
+                  <label class="check sm"><input type="checkbox" id="new-ch-approval"> <span data-i="social.entApproval">加入需审批</span></label>
+                  <label class="check sm"><input type="checkbox" id="new-ch-readonly"> <span data-i="social.entReadonly">公告只读（仅管理者发言）</span></label>
+                </div>
                 <div class="row">
                   <input type="text" id="new-ch-desc" data-i-ph="social.descPh" placeholder="简介（可选）" style="flex:1">
                   <button class="primary sm" onclick="createChannel(false)" data-i="social.createPublic">创建公开</button>
@@ -140,6 +145,18 @@
                 </div>
                 <div class="hint" data-i="social.chanHint"></div>
               </div>
+            </div>
+          </div>
+
+          <!-- 浮动图层：成员名册与加入审批（企业频道） -->
+          <div class="sd-modal" id="dlg-roster" hidden onclick="if(event.target===this)closeSdDialog('roster')">
+            <div class="sd-dialog wide" role="dialog" aria-modal="true" aria-labelledby="dlg-roster-title">
+              <div class="sd-dialog-head">
+                <span class="ico">👥</span><b id="dlg-roster-title" data-i="social.rosterTitle">成员与审批</b>
+                <span class="sub" id="roster-sub"></span>
+                <button class="sd-dialog-x" onclick="closeSdDialog('roster')" data-i-title="social.close" title="关闭">×</button>
+              </div>
+              <div id="roster-body"></div>
             </div>
           </div>
 

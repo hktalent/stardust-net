@@ -657,3 +657,10 @@ docker network create --subnet 10.10.3.0/24 vlan30
 - 易用性：控制台与各应用界面中英双语术语重设计（设备号/邀请链接/联系人/应用/安全与权限/加密聊天/加速节点等），仪表盘新增多端同步卡片。
 - 修复：`util::block_on_rt` 解决在 Tokio 运行时内 `block_on` 导致的启动崩溃（carrier/WSS 监听、桥接、配对）。
 - 边界：TURN 仅最小实现（无 TLS/配额/回收）；消息库非 SQLite；多端同步依赖 gossip 可达；控制台未做浏览器逐页视觉回归。
+
+## v13（2026-12-28）企业级功能：审批入群、成员名册、公告只读、撤回、导出、审计
+- 核心新增 `audit.rs`：JSONL 追加写（8 MiB 轮转）、按动作前缀过滤读取、统计；宿主能力 `audit_log/audit_list`，IPC `audit_list/audit_stats`；核心管理命令与设备配对全链路埋点。
+- social 插件：`Channel` 增加 `owner_id/approval/readonly/roster/banned/pending_join`，`RosterEntry` 角色（owner/admin/member）× 状态（approved/pending/rejected）；新增 gossip 消息 `join_req / join_decision / roster / kick / del`，`can_participate`（参与/读）与 `sender_allowed`（发言）双层校验；新命令 `channel approve|deny|requests|members|role|kick|unban`、`recall`、`export`，`create --approval --readonly`；发现公告与 `discover` 输出带审批/只读标记。
+- 界面：社交应用新增「需审批 / 公告只读」开关与「成员与审批」浮动图层（批准/拒绝/移出/设管理员/解除拉黑）；控制台「安全与权限」新增审计日志卡片（筛选/刷新/导出 JSONL）。
+- 验证：workspace 测试全过（core 59 / social 9 等），两节点 e2e 50+ 项断言全过（审批通过/拒绝、待审批隔离、只读公告、管理员、撤回、移出拉黑、解除拉黑、导出、审计）。
+- 边界：gossip 无传输层 ACL，审批频道未通过者在网络层仍可见广播密文（应用层忽略）；名册并发以最后写入为准；`roster` 仅在变更时广播、离线对端不自动补发；审计未签名、无集中收集。

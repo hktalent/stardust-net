@@ -190,6 +190,20 @@ pub struct RuntimeHandle {
 impl RuntimeHandle {
     pub async fn dispatch_ipc(&self, req: &Value) -> Value {
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+        // 关键管理操作写入企业审计日志（失败也不影响主流程；脱敏：只记录动作与目标 ID）
+        match cmd {
+            "plugin_load" | "plugin_unload" | "plugin_check_update" | "policy_set" | "policy_block" | "policy_unblock" | "device_unlink" | "stop" => {
+                let target = req
+                    .get("name")
+                    .or_else(|| req.get("peer"))
+                    .or_else(|| req.get("plugin"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                crate::audit::log(&self.shared.paths.root, "core", cmd, &target, true, json!({}));
+            }
+            _ => {}
+        }
         match cmd {
             "call" => {
                 let plugin = req.get("plugin").and_then(Value::as_str).unwrap_or("").to_string();
@@ -252,6 +266,13 @@ impl RuntimeHandle {
                 let out = crate::transport::run_probes(&self.shared, &targets).await;
                 json!({"ok": true, "output": {"results": out}})
             }
+            // ---- 企业审计日志 ----
+            "audit_list" => {
+                let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+                let prefix = req.get("action").and_then(Value::as_str);
+                json!({"ok": true, "output": crate::audit::list(&self.shared.paths.root, limit, prefix)})
+            }
+            "audit_stats" => json!({"ok": true, "output": crate::audit::stats(&self.shared.paths.root)}),
             // ---- 消息库 ----
             "msg_stats" => json!({"ok": true, "output": self.shared.msgstore.stats()}),
             "msg_channels" => json!({"ok": true, "output": self.shared.msgstore.channels()}),

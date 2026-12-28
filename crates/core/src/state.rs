@@ -571,6 +571,29 @@ pub fn host_call(ctx: &HostCtx, req: &Value) -> Value {
                 None => err(format!("未找到转发监听 {req_id}")),
             }
         }
+        // ---- 企业审计日志 ----
+        "audit_log" => {
+            let Some(shared) = ctx.shared() else {
+                return ok(json!({"logged": false}));
+            };
+            let action = req.get("action").and_then(Value::as_str).unwrap_or("");
+            let target = req.get("target").and_then(Value::as_str).unwrap_or("");
+            let ok_flag = req.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            let detail = req.get("detail").cloned().unwrap_or(json!({}));
+            if action.is_empty() {
+                return err("audit_log 需要 action");
+            }
+            crate::audit::log(&shared.paths.root, plugin, action, target, ok_flag, detail);
+            ok(json!({"logged": true}))
+        }
+        "audit_list" => {
+            let Some(shared) = ctx.shared() else {
+                return ok(json!([]));
+            };
+            let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+            let prefix = req.get("action").and_then(Value::as_str);
+            ok(json!(crate::audit::list(&shared.paths.root, limit, prefix)))
+        }
         // ---- 消息库（持久化 JSONL + 内存索引） ----
         "msg_append" => {
             let Some(shared) = ctx.shared() else {
