@@ -16,6 +16,45 @@ window.openSdDialog = (name) => {
 };
 window.closeSdDialog = (name) => { const m = $('dlg-' + name); if (m) m.hidden = true; };
 window.closeAllSdDialogs = () => document.querySelectorAll('.sd-modal').forEach(m => m.hidden = true);
+
+/* ---- 提示音：同频道有人在线播放 online.mp3；有新消息到达播放 msg.mp3（audio 元素内嵌在 ui.html） ---- */
+function sdSoundEnabled(){ try{ return localStorage.getItem('sd_social_sound') !== '0'; }catch(e){ return true; } }
+function sdSyncSoundToggle(){ const el = $('snd-on'); if(el) el.checked = sdSoundEnabled(); }
+let __sdPendingSound = null;
+function sdPlaySound(kind){
+  if(!sdSoundEnabled()) return;
+  const el = $(kind === 'online' ? 'snd-online' : 'snd-msg');
+  if(!el) return;
+  try{
+    el.currentTime = 0;
+    const p = el.play();
+    if(p && p.catch) p.catch(() => { __sdPendingSound = kind; });   // 浏览器自动播放策略拦截：等首次交互补播
+  }catch(e){ __sdPendingSound = kind; }
+}
+function sdFlushPendingSound(){
+  const k = __sdPendingSound; if(!k) return;
+  __sdPendingSound = null;
+  sdPlaySound(k);
+}
+document.addEventListener('pointerdown', sdFlushPendingSound, true);
+document.addEventListener('keydown', sdFlushPendingSound, true);
+window.toggleSound = () => {
+  try{ localStorage.setItem('sd_social_sound', ($('snd-on') && $('snd-on').checked) ? '1' : '0'); }catch(e){}
+  if(sdSoundEnabled()) sdPlaySound('online');   // 打开开关时即试听，同时解锁浏览器音频
+};
+function sdOtherOnline(chName){
+  const c = (state.social.channels || []).find(x => x.name === chName);
+  return c ? (c.members || []).filter(m => !m.self).map(m => m.node_id || m.nickname).sort() : [];
+}
+/* 当前打开的频道里出现其他在线成员（首次发现或新成员上线）时播放一次 online.mp3；轮询未变化不重复播放 */
+function sdCheckOnlineSound(){
+  const sel = state.social.sel; if(!sel) return;
+  if(!state.social._onlineSeen) state.social._onlineSeen = {};
+  const key = sdOtherOnline(sel).join(',');
+  const prev = state.social._onlineSeen[sel];
+  state.social._onlineSeen[sel] = key;
+  if(key && key !== prev) sdPlaySound('online');
+}
 async function loadSocial(){
   const info = await call('social','whoami');
   state.social.profile = info.profile;
@@ -25,6 +64,7 @@ async function loadSocial(){
   $('ttl-secs').value = ttl > 0 ? ttl : 60;
   $('ttl-secs').disabled = !(ttl > 0);
   $('ttl-label').title = t('social.ttlTip');
+  sdSyncSoundToggle();
   $('pf-nick').value = info.profile.nickname || '';
   $('pf-gender').value = info.profile.gender || 'n';
   $('pf-avatar').value = info.profile.avatar || '';
@@ -79,6 +119,7 @@ async function loadChannels(){
   const out = await call('social','channels');
   state.social.channels = out.channels || [];
   renderChannels();
+  sdCheckOnlineSound();
 }
 function renderChannels(){
   const chs = state.social.channels;
@@ -95,7 +136,7 @@ function renderChannels(){
   }).join('') : `<div class="empty">${t('social.noChannels')}</div>`;
   renderChatHead();
 }
-window.selectChannel = async (name) => { state.social.sel = name; closeSdDialog('channels'); closeSdDialog('discover'); await loadChannels(); await loadMessages(); setTimeout(() => { const el = $('msg-text'); if (el) try{ el.focus(); }catch(e){} }, 30); };
+window.selectChannel = async (name) => { state.social.sel = name; if(state.social._onlineSeen) delete state.social._onlineSeen[name]; closeSdDialog('channels'); closeSdDialog('discover'); await loadChannels(); await loadMessages(); setTimeout(() => { const el = $('msg-text'); if (el) try{ el.focus(); }catch(e){} }, 30); };
 async function loadMessages(){
   const sel = state.social.sel;
   if(!sel){ renderMessages(); return; }
@@ -492,6 +533,7 @@ SD.on({
     const inView = state.view === 'social';
     if (topic.startsWith('social/message')) {
       const ch = P.channel;
+      if(!P.mine) sdPlaySound('msg');        // 有新消息到达（别人发来的）播放 msg.mp3
       if (inView) { if (ch === state.social.sel && !P.mine) loadMessages(); else if (ch && !P.mine) toast(`[${ch}] ${P.nickname||''}: ${P.text||t('ev.att')}`, 'ok'); }
       else if (!P.mine) toast(`[${ch}] ${P.nickname||''}: ${P.text||t('ev.att')}`, 'ok');
     } else if (topic.startsWith('social/channels')) {

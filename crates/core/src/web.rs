@@ -351,12 +351,9 @@ async fn handle_conn(stream: TcpStream, paths: Paths, token: String) -> std::io:
             if !authorized {
                 return respond(&mut wr, 401, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "未授权"})).unwrap()).await;
             }
-            let topics: Vec<String> = query
-                .split('&')
-                .filter_map(|kv| kv.split_once('='))
-                .find(|(k, _)| *k == "topics")
-                .map(|(_, v)| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
-                .unwrap_or_default();
+            // 前端用 encodeURIComponent 编码（如 social%2F），这里必须先百分号解码再按逗号切分，
+            // 否则 topics 会变成 ["social%2F"]，任何插件事件都无法匹配、SSE 永远收不到推送。
+            let topics = parse_sse_topics(&query);
             sse_stream(&mut wr, &paths, topics).await
         }
         _ => respond(&mut wr, 404, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "not found"})).unwrap()).await,
@@ -453,6 +450,16 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// 解析 `/api/events?topics=a%2F,b%2F` 的订阅主题列表（先解码再按逗号拆分）。
+fn parse_sse_topics(query: &str) -> Vec<String> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == "topics")
+        .map(|(_, v)| pct_decode(v).split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default()
 }
 
 /// 极简百分号解码（前端用 encodeURIComponent 编码，'+' 按字面量处理）。
@@ -803,6 +810,14 @@ mod tests {
         assert!(parse_byte_range("items=0-1", 1000).is_err());
         assert!(parse_byte_range("bytes=abc", 1000).is_err());
         assert!(parse_byte_range("bytes=0-1", 0).is_err());
+    }
+
+    #[test]
+    fn sse_topics_are_percent_decoded() {
+        // 浏览器发送 encodeURIComponent("social/,sync/") = "social%2F%2Csync%2F"
+        assert_eq!(parse_sse_topics("topics=social%2F%2Csync%2F&token=x"), vec!["social/".to_string(), "sync/".to_string()]);
+        assert_eq!(parse_sse_topics("topics=social/"), vec!["social/".to_string()]);
+        assert!(parse_sse_topics("token=x").is_empty());
     }
 
     #[test]
