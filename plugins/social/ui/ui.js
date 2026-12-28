@@ -106,10 +106,17 @@ async function loadMessages(){
     if(out.now_ms) state.social.clockSkew = Number(out.now_ms) - Date.now();
     // 本地二次过滤：到期消息即刻消失，绝不停留在「删除中…」占位
     const now = Date.now() + (state.social.clockSkew || 0);
+    const seen = new Set();
     state.social.messages = (out.messages || []).filter(m => {
-      if(!(ttl > 0)) return true;
-      const exp = (m.received_ms || m.ts_ms || 0) + ttl * 1000;
-      return exp > now;
+      if(ttl > 0){
+        const exp = (m.received_ms || m.ts_ms || 0) + ttl * 1000;
+        if(!(exp > now)) return false;
+      }
+      // 本地去重（同一发送者 + 时间戳 + 文本 + 附件哈希只渲染一条），兜底旧数据/异常重传
+      const key = [m.from || '', m.ts_ms || 0, m.text || '', (m.attachments||[]).map(a => a.hash || a.name || '').join(',')].join('|');
+      if(seen.has(key)) return false;
+      seen.add(key);
+      return true;
     });
     renderMessages();
   }catch(e){
@@ -158,7 +165,13 @@ function attHtml(a, mine){
 function renderMessages(){
   const box = $('msgs'); if(!box) return;
   if(!state.social.sel){ box.innerHTML = `<div class="empty">${t('social.chat.pick')}</div>`; return; }
-  const msgs = state.social.messages;
+  const seen = new Set();
+  const msgs = (state.social.messages || []).filter(m => {
+    const key = [m.from || '', m.ts_ms || 0, m.text || '', (m.attachments||[]).map(a => a.hash || a.name || '').join(',')].join('|');
+    if(seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
   const ttl = state.social.ttl || 0;
   box.innerHTML = msgs.length ? msgs.map(m => {
     const exp = ttl > 0 ? ((m.received_ms || m.ts_ms) + ttl * 1000) : 0;
@@ -298,10 +311,15 @@ window.sendText = async () => {
   const sel = state.social.sel;
   if(!sel){ toast(t('social.pickChannelFirst'),'err'); return; }
   if(state.social.pending.length){ await sendPendingFiles(); return; }
-  const text = $('msg-text').value.trim();
+  if(state.social._sending) return;            // 防止回车连按 / 双击「发送」重复提交
+  const input = $('msg-text');
+  const text = input.value.trim();
   if(!text){ return; }
-  try{ await call('social','send', sel, text); $('msg-text').value=''; await loadMessages(); }
-  catch(e){ toast(e.message,'err'); }
+  state.social._sending = true;
+  input.value = '';                             // 立即清空输入框：即使连按回车第二次也读不到同一段文本
+  try{ await call('social','send', sel, text); await loadMessages(); }
+  catch(e){ if(!input.value) input.value = text; toast(e.message,'err'); }
+  finally{ state.social._sending = false; }
 };
 
 /* ---- 附件：＋ 选择 / 拖放 / 粘贴 → 流式上传到本机控制台 → social send-file ---- */
@@ -393,6 +411,8 @@ function uploadFileChunked(file, channel, caption, onProgress){
 async function sendPendingFiles(){
   const sel = state.social.sel;
   if(!sel){ toast(t('social.pickChannelFirst'),'err'); return; }
+  if(state.social._sendingFiles) return;        // 上传中重复点击/回车不会重复发送同一批文件
+  state.social._sendingFiles = true;
   const list = state.social.pending.slice();
   const text = $('msg-text').value.trim();
   const input = $('msg-text');
@@ -411,6 +431,7 @@ async function sendPendingFiles(){
   state.social.pending = [];
   if(done && text) input.value = '';
   renderAttachList();
+  state.social._sendingFiles = false;
   if(done) toast(t('social.sentFiles',{n:done}), 'ok');
   await loadMessages();
 }

@@ -343,6 +343,18 @@ pub fn matches_rules(rules: &[String], name: &str, nick: &str, desc: &str) -> bo
     rules.iter().map(|r| r.trim().to_lowercase()).filter(|r| !r.is_empty()).any(|r| hay.contains(&r))
 }
 
+/// 判断同一频道里是否已有同一条消息（发送者 + 发送时间戳 + 文本）。
+/// 用于 gossip 重传/多路径投递以及本机回环回显时去重，避免同一条消息被重复记账。
+pub fn is_duplicate_message(list: &[Message], from: &str, ts_ms: u64, text: &str) -> bool {
+    list.iter().any(|m| m.from == from && m.ts_ms == ts_ms && m.text == text)
+}
+
+/// 去重消息列表（保留首次出现的顺序），用于加载历史数据时清理旧的重复条目。
+pub fn dedup_messages(list: &mut Vec<Message>) {
+    let mut seen: std::collections::HashSet<(String, u64, String)> = std::collections::HashSet::new();
+    list.retain(|m| seen.insert((m.from.clone(), m.ts_ms, m.text.clone())));
+}
+
 /// 把消息列表裁剪到上限（保留最新）。
 pub fn trim_messages(v: &mut Vec<Message>) {
     if v.len() > MAX_MESSAGES_PER_CHANNEL {
@@ -444,6 +456,10 @@ impl SocialPlugin {
     fn push_message(&mut self, channel: &str, mut msg: Message) {
         if msg.received_ms == 0 {
             msg.received_ms = self.host.now_ms();
+        }
+        // 幂等：同一 (from, ts_ms, text) 只保留一条（本机回显、gossip 重传、双击发送等都不会重复入列）
+        if is_duplicate_message(self.messages.get(channel).map(|v| v.as_slice()).unwrap_or(&[]), &msg.from, msg.ts_ms, &msg.text) {
+            return;
         }
         let list = self.messages.entry(channel.to_string()).or_default();
         list.push(msg);
@@ -1303,6 +1319,10 @@ impl SocialPlugin {
                 cx.effect(eff_notify("social/members", json!({"channel": ch.name, "left": from})));
             }
             Some("msg") => {
+                // 自己发出的广播被 gossip 回环/重传回来时直接忽略：本地已在 cmd_send 记账
+                if from.is_empty() || from == self.node_id() {
+                    return;
+                }
                 // 频道校验：公开频道必须携带正确频道名；匿名频道不携带
                 let wire_ch = data.get("ch").and_then(Value::as_str).unwrap_or("");
                 if !ch.anon && wire_ch != ch.name {
@@ -1354,6 +1374,10 @@ impl SocialPlugin {
                     atts.push(a);
                 }
                 let msg_ts = data.get("ts").and_then(Value::as_u64).unwrap_or(now);
+                // gossip 可能经多条路径重复投递同一条消息：已存在则不再下载附件、不再入列、不再通知
+                if is_duplicate_message(self.messages.get(&ch.name).map(|v| v.as_slice()).unwrap_or(&[]), from, msg_ts, &text) {
+                    return;
+                }
                 let msg = Message { ts_ms: msg_ts, from: from.to_string(), nickname: nick.clone(), mine: false, text: text.clone(), attachments: atts.clone(), received_ms: 0 };
                 self.push_message(&ch.name, msg);
                 cx.effect(eff_notify(
@@ -1549,7 +1573,10 @@ impl Plugin for SocialPlugin {
             host.kv_set("profile", &json!(profile));
         }
         let channels: Vec<Channel> = serde_json::from_value(host.kv_get("channels")).unwrap_or_default();
-        let messages: BTreeMap<String, Vec<Message>> = serde_json::from_value(host.kv_get("messages")).unwrap_or_default();
+        let mut messages: BTreeMap<String, Vec<Message>> = serde_json::from_value(host.kv_get("messages")).unwrap_or_default();
+        for list in messages.values_mut() {
+            dedup_messages(list);
+        }
         let discovery_topic = host.topic(DOMAIN_DISCOVER, &[]);
         // 恢复持久化的公开频道缓存（优质节点重启后仍可向新节点推送）
         let mut discovered: BTreeMap<String, DiscoveredChannel> = BTreeMap::new();
@@ -1770,6 +1797,16 @@ mod tests {
         for bad in ["-5", "86401", "abc", "", "1.5"] {
             assert!(parse_auto_delete(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn dedups_duplicate_messages() {
+        let mk = |from: &str, ts: u64, text: &str| Message { ts_ms: ts, from: from.into(), nickname: "n".into(), mine: false, text: text.into(), attachments: vec![], received_ms: 0 };
+        let mut v = vec![mk("a", 1000, "hi"), mk("b", 1000, "hi"), mk("a", 1000, "hi"), mk("a", 1001, "hi"), mk("a", 1000, "yo")];
+        dedup_messages(&mut v);
+        assert_eq!(v.len(), 4);
+        assert!(is_duplicate_message(&v, "a", 1000, "hi"));
+        assert!(!is_duplicate_message(&v, "a", 1000, "other"));
     }
 
     #[test]
