@@ -16,6 +16,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use stardust_sdk::*;
+use notify::Watcher;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const DOMAIN_SYNC_FOLDER: &str = "stardust.sync.folder.v1";
@@ -486,6 +487,10 @@ pub struct SyncPlugin {
     block_wait: BTreeMap<String, BlockWait>,
     /// 块级增量：进行中的块下载（key = folder|rel|hash）
     block_downloads: BTreeMap<String, BlockDownload>,
+    /// 原生文件系统事件监听（macOS FSEvents / Linux inotify / Windows ReadDirectoryChangesW），key = folder id
+    watchers: BTreeMap<String, notify::RecommendedWatcher>,
+    /// 被原生 watcher 标记为有变化的目录
+    dirty: std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 fn fnv1a(s: &str) -> u64 {
@@ -537,6 +542,35 @@ impl SyncPlugin {
     // -----------------------------------------------------------------------
     // 命令
     // -----------------------------------------------------------------------
+
+    /// 为同步目录安装/重建原生文件系统事件 watcher（回调只做轻量标记，实际扫描在 tick 中执行）。
+    fn ensure_watcher(&mut self, f: &Folder) {
+        self.watchers.remove(&f.id);
+        if !f.enabled {
+            return;
+        }
+        let dirty = self.dirty.clone();
+        let id = f.id.clone();
+        let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if res.is_ok() {
+                if let Ok(mut d) = dirty.lock() {
+                    d.insert(id.clone());
+                }
+            }
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                self.host.log("warn", &format!("[sync] 原生 watcher 创建失败 {}: {e}", f.id));
+                return;
+            }
+        };
+        if let Err(e) = watcher.watch(std::path::Path::new(&f.path), notify::RecursiveMode::Recursive) {
+            self.host.log("warn", &format!("[sync] 原生 watcher 监听失败 {} ({}): {e}", f.id, f.path));
+            return;
+        }
+        self.watchers.insert(f.id.clone(), watcher);
+        self.host.log("info", &format!("[sync] 已启用原生文件系统事件监听: {} ({})", f.id, f.path));
+    }
 
     fn cmd_add(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         let mut path: Option<String> = None;
@@ -594,8 +628,9 @@ impl SyncPlugin {
         }
         let topic = self.derive_topic(&id, &secret);
         let f = Folder { id: id.clone(), path: path_str.clone(), topic: topic.clone(), enabled: !disabled, ignore, added_ms: self.host.now_ms(), last_scan_ms: 0, last_broadcast_ms: 0, peers: BTreeMap::new() };
-        self.folders.push(f);
+        self.folders.push(f.clone());
         self.save_folders();
+        self.ensure_watcher(&f);
         self.indexes.entry(id.clone()).or_default();
         if !disabled {
             cx.effect(eff_gossip_join(&topic));
@@ -617,6 +652,7 @@ impl SyncPlugin {
             return Err(format!("未找到同步目录 {id}"));
         };
         let f = self.folders.remove(pos);
+        self.watchers.remove(id);
         cx.effect(eff_gossip_leave(&f.topic));
         self.save_folders();
         self.indexes.remove(id);
@@ -1246,6 +1282,18 @@ impl SyncPlugin {
     fn tick(&mut self, cx: &mut Ctx) {
         self.tick += 1;
         let now = self.host.now_ms();
+        // 原生事件驱动：FSEvents/inotify/ReadDirectoryChangesW 标记的目录立即扫描（不再等轮询周期）
+        let dirty_ids: Vec<String> = {
+            let mut d = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *d).into_iter().collect()
+        };
+        for id in dirty_ids {
+            let enabled = self.folders.iter().any(|f| f.id == id && f.enabled);
+            if !enabled { continue; }
+            if let Err(e) = self.scan_and_broadcast(&id, cx, false) {
+                self.host.log("warn", &format!("[sync] 原生事件触发扫描 {id} 失败: {e}"));
+            }
+        }
         // 块级增量：等待清单超时回退整文件 blob；未完成块请求定时重发
         let wait_keys: Vec<String> = self.block_wait.keys().cloned().collect();
         for key in wait_keys {
@@ -1400,6 +1448,8 @@ impl Plugin for SyncPlugin {
             pending_downloads: BTreeMap::new(),
             block_wait: BTreeMap::new(),
             block_downloads: BTreeMap::new(),
+            watchers: BTreeMap::new(),
+            dirty: std::sync::Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             retry_downloads: Vec::new(),
             pending_uploads: BTreeMap::new(),
             upload_done: BTreeSet::new(),
@@ -1457,6 +1507,7 @@ impl Plugin for SyncPlugin {
                 continue;
             }
             cx.effect(eff_gossip_join(&f.topic));
+            self.ensure_watcher(&f);
             // 启动即扫描比对一次，有变更则上传并广播
             let _ = self.scan_and_broadcast(&f.id, cx, true);
         }
@@ -1479,6 +1530,7 @@ impl Plugin for SyncPlugin {
     }
 
     fn on_stop(&mut self, _cx: &mut Ctx) {
+        self.watchers.clear();
         for f in &self.folders {
             self.save_index(&f.id);
         }

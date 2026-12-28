@@ -624,3 +624,12 @@ docker network create --subnet 10.10.3.0/24 vlan30
 - sync 落地块级增量传输（256KB 块、缺失块按需拉取、块缓存与原子组装）与冲突可视化。
 - assist 落地文件传输（上传/列表/下载，限制大小并防止路径穿越）。
 - 仍未完成：优质节点加密信箱、TCP/KCP/ICMP/WSS 数据承载、WebRTC/H.264、原生 FSEvents/inotify watcher。
+
+
+---
+
+## 12. v8 增量（2026-12-28）
+
+- 文件大小默认上限改为磁盘空闲空间 2/3（可改百分比或固定值）。
+- 新增 carrier 原语：TCP/WSS/KCP 真实字节承载与 ICMP 小载荷；新增加密信箱加解密与本地存储；sync 接入 FSEvents/inotify；assist 增加 H.264 流。
+- 下一轮优先：carrier 接入 tunnel 自动回退、信箱 gossip 复制、WebRTC 信令/MSE 播放。

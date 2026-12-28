@@ -16,12 +16,14 @@
 //! - [`runtime`]：守护进程装配
 //! - [`util`]：时间、随机数等小工具
 
+pub mod carrier;
 pub mod config;
 pub mod covenant;
 pub mod discovery;
 pub mod effects;
 pub mod gossip_hub;
 pub mod identity;
+pub mod mailbox;
 pub mod ipc;
 pub mod plugins;
 pub mod plugin_update;

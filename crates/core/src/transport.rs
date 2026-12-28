@@ -50,9 +50,10 @@ pub fn builtin_protocols() -> Vec<ProtocolInfo> {
     vec![
         ProtocolInfo { id: "quic_direct", transport: "udp/quic", implemented: true, description: "iroh QUIC 直连 IPv4/IPv6，延迟最低，优先" },
         ProtocolInfo { id: "quic_relay", transport: "udp/quic+relay", implemented: true, description: "iroh QUIC 经 relay 加密转发，NAT/防火墙兜底" },
-        ProtocolInfo { id: "tcp", transport: "tcp", implemented: false, description: "预留：QUIC/UDP 被阻断时的 TCP 直连/中继回退" },
-        ProtocolInfo { id: "kcp", transport: "udp/kcp", implemented: false, description: "预留：弱网高丢包下的 KCP 低延迟重传" },
-        ProtocolInfo { id: "icmp", transport: "icmp", implemented: false, description: "预留：仅允许 ICMP 的极端受限网络回退" },
+        ProtocolInfo { id: "tcp", transport: "tcp", implemented: true, description: "TCP 认证帧数据承载：双向挑战握手 + 每帧 keyed-BLAKE3 MAC 与流混淆（carrier 模块）" },
+        ProtocolInfo { id: "wss", transport: "tcp/tls/websocket", implemented: true, description: "WebSocket/WSS 二进制帧数据承载（Rustls TLS + RFC6455 掩码帧，carrier 模块）" },
+        ProtocolInfo { id: "kcp", transport: "udp/kcp", implemented: true, description: "KCP 风格可靠 UDP：会话/seq/ACK/超时重传（carrier 模块）" },
+        ProtocolInfo { id: "icmp", transport: "icmp", implemented: true, description: "ICMP Echo 载荷小报文（ping -p，1~16 字节，仅控制/唤醒）" },
     ]
 }
 
@@ -389,9 +390,10 @@ mod tests {
         let ps = builtin_protocols();
         assert!(ps.iter().any(|p| p.id == "quic_direct" && p.implemented));
         assert!(ps.iter().any(|p| p.id == "quic_relay" && p.implemented));
-        assert!(ps.iter().any(|p| p.id == "tcp" && !p.implemented));
-        assert!(ps.iter().any(|p| p.id == "kcp" && !p.implemented));
-        assert!(ps.iter().any(|p| p.id == "icmp" && !p.implemented));
+        assert!(ps.iter().any(|p| p.id == "tcp" && p.implemented));
+        assert!(ps.iter().any(|p| p.id == "kcp" && p.implemented));
+        assert!(ps.iter().any(|p| p.id == "wss" && p.implemented));
+        assert!(ps.iter().any(|p| p.id == "icmp" && p.implemented));
     }
 
     #[test]

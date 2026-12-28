@@ -4,7 +4,8 @@
 
 由 assist 子模块在本机随机端口启动，只监听 127.0.0.1：
 - GET /              浏览器查看器（全屏画面 + 鼠标/键盘操作）
-- GET /stream        MJPEG 实时画面流
+- GET /stream        MJPEG 实时画面流（兼容）
+- GET /h264          H.264 低带宽画面流（ffmpeg ultrafast/zerolatency，fragmented MP4）
 - POST /input        注入鼠标/键盘事件
 - GET /clipboard     读取被协助机器剪贴板文本（仅经加密 P2P 会话访问）
 - POST /clipboard    写入被协助机器剪贴板文本
@@ -33,7 +34,25 @@ SYS = platform.system()
 LOCK = threading.Lock()
 LAST_FRAME = {"jpeg": b"", "w": 0, "h": 0, "ts": 0.0}
 XFER_DIR = os.environ.get("STARDUST_ASSIST_DIR") or os.path.join(os.path.expanduser("~"), "Downloads", "StardustAssist")
-MAX_XFER_BYTES = 1024 * 1024 * 1024
+# 文件大小默认上限：当前磁盘空闲空间的 2/3；可用 STARDUST_ASSIST_MAX_BYTES 或 STARDUST_ASSIST_DISK_PERCENT 修改。
+XFER_DISK_PERCENT = int(os.environ.get("STARDUST_ASSIST_DISK_PERCENT", "66") or "66")
+
+
+def max_xfer_bytes():
+    env = os.environ.get("STARDUST_ASSIST_MAX_BYTES", "").strip()
+    if env:
+        try:
+            v = int(env)
+            if v > 0:
+                return v
+        except Exception:
+            pass
+    try:
+        free = shutil.disk_usage(xfer_dir()).free
+        pct = max(1, min(100, XFER_DISK_PERCENT))
+        return max(1, free * pct // 100)
+    except Exception:
+        return 8 * 1024 * 1024 * 1024
 
 
 def xfer_dir():
@@ -72,7 +91,8 @@ a{color:#8ea8ff}
 .hint{color:#8b96b0;font-size:12px}
 </style></head><body>
 <header><b>星尘之网 · 远程协助</b><span class="dot" id="dot"></span><span class="hint" id="state">正在连接画面…</span><span style="margin-left:auto" class="hint">左键点击 / 双击 / 右键；下方输入框发送键盘文字</span></header>
-<div id="stage"><img id="screen" alt="" draggable="false"><div id="msg">等待对方画面…</div></div>
+<div id="stage"><img id="screen" alt="" draggable="false"><video id="screen-v" autoplay muted playsinline style="display:none;max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;user-select:none"></video><div id="msg">等待对方画面…</div></div>
+<div id="kb"><span class="hint">画面：</span><button onclick="useMjpeg()">MJPEG（兼容）</button><button onclick="useH264()">H.264（低带宽）</button><span class="hint" id="codec">MJPEG</span></div>
 <div id="kb"><span class="hint">键盘输入：</span><input id="text" placeholder="输入文字后回车发送到对方系统"><button onclick="sendText()">发送</button><button onclick="sendSpecial('enter')">回车</button><button onclick="sendSpecial('esc')">Esc</button></div>
 <div id="kb" style="border-top:none"><span class="hint">剪贴板：</span><input id="clip" placeholder="读取/发送文本到对方剪贴板"><button onclick="getClip()">读取对方</button><button onclick="setClip()">发送到对方</button></div>
 <div id="kb" style="border-top:none"><span class="hint">文件传输：</span><input id="file" type="file" style="flex:0 1 260px"><button onclick="sendFile()">发送到对方</button><select id="remoteFiles" style="flex:1;min-width:80px"><option value="">对方文件（点击刷新）</option></select><button onclick="listFiles()">刷新</button><button onclick="getFile()">下载所选</button></div>
@@ -81,13 +101,18 @@ const img=document.getElementById('screen');
 const dot=document.getElementById('dot'), st=document.getElementById('state'), msg=document.getElementById('msg');
 img.onload=()=>{ msg.style.display='none'; dot.classList.add('ok'); st.textContent='实时画面已连接（鼠标点击可操作对方桌面）'; };
 img.onerror=()=>{ st.textContent='画面流重连中…'; };
+const vid=document.getElementById('screen-v'), codecEl=document.getElementById('codec');
 img.src='/stream?ts='+Date.now();
+function useH264(){ img.style.display='none'; vid.style.display=''; vid.dataset.on='1'; codecEl.textContent='H.264'; vid.src='/h264?ts='+Date.now(); vid.onloadeddata=()=>{ msg.style.display='none'; dot.classList.add('ok'); st.textContent='H.264 实时画面已连接'; }; }
+function useMjpeg(){ vid.dataset.on=''; vid.style.display='none'; img.style.display=''; codecEl.textContent='MJPEG'; img.src='/stream?ts='+Date.now(); }
 function send(ev){ return fetch('/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(ev)}).catch(()=>{}); }
-function norm(e){ const r=img.getBoundingClientRect(); return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}; }
-img.addEventListener('click',e=>{ const p=norm(e); send({type:'click',x:p.x,y:p.y,button:e.button,count:1}); });
-img.addEventListener('dblclick',e=>{ const p=norm(e); send({type:'click',x:p.x,y:p.y,button:0,count:2}); });
-img.addEventListener('contextmenu',e=>{ e.preventDefault(); const p=norm(e); send({type:'click',x:p.x,y:p.y,button:2,count:1}); });
-let mv=0; img.addEventListener('mousemove',e=>{ const now=Date.now(); if(now-mv<120) return; mv=now; const p=norm(e); send({type:'move',x:p.x,y:p.y}); });
+function norm(e){ const el=(vid.dataset.on==='1')?vid:img; const r=el.getBoundingClientRect(); return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}; }
+for(const el of [img,vid]){
+el.addEventListener('click',e=>{ const p=norm(e); send({type:'click',x:p.x,y:p.y,button:e.button,count:1}); });
+el.addEventListener('dblclick',e=>{ const p=norm(e); send({type:'click',x:p.x,y:p.y,button:0,count:2}); });
+el.addEventListener('contextmenu',e=>{ e.preventDefault(); const p=norm(e); send({type:'click',x:p.x,y:p.y,button:2,count:1}); });
+let mv=0; el.addEventListener('mousemove',e=>{ const now=Date.now(); if(now-mv<120) return; mv=now; const p=norm(e); send({type:'move',x:p.x,y:p.y}); });
+}
 function sendText(){ const el=document.getElementById('text'); const v=el.value; if(!v) return; send({type:'type',text:v}); el.value=''; }
 function sendSpecial(k){ send({type:'key',key:k}); }
 async function getClip(){ try{ const r=await fetch('/clipboard').then(x=>x.json()); if(r.ok){ document.getElementById('clip').value=r.text||''; try{ await navigator.clipboard.writeText(r.text||''); }catch(e){} st.textContent='已读取对方剪贴板（并尝试写入本地剪贴板）'; }else st.textContent='读取失败: '+(r.error||''); }catch(e){ st.textContent='读取失败'; } }
@@ -355,6 +380,71 @@ def set_clipboard(text):
         return False, str(e)
 
 
+
+def h264_stream(handler, max_w, fps):
+    """用 ffmpeg 把抓屏 JPEG 管道的画面实时编码为 H.264 fragmented MP4 输出。无 ffmpeg 返回 False。"""
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return False
+    fps = max(1.0, min(15.0, float(fps)))
+    handler.send_response(200)
+    handler.send_header("Content-Type", "video/mp4")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    cmd = [ff, "-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-probesize", "32", "-analyzeduration", "0", "-fflags", "nobuffer", "-i", "-",
+           "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+           "-g", str(max(1, int(fps * 2))), "-b:v", "1200k", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", "-f", "mp4", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stop = threading.Event()
+
+    def feeder():
+        try:
+            while not stop.is_set():
+                data, _, _ = grab_frame(max_w)
+                if data:
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+                time.sleep(max(0.0, 1.0 / fps))
+        except Exception as e:
+            try:
+                sys.stderr.write("[assist h264 feeder] %r\n" % (e,))
+            except Exception:
+                pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    def err_reader():
+        try:
+            for line in proc.stderr:
+                sys.stderr.write("[assist h264 ffmpeg] " + line.decode("utf-8", "replace"))
+        except Exception:
+            pass
+
+    threading.Thread(target=err_reader, daemon=True).start()
+    t = threading.Thread(target=feeder, daemon=True)
+    t.start()
+    try:
+        while True:
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            handler.wfile.write(chunk)
+            handler.wfile.flush()
+    except Exception:
+        pass
+    finally:
+        stop.set()
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    return True
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -401,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 files.sort(key=lambda x: x["name"])
-                self._send(200, "application/json", json.dumps({"ok": True, "dir": xfer_dir(), "files": files}).encode("utf-8"))
+                self._send(200, "application/json", json.dumps({"ok": True, "dir": xfer_dir(), "files": files, "max_bytes": max_xfer_bytes()}).encode("utf-8"))
                 return
             safe = safe_xfer_name(name)
             fp = os.path.join(xfer_dir(), safe) if safe else None
@@ -430,6 +520,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/":
             self._send(200, "text/html; charset=utf-8", VIEWER_HTML.encode("utf-8"))
+            return
+        if path == "/h264":
+            qs = {}
+            if "?" in self.path:
+                for kv in self.path.split("?", 1)[1].split("&"):
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        qs[k] = v
+            try:
+                max_w = int(qs.get("max", CFG.get("max_width", 0)) or 0)
+                fps = float(qs.get("fps", CFG.get("fps", 8)) or 8)
+            except Exception:
+                max_w, fps = 0, 8.0
+            if not h264_stream(self, max_w, fps):
+                self._send(503, "application/json", b'{"ok":false,"error":"ffmpeg/libx264 unavailable"}')
             return
         if path == "/stream":
             # 可选参数：?max=1280 限制画面宽度（降低精度/带宽）；?fps=8 限制帧率。
@@ -490,8 +595,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 n = int(self.headers.get("Content-Length", "0") or 0)
-                if n < 0 or n > MAX_XFER_BYTES:
-                    raise ValueError("file too large")
+                if n < 0 or n > max_xfer_bytes():
+                    raise ValueError("file too large (limit %d bytes, set STARDUST_ASSIST_MAX_BYTES to change)" % max_xfer_bytes())
                 tmp = os.path.join(xfer_dir(), ".upload-" + __import__("secrets").token_hex(8) + ".part")
                 got = 0
                 with open(tmp, "wb") as out:

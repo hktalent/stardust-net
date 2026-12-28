@@ -29,7 +29,17 @@ pub struct Limits {
     /// 每分钟每个对等节点最多应用流打开数。
     #[serde(default = "default_max_stream_opens_per_min")]
     pub max_stream_opens_per_min: u32,
+    /// 文件大小默认上限自动取数据目录磁盘空闲空间的 `file_limit_percent`%（默认 2/3）。
+    /// 设为 false 后严格使用上面三项手工上限。
+    #[serde(default = "default_auto_file_limit")]
+    pub auto_file_limit: bool,
+    /// 自动上限占空闲空间的百分比，默认 66（即 2/3），范围 1~100。
+    #[serde(default = "default_file_limit_percent")]
+    pub file_limit_percent: u8,
 }
+
+fn default_auto_file_limit() -> bool { true }
+fn default_file_limit_percent() -> u8 { 66 }
 
 fn default_max_blob_bytes() -> u64 { 8 * 1024 * 1024 * 1024 }
 fn default_max_gossip_bytes() -> usize { 1024 * 1024 }
@@ -47,7 +57,27 @@ impl Default for Limits {
             max_attachment_bytes: 2 * 1024 * 1024 * 1024,
             max_sync_file_bytes: 8 * 1024 * 1024 * 1024,
             max_stream_opens_per_min: 240,
+            auto_file_limit: true,
+            file_limit_percent: 66,
         }
+    }
+}
+
+impl Limits {
+    /// 把自动文件上限应用到 `max_blob_bytes/max_attachment_bytes/max_sync_file_bytes`。
+    /// 可用空闲空间为 0（无法获取）时保留手工值。
+    pub fn effective(mut self, data_root: &std::path::Path) -> Self {
+        if self.auto_file_limit {
+            let (free, _) = crate::quality::disk_space(data_root);
+            if free > 0 {
+                let pct = (self.file_limit_percent.clamp(1, 100)) as u128;
+                let lim = ((free as u128) * pct / 100).max(1) as u64;
+                self.max_blob_bytes = lim;
+                self.max_attachment_bytes = lim;
+                self.max_sync_file_bytes = lim;
+            }
+        }
+        self
     }
 }
 
@@ -199,6 +229,7 @@ pub struct PolicyEngine {
     trust: Mutex<HashMap<String, TrustRecord>>,
     policy_path: PathBuf,
     trust_path: PathBuf,
+    data_root: PathBuf,
 }
 
 fn now_ms() -> u64 {
@@ -218,15 +249,17 @@ impl PolicyEngine {
             let _ = policy.save(&policy_path);
         }
         let trust: HashMap<String, TrustRecord> = load_json(&trust_path);
-        PolicyEngine { policy: Mutex::new(policy), trust: Mutex::new(trust), policy_path, trust_path }
+        PolicyEngine { policy: Mutex::new(policy), trust: Mutex::new(trust), policy_path, trust_path, data_root: paths.root.clone() }
     }
 
     pub fn snapshot(&self) -> Policy {
-        self.policy.lock().unwrap().clone()
+        let mut p = self.policy.lock().unwrap().clone();
+        p.limits = p.limits.effective(&self.data_root);
+        p
     }
 
     pub fn limits(&self) -> Limits {
-        self.policy.lock().unwrap().limits.clone()
+        self.policy.lock().unwrap().limits.clone().effective(&self.data_root)
     }
 
     /// 当前信任分（含人工覆盖与初始值）。

@@ -655,6 +655,16 @@ impl RuntimeHandle {
                                 next.limits.max_stream_opens_per_min = v as u32;
                             }
                         }
+                        if let Some(v) = l.get("auto_file_limit").and_then(Value::as_bool) {
+                            next.limits.auto_file_limit = v;
+                        }
+                        if let Some(v) = l.get("file_limit_percent").and_then(Value::as_u64) {
+                            if v == 0 || v > 100 {
+                                err = Some("limits.file_limit_percent 需在 1~100 之间".into());
+                            } else {
+                                next.limits.file_limit_percent = v as u8;
+                            }
+                        }
                         if next.limits.max_streams_per_peer > 4096 {
                             err = Some("limits.max_streams_per_peer 过大".into());
                         }

@@ -120,3 +120,13 @@
 - **sync 冲突可视化**：`status` 返回每个目录的 `conflicts[]`（相对路径、大小、mtime），新增 `sync conflicts [id]` 命令；UI 展示冲突副本数量与路径。
 - **assist 文件传输**：helper 新增 `GET /file`（列出/下载）与 `POST /file?name=`（流式上传到 `STARDUST_ASSIST_DIR` 或 `~/Downloads/StardustAssist`，1GiB 上限、路径强制 basename、临时文件原子改名）；查看器新增文件选择、发送、刷新、下载按钮。
 - 仍 ❌ 未实现：优质节点加密信箱、TCP/KCP/ICMP/WSS 数据承载、assist WebRTC/H.264、FSEvents/inotify 原生事件 watcher（当前仍是 4 秒轮询扫描）。
+
+
+## 10. v8 增量（2026-12-28）
+
+- **文件大小默认上限**：`policy.limits` 新增 `auto_file_limit`（默认 true）与 `file_limit_percent`（默认 66），有效上限实时取数据目录磁盘空闲空间 × 66%（`max_blob_bytes / max_attachment_bytes / max_sync_file_bytes`）；可改为 false + 手工值。assist helper 同步采用“空闲空间 2/3”，支持 `STARDUST_ASSIST_MAX_BYTES`、`STARDUST_ASSIST_DISK_PERCENT` 覆盖。
+- **真实数据承载原语（`crates/core/src/carrier.rs`）**：TCP 认证帧（双向挑战握手 + keyed-BLAKE3 MAC + 流混淆）、WebSocket/WSS 二进制帧（Rustls TLS + RFC6455）、KCP 风格可靠 UDP（seq/ACK/重传）、ICMP Echo 载荷（`ping -p`，1~16 字节小报文）。TCP 与 KCP 通道有回环/错误密钥测试。
+- **优质节点加密信箱（`crates/core/src/mailbox.rs`）**：Ed25519 节点 ID → X25519 临时密钥 → AES-256-GCM 信封；含本地 JSON 信箱、去重与每收件人配额；测试覆盖加解密、非收件人失败、密文篡改拒绝、配额淘汰。
+- **sync 原生 watcher**：引入 `notify`，macOS FSEvents / Linux inotify / Windows ReadDirectoryChangesW 事件驱动扫描。
+- **assist H.264**：helper 新增 `/h264`（ffmpeg image2pipe → libx264 ultrafast+zerolatency → fragmented MP4），查看器支持 MJPEG/H.264 切换。
+- 仍待完成：把 carrier 原语接入 tunnel 主桥接自动回退与地址交换；信箱 gossip 推送/拉取到优质节点；assist WebRTC 信令与浏览器播放器；H.264 流在浏览器端用 MSE 播放。
