@@ -265,3 +265,9 @@ stardust --data-dir /tmp/sd-demo web --listen 127.0.0.1:9471 --no-open --token <
 | 编号 | 缺陷 | 根因 | 修复 | 验证 |
 | --- | --- | --- | --- | --- |
 | o01 | 发送的消息在聊天框中多次出现 | （1）`handle_channel_gossip` 没有忽略 `from == 本节点` 的回环消息，也没有幂等去重，gossip 回显/重传/多路径投递会被当成新消息重复入列；（2）`sendText` 在 `social send` 返回后才清空输入框，快速连按回车或双击「发送」会把同一段文本发送两次 | `plugins/social/src/lib.rs`：gossip `msg` 分支忽略 `from == self.node_id()`；下载附件/入列前用 `is_duplicate_message(from, ts_ms, text)` 判重；`push_message` 幂等；加载历史时用 `dedup_messages` 清理旧重复条目。`plugins/social/ui/ui.js`：`_sending` / `_sendingFiles` 在途锁 + 发送前立即清空输入框（失败恢复）；`loadMessages` 与 `renderMessages` 按 `from|ts_ms|text|附件哈希` 去重兜底 | `cargo test --release -p stardust-plugin-social`：8 项全过（含新增 `dedups_duplicate_messages`）。无头 Chromium 端到端（临时节点、关闭 TTL）：同一文本连按两次回车 + 另一文本连续 3 次 `sendText()` → `social recv` total **2**，两种文本各 1 条，DOM 仅 **2** 个气泡；向 `kv/social.json` 注入 3 条重复历史消息后重启守护进程，`social recv` total **1** ✅ |
+
+## 对等节点 / 节点票据输入说明（第十轮）
+
+| 编号 | 需求 | 实现 | 验证 |
+| --- | --- | --- | --- |
+| p01 | 「对等节点 / 添加对等节点」等输入处缺少详细说明：到底通过什么子模块、什么菜单、什么方式获得票据 | `web_ui.html`（中英 i18n）：节点票据卡片增加说明——票据是什么、从哪获得（本卡片「复制」、终端 `stardust status` / `stardust status --json` 的 `ticket` 字段）、属于主程序 core 自带（仪表盘菜单，无需任何子模块）。对等节点卡片增加步骤说明：对方 仪表盘 → 节点票据 → 复制（或终端 `stardust status`）→ 粘贴点「添加对等节点」；建议双方互加；命令行等价 `stardust peer add "<票据>"`、`stardust peer list`；仅启用 relay 时可只填节点 ID，局域网/`--no-relay` 必须完整票据；互认后 social/tunnel/sync/dedup/rcm/mplay 与升级全部复用该连接。节点参数页为引导节点列表、自动加载子程序增加提示；同步更新输入框占位符与空状态文案 | 无头 Chromium（`locale=zh-CN`）：节点票据卡片渲染 3 行说明、对等节点卡片渲染 4 行说明与新占位符、节点参数页显示 `cfg.peersHelp` / `cfg.enabledHelp`；调用 `toggleLang()` 切英文后显示对应英文说明；无页面报错 ✅ |

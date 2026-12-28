@@ -175,6 +175,11 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
             <div class="mono" id="node-ticket" style="flex:1;color:#bfc8de">–</div>
             <button class="sm" id="btn-copy-ticket" onclick="copyText(state.status&&state.status.ticket, t('toast.ticketCopied'))">复制</button>
           </div>
+          <div class="hint" style="margin-top:10px;line-height:1.8">
+            <div data-i="dash.ticketHelp1">这是什么：本机在当前网络中的「联系地址」，形如 endpoint…（包含节点 ID 与可直连/打洞地址）。对等节点之间靠它建立首次连接。</div>
+            <div data-i="dash.ticketHelp2">从哪获得：① 就是本卡片，点右侧「复制」发给对方；② 或在本机终端执行 stardust status，复制输出中的「节点票据」一行（脚本可用 stardust status --json 取 ticket 字段）。</div>
+            <div data-i="dash.ticketHelp3">属于哪个模块：这是主程序 core 自带功能（当前菜单：仪表盘 → 节点票据），不需要加载 social / tunnel / sync / dedup / rcm / mplay 等任何子模块；子模块互通后会自动复用这条 P2P 连接。</div>
+          </div>
         </div>
 
         <div class="card" style="margin-bottom:16px">
@@ -185,9 +190,15 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
         <div class="grid g2" style="margin-bottom:16px">
           <div class="card">
             <h3><span data-i="dash.peers">对等节点</span> <span class="sub" data-i="dash.peersSub">添加票据后经 gossip 发现主题互相认识</span></h3>
-            <div class="row" style="margin-bottom:10px">
-              <input type="text" id="peer-ticket" data-i-ph="dash.peerPh" placeholder="粘贴对方的节点票据（endpoint…）或节点 ID" style="flex:1">
+            <div class="row" style="margin-bottom:8px">
+              <input type="text" id="peer-ticket" data-i-ph="dash.peerPh" placeholder="粘贴对方的完整节点票据（以 endpoint… 开头）或节点 ID" style="flex:1">
               <button class="primary" id="btn-add-peer" onclick="addPeer()">添加对等节点</button>
+            </div>
+            <div class="hint" style="margin-bottom:10px;line-height:1.8">
+              <div data-i="dash.peerHelp1">从哪获得对方的票据（主程序 core 功能，无需加载任何子模块）：让对方在自己电脑打开「星尘之网」→ 左侧菜单「仪表盘」→「节点票据」卡片 → 点「复制」，把整串 endpoint… 发给您；或让对方在终端执行 stardust status，复制「节点票据」一行（脚本可用 stardust status --json 取 ticket）。</div>
+              <div data-i="dash.peerHelp2">怎么添加：把对方票据粘贴到上面的输入框 → 点「添加对等节点」；双方都启动时通过 gossip 发现主题互相认识，列表会显示在线状态。也可以让对方把您的票据（上方本机票据卡片）添加为对等节点，双方互加更稳妥。</div>
+              <div data-i="dash.peerHelp3">命令行等价方式：添加 stardust peer add "&lt;对方票据&gt;"；查看 stardust peer list。仅当本机启用公共 relay / 地址发现时才能只填节点 ID；局域网直连或 --no-relay 场景请务必使用完整票据。</div>
+              <div data-i="dash.peerHelp4">互认后自动复用：高匿名社交（social）、本地服务转发（tunnel）、工作成果同步（sync）、重复文件清理（dedup）、子模块按需获取（rcm/mplay 等）以及主程序/子模块升级，都会复用这份对等节点连接，无需在各子模块里重复添加。</div>
             </div>
             <div id="peers-table"></div>
           </div>
@@ -275,8 +286,12 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
             <div class="grid" style="gap:10px">
               <label class="check"><input type="checkbox" id="cfg-relay"><span data-i="cfg.relay">使用公共 relay 与地址发现（N0）</span></label>
               <label class="f"><span data-i="cfg.alpn">ALPN 前缀</span><input type="text" id="cfg-alpn" placeholder="/stardust/1"></label>
-              <label class="f"><span data-i="cfg.peers">引导节点列表（每行一个票据或节点 ID）</span><textarea id="cfg-peers" rows="4"></textarea></label>
-              <label class="f"><span data-i="cfg.enabled">下次启动自动加载的子程序（逗号分隔）</span><input type="text" id="cfg-enabled" placeholder="留空 = 全部按需加载，如 social,rcm"></label>
+              <label class="f"><span data-i="cfg.peers">引导节点列表（每行一个票据或节点 ID）</span><textarea id="cfg-peers" rows="4"></textarea>
+                <span class="hint" data-i="cfg.peersHelp">票据来源与「仪表盘 → 添加对等节点」相同：对方在 仪表盘 → 节点票据 点「复制」，或对方终端执行 stardust status 复制「节点票据」（主程序 core 功能，不需要任何子模块）。每行填一个，保存后用于启动/重连时自动加入这些节点；与「添加对等节点」写入的是同一份对等节点列表。</span>
+              </label>
+              <label class="f"><span data-i="cfg.enabled">下次启动自动加载的子程序（逗号分隔）</span><input type="text" id="cfg-enabled" placeholder="留空 = 全部按需加载，如 social,rcm">
+                <span class="hint" data-i="cfg.enabledHelp">默认留空：只启动主程序，其他子模块在「仪表盘 → 子模块」卡片点「加载」时按需从 sdn / GitHub / 对等节点获取并校验。这里填写的名称会在下次启动自动加载（一般无需手工填写）。</span>
+              </label>
               <div class="row"><button class="primary" onclick="saveConfig()" data-i="cfg.save">保存参数</button><span class="hint" id="cfg-note"></span></div>
             </div>
           </div>
@@ -371,18 +386,25 @@ const I18N = {
   "dash.streams": "转发监听 / 应用流",
   "dash.ticket": "节点票据",
   "dash.ticketSub": "把这串票据发给对方，或让对方在「添加对等节点」中粘贴",
+  "dash.ticketHelp1": "这是什么：本机在当前网络中的「联系地址」，形如 endpoint…（包含节点 ID 与可直连/打洞地址）。对等节点之间靠它建立首次连接。",
+  "dash.ticketHelp2": "从哪获得：① 就是本卡片，点右侧「复制」发给对方；② 或在本机终端执行 stardust status，复制输出中的「节点票据」一行（脚本可用 stardust status --json 取 ticket 字段）。",
+  "dash.ticketHelp3": "属于哪个模块：这是主程序 core 自带功能（当前菜单：仪表盘 → 节点票据），不需要加载 social / tunnel / sync / dedup / rcm / mplay 等任何子模块；子模块互通后会自动复用这条 P2P 连接。",
   "dash.modules": "子模块",
   "dash.modulesSub": "勾选即加载并持久化到 config.json；卸载即退订其所有主题",
   "dash.peers": "对等节点",
   "dash.peersSub": "添加票据后经 gossip 发现主题互相认识",
-  "dash.peerPh": "粘贴对方的节点票据（endpoint…）或节点 ID",
+  "dash.peerPh": "粘贴对方的完整节点票据（以 endpoint… 开头）或节点 ID",
+  "dash.peerHelp1": "从哪获得对方的票据（主程序 core 功能，无需加载任何子模块）：让对方在自己电脑打开「星尘之网」→ 左侧菜单「仪表盘」→「节点票据」卡片 → 点「复制」，把整串 endpoint… 发给您；或让对方在终端执行 stardust status，复制「节点票据」一行（脚本可用 stardust status --json 取 ticket）。",
+  "dash.peerHelp2": "怎么添加：把对方票据粘贴到上面的输入框 → 点「添加对等节点」；双方都启动时通过 gossip 发现主题互相认识，列表会显示在线状态。也可以让对方把您的票据（上方本机票据卡片）添加为对等节点，双方互加更稳妥。",
+  "dash.peerHelp3": "命令行等价方式：添加 stardust peer add \"<对方票据>\"；查看 stardust peer list。仅当本机启用公共 relay / 地址发现时才能只填节点 ID；局域网直连或 --no-relay 场景请务必使用完整票据。",
+  "dash.peerHelp4": "互认后自动复用：高匿名社交（social）、本地服务转发（tunnel）、工作成果同步（sync）、重复文件清理（dedup）、子模块按需获取（rcm/mplay 等）以及主程序/子模块升级，都会复用这份对等节点连接，无需在各子模块里重复添加。",
   "dash.addPeer": "添加对等节点",
   "peers.node": "节点",
   "peers.status": "状态",
   "peers.seen": "最近活跃",
   "peers.online": "在线",
   "peers.offline": "离线",
-  "peers.empty": "尚无对等节点。把本节点票据发给对方，或在上面粘贴对方的票据。",
+  "peers.empty": "尚无对等节点。把上方「节点票据」发给对方，或按上面说明取得对方票据后粘贴到输入框添加。",
   "ev.title": "实时事件",
   "ev.sub": "来自所有子模块的推送（SSE）",
   "ev.empty": "暂无事件",
@@ -481,7 +503,9 @@ const I18N = {
   "cfg.relay": "使用公共 relay 与地址发现（N0）；关闭后仅直连，需手动 peer add 票据",
   "cfg.alpn": "ALPN 前缀",
   "cfg.peers": "引导节点列表（每行一个票据或节点 ID）",
+  "cfg.peersHelp": "票据来源与「仪表盘 → 添加对等节点」相同：对方在 仪表盘 → 节点票据 点「复制」，或对方终端执行 stardust status 复制「节点票据」（主程序 core 功能，不需要任何子模块）。每行填一个，保存后用于启动/重连时自动加入这些节点；与「添加对等节点」写入的是同一份对等节点列表。",
   "cfg.enabled": "下次启动自动加载的子程序（逗号分隔）",
+  "cfg.enabledHelp": "默认留空：只启动主程序，其他子模块在「仪表盘 → 子模块」卡片点「加载」时按需从 sdn / GitHub / 对等节点获取并校验。这里填写的名称会在下次启动自动加载（一般无需手工填写）。",
   "cfg.save": "保存参数",
   "cfg.runtime": "运行信息",
   "cfg.info.node": "节点 ID",
@@ -580,18 +604,25 @@ const I18N = {
   "dash.streams": "Bridges / open streams",
   "dash.ticket": "Node ticket",
   "dash.ticketSub": "Share this ticket with a peer, or paste theirs under “Add peer”",
+  "dash.ticketHelp1": "What it is: this node's reachable address in the network, like endpoint… (node ID plus direct/relay addresses). Peers use it to establish the first connection.",
+  "dash.ticketHelp2": "Where to get it: (1) this card — click Copy and send it to the peer; (2) or run stardust status in a terminal and copy the “Node ticket” line (scripts can read the ticket field from stardust status --json).",
+  "dash.ticketHelp3": "Which module owns it: a built-in core feature (menu: Dashboard → Node ticket). No submodule (social / tunnel / sync / dedup / rcm / mplay) needs to be loaded; once peers know each other, all submodules reuse this P2P connection.",
   "dash.modules": "Submodules",
   "dash.modulesSub": "Loading persists to config.json; unloading leaves all its topics",
   "dash.peers": "Peers",
   "dash.peersSub": "Peers meet through the gossip discovery topic after adding a ticket",
-  "dash.peerPh": "Paste a peer ticket (endpoint…) or node ID",
+  "dash.peerPh": "Paste the peer's full ticket (starts with endpoint…) or node ID",
+  "dash.peerHelp1": "How to get the peer's ticket (core feature, no submodule needed): on the peer's computer open Stardust Net → sidebar “Dashboard” → “Node ticket” card → Copy, then send you the whole endpoint… string; or the peer runs stardust status and copies the “Node ticket” line (stardust status --json exposes ticket).",
+  "dash.peerHelp2": "How to add: paste the ticket above and click “Add peer”. When both nodes are online they meet through the gossip discovery topic and the table shows online status. You can also ask the peer to add your ticket from the Node ticket card above — adding both ways is the most reliable.",
+  "dash.peerHelp3": "CLI equivalents: stardust peer add \"<ticket>\" to add, stardust peer list to inspect. A bare node ID only works when public relay / address discovery is enabled; on a LAN or with --no-relay always use the full ticket.",
+  "dash.peerHelp4": "Reused automatically: Anonymous Social (social), Service Tunnel (tunnel), Work Sync (sync), Duplicate Cleanup (dedup), on-demand submodule fetch (rcm/mplay, …) and host/submodule upgrades all share this peer connection — no need to add peers again inside each submodule.",
   "dash.addPeer": "Add peer",
   "peers.node": "Node",
   "peers.status": "Status",
   "peers.seen": "Last seen",
   "peers.online": "Online",
   "peers.offline": "Offline",
-  "peers.empty": "No peers yet. Share your ticket or paste a peer's ticket above.",
+  "peers.empty": "No peers yet. Share the Node ticket above, or obtain the peer's ticket as explained above and paste it here.",
   "ev.title": "Live events",
   "ev.sub": "Pushes from all submodules (SSE)",
   "ev.empty": "No events yet",
@@ -690,7 +721,9 @@ const I18N = {
   "cfg.relay": "Use public relay and address discovery (N0); when off, direct connections only and tickets must be added manually",
   "cfg.alpn": "ALPN prefix",
   "cfg.peers": "Bootstrap peers (one ticket or node ID per line)",
+  "cfg.peersHelp": "Tickets come from the same place as Dashboard → Add peer: the peer clicks Copy on Dashboard → Node ticket, or runs stardust status and copies the “Node ticket” line (core feature, no submodule needed). One per line; used to auto-join these nodes at startup/reconnect — the same peer list as “Add peer”.",
   "cfg.enabled": "Submodules auto-loaded on next start (comma separated)",
+  "cfg.enabledHelp": "Leave empty by default: only the host starts, and submodules are fetched and verified on demand (sdn / GitHub / peers) when you click Load on a Dashboard card. Names entered here are auto-loaded on the next start (normally unnecessary).",
   "cfg.save": "Save settings",
   "cfg.runtime": "Runtime info",
   "cfg.info.node": "Node ID",
