@@ -166,11 +166,14 @@ pub struct TransportConfig {
     /// 判定路径“慢”的阈值（毫秒，供诊断/后续调度参考）。
     #[serde(default = "default_slow_ms")]
     pub slow_threshold_ms: u64,
+    /// 周期探测目标（tcp:// tls:// ws:// wss:// icmp://），用于判断网络可用协议与端口。
+    #[serde(default)]
+    pub probe_targets: Vec<String>,
 }
 fn default_race_timeout_ms() -> u64 { 2500 }
 fn default_slow_ms() -> u64 { 800 }
 impl Default for TransportConfig {
-    fn default() -> Self { Self { race_direct_relay: true, race_timeout_ms: default_race_timeout_ms(), slow_threshold_ms: default_slow_ms() } }
+    fn default() -> Self { Self { race_direct_relay: true, race_timeout_ms: default_race_timeout_ms(), slow_threshold_ms: default_slow_ms(), probe_targets: Vec::new() } }
 }
 
 /// 优质节点（Quality Node）与路由相关配置。

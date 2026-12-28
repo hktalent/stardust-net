@@ -158,6 +158,11 @@ enum Cmd {
 enum NetCmd {
     /// 输出网络诊断与建议
     Doctor,
+    /// 端口/协议探测：tcp:// tls:// ws:// wss:// icmp://；不带目标时使用 config.transport.probe_targets
+    Probe {
+        /// 探测目标，例如 tcp://127.0.0.1:443 wss://example.com:443/ws
+        targets: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -357,6 +362,15 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
                     return Ok(1);
                 }
                 let resp = ipc::request(&paths, json!({"id": 1, "cmd": "net_doctor"})).await?;
+                print_output(resp.get("output").unwrap_or(&Value::Null));
+                Ok(0)
+            }
+            NetCmd::Probe { targets } => {
+                if !ipc::daemon_alive(&paths).await {
+                    eprintln!("守护进程未运行（先启动 stardust daemon / beacon 或任意子模块命令）");
+                    return Ok(1);
+                }
+                let resp = ipc::request(&paths, json!({"id": 1, "cmd": "net_probe", "targets": targets})).await?;
                 print_output(resp.get("output").unwrap_or(&Value::Null));
                 Ok(0)
             }

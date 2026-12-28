@@ -6,12 +6,12 @@
 
 | 能力域 | 领先竞品 | 对手已做到而我们不足 | 我们的差异化 | v3 超越策略 |
 | --- | --- | --- | --- | --- |
-| P2P 传输 | Tailscale / ZeroTier / frp / clash 系 | 多协议（TCP/UDP/QUIC/WebSocket/WSS/HTTP/ICMP/KCP）自动回退与成熟打洞 | 无账号、去中心、插件按需分发、业务与传输一体 | 建 `transport` 抽象层；已实现 `quic_direct` / `quic_relay` 并发竞速 + RTT 统计；预留 `tcp/kcp/icmp` 并逐步落地，后续加 `wss/websocket` 伪装与端口探测 |
+| P2P 传输 | Tailscale / ZeroTier / frp / clash 系 | 多协议（TCP/UDP/QUIC/WebSocket/WSS/HTTP/ICMP/KCP）自动回退与成熟打洞 | 无账号、去中心、插件按需分发、业务与传输一体 | 建 `transport` 抽象层；`quic_direct` / `quic_relay` 并发竞速 + RTT 统计 + 慢路径自动降权；新增 `stardust net probe` 对 `tcp/tls/ws/wss/icmp` 做真实端口与握手探测（`tcp/kcp/icmp/wss` 数据承载后端仍为预留，不冒充可用） |
 | 社交 IM | Signal / Matrix / SimpleX / 微信 | 可靠投递（离线队列、存储转发、端到端应用层加密、多设备、音视频） | 匿名频道、TTL 自动删除、零服务器、聊天内右键协助/同步 | 已落地消息 ID + ACK + outbox 重试 + 历史补发；下一步做优质节点加密信箱与频道日志游标 |
-| 内网穿透 tunnel | frp / Cloudflare Tunnel / ngrok | 公网域名/TLS/ACL/审计/限速/断线重连 | 纯 P2P、服务名即入口、与聊天/协助一体 | 已补按服务访问密钥；下一步做 ACL/IP 白名单、流量统计、断线重连与多路复用，超越 frp 的零服务器体验 |
+| 内网穿透 tunnel | frp / Cloudflare Tunnel / ngrok | 公网域名/TLS/ACL/审计/限速/断线重连 | 纯 P2P、服务名即入口、与聊天/协助一体 | 已补按服务访问密钥 + `--allow` 节点白名单；每条本地连接独立重连并由 QUIC 双流并发承载（多路复用）；流量统计待做 |
 | 远程协助 assist | RustDesk / ToDesk / 向日葵 | WebRTC/H.264 硬编码、低延迟、文件/剪贴板/多屏 | 聊天头像右键即发起、无需公网服务器 | 已做分辨率/帧率/JPEG 质量与静态帧去重；下一步切 WebRTC/H.264、剪贴板与文件传输 |
 | 同步 sync | Syncthing / Resilio | 块级增量、事件 watcher、版本历史、选择性同步、限速 | 与聊天/协助共享一个身份与连接 | 已具备 4 秒轮询；下一步块级 rsync 增量 + FSEvents/inotify + 冲突可视化 |
-| 隐私与界面 | 商业产品 | 字段默认隐藏、按需展示、扩展不冲突 | 节点 ID/票据默认隐藏，字段动作由子模块注册 | 已落地 `SD.core.fields.register` 多提供者注册表；后续推广到 peer、channel、session 全部标识字段 |
+| 隐私与界面 | 商业产品 | 字段默认隐藏、按需展示、扩展不冲突 | 节点 ID/票据默认隐藏，字段动作由子模块注册 | 已落地 `SD.core.fields.register` / `render` 多提供者注册表，并已推广到 `node_id/node_ticket/peer/channel/session/service` 字段 |
 
 ## 2. 可扩展传输层设计（已落地部分）
 
@@ -27,7 +27,8 @@
 配置（`config.json.transport`）：
 - `race_direct_relay`：默认 `true`
 - `race_timeout_ms`：默认 `2500`（300~30000）
-- `slow_threshold_ms`：默认 `800`（50~10000，用于后续降权策略）
+- `slow_threshold_ms`：默认 `800`（50~10000）；超过阈值或连续失败 >=3 次自动 `deprioritized`，直连慢时 relay 先行 600ms 再并发直连（已落地）
+- `probe_targets`：周期探测目标列表（tcp:// tls:// ws:// wss:// icmp://），每 60 秒执行并写入诊断
 
 诊断：`stardust net doctor` 与 `stardust status --json` 的 `transport.protocols[]` 输出每种协议是否 `implemented/available` 与 RTT 统计。
 
@@ -41,8 +42,8 @@
 ### 2.2 自动化选型策略
 
 - **首包竞速**：直连 vs relay 同时拨号，先到先用；
-- **阻塞/延时检测**：统计 EWMA RTT 与失败率，超过 `slow_threshold_ms` 的路径标记为慢，后续优先触发多路径竞速；
-- **失败降权**：连续失败路径降低优先级，成功路径提高优先级（下一阶段把策略持久化到 `transport.json`）；
+- **阻塞/延时检测**：统计 EWMA RTT 与失败率，超过 `slow_threshold_ms` 的路径标记为 `deprioritized`；
+- **失败降权**：连续失败 3 次降低优先级，成功即恢复；统计自动持久化到 `transport.json`，重启后仍生效；
 - **协议回退（路线图）**：QUIC/UDP 全部超时 → TCP 直连 → KCP/弱网 → ICMP 受限网络 → WSS/WebSocket 伪装端口。
 
 ## 3. 界面易用性与隐私（已落地部分）
@@ -76,3 +77,17 @@
 3. `stardust net doctor` 可看到每种协议的 attempts/success/fail/ewma_ms；
 4. 插件卸载后字段按钮、右键菜单、UI 包、缓存全部消失；
 5. 任意两节点消息具备 ACK 与失败可见（`social outbox`），历史补发可重试。
+
+
+## 6. v4 落地复核（2026-12-28）
+
+本轮把文档中可独立落地的“后续加”全部收口：
+
+| 项目 | 状态 | 说明 |
+| --- | --- | --- |
+| WSS / WebSocket / TCP / TLS / ICMP 端口与握手探测 | ✅ 已实现 | `stardust net probe <target...>`，支持 `tcp:// tls:// ws:// wss:// icmp://`；`config.transport.probe_targets` 每 60 秒自动探测并写入 `net doctor`/`status` |
+| 慢路径自动降权与持久化 | ✅ 已实现 | `slow_threshold_ms` 生效；连续失败 >=3 或 EWMA 超阈值标记 `deprioritized`；直连降权时 relay 先行 600ms；统计持久化 `transport.json` |
+| 字段扩展推广到 peer/channel/session/service | ✅ 已实现 | `SD.core.fields.render(field, value)` 可在任意动态列表渲染图标；peers 表、assist 会话、social 频道、tunnel 服务均已接入 |
+| tunnel 访问控制 | ✅ 基础闭环 | `--require-key/--key` + `--allow <node_id,...>`（基于 QUIC 认证身份，不信任可伪造 IP）；每条连接重连 + 多路复用 |
+| TCP/KCP/ICMP/WSS **数据承载** | ❌ 未实现 | 只有探测能力，不是传输通道；不得在状态中标记为 available |
+| 加密信箱、sync 块级增量、assist WebRTC、流量统计 | ❌ 未实现 | 仍属后续版本 |

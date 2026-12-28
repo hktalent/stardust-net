@@ -37,6 +37,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 stardust-sdk = { workspace = true }
 tokio = { version = "1.55", features = ["full"] }
+tokio-rustls = "0.26"
+webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
 # 读取磁盘剩余空间（优质节点存储条件）

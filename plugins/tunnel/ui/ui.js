@@ -5,12 +5,12 @@ async function refreshTunnel(){
     const out = await call('tunnel','services');
     state.tunnel = { own: out.own || [], remote: out.remote || [], bridges: out.bridges || {} };
     $('tn-own').innerHTML = state.tunnel.own.length ? `<table><thead><tr><th>${t('tunnel.col.name')}</th><th>${t('tunnel.col.title')}</th><th>${t('tunnel.col.kind')}</th><th>${t('tunnel.col.target')}</th><th>${t('tunnel.col.state')}</th><th></th></tr></thead><tbody>${
-      state.tunnel.own.map(s => `<tr><td class="mono"><b>${esc(s.name)}</b><div class="dim">txxx://${esc(s.name)}</div></td><td>${esc(s.title)}</td><td><span class="badge">${esc(s.kind)}</span></td><td class="mono">${esc(s.target)}</td>
+      state.tunnel.own.map(s => `<tr><td class="mono"><b>${esc(s.name)}</b>${SD.core.fields?SD.core.fields.render('service', s.name):''}<div class="dim">txxx://${esc(s.name)}</div></td><td>${esc(s.title)}</td><td><span class="badge">${esc(s.kind)}</span></td><td class="mono">${esc(s.target)}</td>
       <td>${s.private?`<span class="badge a">${t('tunnel.privTag')}</span>`:`<span class="badge g">${t('tunnel.pubTag')}</span>`}</td>
       <td><div class="row"><button class="sm" onclick="openServiceFrom(decodeURIComponent('${q(s.name)}'), '')">${t('tunnel.openLocal')}</button><button class="sm danger" onclick="unexpose(decodeURIComponent('${q(s.name)}'))">${t('tunnel.unexposeBtn')}</button></div></td></tr>`).join('')
     }</tbody></table>` : `<div class="empty">${t('tunnel.ownEmpty')}</div>`;
     $('tn-remote').innerHTML = state.tunnel.remote.length ? `<table><thead><tr><th>${t('tunnel.col.name')}</th><th>${t('tunnel.col.title')}</th><th>${t('tunnel.col.kind')}</th><th>${t('tunnel.col.peer')}</th><th></th></tr></thead><tbody>${
-      state.tunnel.remote.map(s => `<tr><td class="mono"><b>${esc(s.name)}</b></td><td>${esc(s.title)}</td><td><span class="badge">${esc(s.kind)}</span></td><td class="mono" title="${esc(s.node_id)}">${esc(short(s.node_id))}</td>
+      state.tunnel.remote.map(s => `<tr><td class="mono"><b>${esc(s.name)}</b>${SD.core.fields?SD.core.fields.render('service', s.name):''}</td><td>${esc(s.title)}</td><td><span class="badge">${esc(s.kind)}</span></td><td class="mono">${esc(short(s.node_id))}${SD.core.fields?SD.core.fields.render('peer', s.node_id):''}</td>
       <td><button class="sm primary" onclick="openServiceFrom(decodeURIComponent('${q(s.name)}'), '${esc(s.node_id)}')">${t('social.join')}</button></td></tr>`).join('')
     }</tbody></table>` : `<div class="empty">${t('tunnel.remoteEmpty')}</div>`;
     const bridges = Object.entries(state.tunnel.bridges);
@@ -67,3 +67,10 @@ SD.on({
   event: (topic) => { if (topic.startsWith('tunnel/') && state.view === 'tunnel') refreshTunnel(); },
 });
 setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'tunnel') return; refreshTunnel().catch(()=>{}); }, 6000);
+
+if(SD.core && SD.core.fields && SD.core.fields.register){
+  SD.core.fields.register('service', {
+    icon: '⧉', label: '', hint: '复制服务名（如 svc.123456），对端可在 tunnel open 或控制台中粘贴访问。',
+    copied: '服务名已复制',
+  });
+}

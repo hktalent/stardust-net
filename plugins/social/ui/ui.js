@@ -161,7 +161,7 @@ function renderChannels(){
     const badges = (c.public ? `<span class="badge v">${t('social.public')}</span>` : `<span class="badge a">${t('social.anon')}</span>`) + (c.creator ? `<span class="badge">${t('social.mine')}</span>` : '');
     const others = (c.members||[]).filter(m=>!m.self).map(m=>m.nickname);
     return `<div class="item ${sel}" onclick="selectChannel(decodeURIComponent('${q(c.name)}'))">
-      <div style="flex:1;min-width:0"><div class="row" style="gap:6px"><b>${esc(c.name)}</b>${badges}</div>
+      <div style="flex:1;min-width:0"><div class="row" style="gap:6px"><b>${esc(c.name)}</b>${window.SD&&SD.core&&SD.core.fields?SD.core.fields.render('channel', c.name):''}${badges}</div>
       <div class="sm muted" style="margin-top:2px">${esc(t('social.onlineN',{n: c.members_online||0, names: others.join(', ') || t('social.noOther')}))}</div></div>
     </div>`;
   }).join('') : `<div class="empty">${t('social.noChannels')}</div>`;
@@ -604,3 +604,10 @@ SD.on({
     }
   },
 });
+
+if(SD.core && SD.core.fields && SD.core.fields.register){
+  SD.core.fields.register('channel', {
+    icon: '⧉', label: '', hint: '复制频道名（公开频道可在发现/加入面板搜索；匿名频道请复制频道令牌）。',
+    copied: '频道名已复制',
+  });
+}

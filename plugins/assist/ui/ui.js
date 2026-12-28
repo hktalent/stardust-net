@@ -35,8 +35,8 @@ function renderAssist(){
         acts.push(`<button class="sm ghost" onclick="assistEnd(decodeURIComponent('${q(s.sid)}'))">${esc(t('assist.end'))}</button>`);
       }
       return `<tr>
-        <td><b>${esc(s.sid)}</b><div class="sm muted">${esc(asRoleText(s))} · ${fmtTs(s.created_ms)}</div></td>
-        <td><div class="mono sm">${esc(asWho(s))}</div><div class="mono sm dim">${esc(String(s.peer||'').slice(0,16))}…</div></td>
+        <td><b>${esc(s.sid)}</b>${SD.core.fields?SD.core.fields.render('session', s.sid):''}<div class="sm muted">${esc(asRoleText(s))} · ${fmtTs(s.created_ms)}</div></td>
+        <td><div class="mono sm">${esc(asWho(s))}</div><div class="mono sm dim">${esc(String(s.peer||'').slice(0,16))}…</div>${s.peer&&SD.core.fields?SD.core.fields.render('peer', s.peer):''}</td>
         <td class="sm">${esc(s.note || '')}</td>
         <td><span class="as-badge ${esc(s.status)}">${esc(asStatusText(s.status))}</span>${s.role==='viewer' && s.local_url ? `<div class="as-url">${esc(s.local_url)}</div>` : ''}</td>
         <td><div class="as-session-actions">${acts.join('')}</div></td>
@@ -150,6 +150,14 @@ if(SD.core && SD.core.fields && SD.core.fields.register){
     icon: '⧉', label: '',
     hint: '复制本机节点 ID（远程协助邀请/会话排查时使用）。提示：通常直接复制节点票据更可靠；添加对等节点、发起协助时粘贴到对应输入框。',
     copied: '节点 ID 已复制',
+  });
+  SD.core.fields.register('peer', {
+    icon: '⧉', label: '', hint: '复制该对等节点 ID。远程协助、添加对等节点或会话排查时可直接粘贴；跨公网/无 relay 场景请优先复制完整节点票据。',
+    copied: '节点 ID 已复制',
+  });
+  SD.core.fields.register('session', {
+    icon: '⧉', label: '', hint: '复制远程协助会话 ID（用于在双方日志或会话列表中对账/排查）。',
+    copied: '会话 ID 已复制',
   });
   SD.core.fields.register('node_ticket', {
     icon: '⧉', label: '',

@@ -586,3 +586,14 @@ docker network create --subnet 10.10.3.0/24 vlan30
 - `config.json.transport`：`race_direct_relay`、`race_timeout_ms`、`slow_threshold_ms`；`net doctor` 与 `status` 输出协议矩阵与路径统计。
 - 仪表盘默认隐藏节点 ID 与节点票据；新增 `SD.core.fields.register` 多提供者字段扩展注册表，assist 已为这两个字段注册复制与悬停使用说明，多个子模块可对同一字段扩展且卸载自动清理。
 - 详细竞品差距与 10 轮迭代见 `docs/COMPETITOR_GAP_PLAN.zh-CN.md` 与 `docs/ITERATION_LOG_v3.zh-CN.md`。
+
+
+---
+
+## 8. v4 增量（2026-12-28）
+
+- 传输诊断：`stardust net probe <target...>` 真实探测 `tcp:// tls:// ws:// wss:// icmp://`；`config.transport.probe_targets` 支持周期探测。
+- 自动降权：`slow_threshold_ms` 实际生效，连续失败 >=3 或 EWMA 超阈值即 `deprioritized`，直连慢时 relay 先行 600ms 再并发；统计持久化 `transport.json`。
+- 字段扩展：`SD.core.fields.render(field, value)` 支持动态列表，已覆盖 `node_id/node_ticket/peer/channel/session/service`。
+- tunnel：`--allow <node_id,...>` 节点白名单（基于 QUIC 认证身份）。
+- 仍未实现：TCP/KCP/ICMP/WSS 数据承载、加密信箱、sync 块级增量、assist WebRTC、流量统计。

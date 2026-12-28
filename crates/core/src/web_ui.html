@@ -910,27 +910,35 @@ function fieldValue(field){
   if(field === 'node_ticket' || field === 'ticket') return s.ticket || '';
   return s[field] || '';
 }
+function fieldActionsHtml(field, value){
+  const list = FIELD_ACTION_PROVIDERS.filter(p => p.field === field);
+  if(!list.length) return '';
+  return list.map((p, i) => {
+    const d = p.def;
+    const tip = (d.hint || d.label || '') + (d.ownerLabel ? ' · ' + d.ownerLabel : '');
+    return `<button type="button" class="field-action" data-field="${esc(field)}" data-fi="${i}" data-fv="${encodeURIComponent(value == null ? '' : String(value))}" title="${esc(tip)}" aria-label="${esc(d.label || d.hint || '')}">${esc(d.icon || '⧉')}${d.label ? `<span>${esc(d.label)}</span>` : ''}</button>`;
+  }).join('');
+}
 function renderFieldActions(){
   document.querySelectorAll('.field-actions[data-field]').forEach(box => {
     const field = box.dataset.field;
-    const list = FIELD_ACTION_PROVIDERS.filter(p => p.field === field);
-    if(!list.length){ box.innerHTML = ''; return; }
-    box.innerHTML = list.map((p, i) => {
-      const d = p.def;
-      const tip = (d.hint || d.label || '') + (d.ownerLabel ? ' · ' + d.ownerLabel : '');
-      return `<button type="button" class="field-action" data-fa="${i}" title="${esc(tip)}" aria-label="${esc(d.label || d.hint || '')}">${esc(d.icon || '⧉')}${d.label ? `<span>${esc(d.label)}</span>` : ''}</button>`;
-    }).join('');
-    box.querySelectorAll('[data-fa]').forEach(btn => btn.addEventListener('click', async ev => {
-      ev.preventDefault(); ev.stopPropagation();
-      const p = list[Number(btn.dataset.fa)];
-      try{
-        const val = fieldValue(field);
-        if(typeof p.def.action === 'function') await p.def.action(val, state.status || {});
-        else await copyText(val, p.def.copied || t('toast.copied'));
-      }catch(err){ toast(String(err && err.message || err), 'err'); }
-    }));
+    box.innerHTML = fieldActionsHtml(field, fieldValue(field));
   });
 }
+document.addEventListener('click', async ev => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('.field-action[data-field]') : null;
+  if(!btn) return;
+  ev.preventDefault(); ev.stopPropagation();
+  const field = btn.dataset.field;
+  const list = FIELD_ACTION_PROVIDERS.filter(p => p.field === field);
+  const p = list[Number(btn.dataset.fi)];
+  if(!p) return;
+  const val = decodeURIComponent(btn.dataset.fv || '');
+  try{
+    if(typeof p.def.action === 'function') await p.def.action(val, state.status || {});
+    else await copyText(val, p.def.copied || t('toast.copied'));
+  }catch(err){ toast(String(err && err.message || err), 'err'); }
+});
 window.__sdFieldValue = fieldValue;
 
 /* ---------------- 通用右键菜单注册表 ----------------
@@ -1025,7 +1033,7 @@ function makePluginSD(id){
     core: {
       nav, toast, copyText, refreshAll,
       contextMenu: { register: (fn) => registerCtxProvider(id, fn) },
-      fields: { register: (field, def) => registerFieldAction(id, field, def), value: fieldValue },
+      fields: { register: (field, def) => registerFieldAction(id, field, def), value: fieldValue, render: fieldActionsHtml },
     },
   };
 }
@@ -1214,7 +1222,7 @@ async function loadPeers(){
 }
 function renderPeers(){
   $('peers-table').innerHTML = state.peers.length ? `<table><thead><tr><th>${t('peers.node')}</th><th>${t('peers.status')}</th><th>${t('peers.seen')}</th></tr></thead><tbody>${
-    state.peers.map(p => `<tr><td class="mono" title="${esc(p.node_id)}">${esc(short(p.node_id))}</td><td>${p.online?`<span class="badge g">${t('peers.online')}</span>`:`<span class="badge">${t('peers.offline')}</span>`}</td><td class="sm muted">${fmtTs(p.last_seen_ms)}</td></tr>`).join('')
+    state.peers.map(p => `<tr><td class="mono">${esc(short(p.node_id))}${fieldActionsHtml('peer', p.node_id)}</td><td>${p.online?`<span class="badge g">${t('peers.online')}</span>`:`<span class="badge">${t('peers.offline')}</span>`}</td><td class="sm muted">${fmtTs(p.last_seen_ms)}</td></tr>`).join('')
   }</tbody></table>` : `<div class="empty">${t('peers.empty')}</div>`;
 }
 window.addPeer = async () => {

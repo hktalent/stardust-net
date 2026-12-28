@@ -113,6 +113,9 @@ pub struct Service {
     /// 可选访问密钥：为空表示任何对等节点可访问；非空时访问方必须在 tunnel open --key 提供。
     #[serde(default)]
     pub access_key: String,
+    /// 允许访问的节点 ID 白名单；为空表示不限制。认证基于 QUIC 对端节点身份，不依赖可伪造的 IP。
+    #[serde(default)]
+    pub allow_nodes: Vec<String>,
     pub created_ms: u64,
 }
 
@@ -189,6 +192,7 @@ impl TunnelPlugin {
         let mut private = false;
         let mut avatar: Option<String> = None;
         let mut access_key = String::new();
+        let mut allow_nodes: Vec<String> = Vec::new();
         let mut i = 0;
         while i < args.len() {
             let next = |i: &mut usize| -> Result<String, String> {
@@ -203,6 +207,10 @@ impl TunnelPlugin {
                 "--icon" => avatar = Some(next(&mut i)?),
                 "--key" => access_key = next(&mut i)?,
                 "--require-key" => access_key = self.host.random_hex(8),
+                "--allow" => {
+                    let v = next(&mut i)?;
+                    allow_nodes = v.split(',').map(|s| s.trim().to_string()).filter(|s| s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit())).collect();
+                }
                 a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
                 a => target = Some(a.to_string()),
             }
@@ -217,7 +225,7 @@ impl TunnelPlugin {
         if !access_key.is_empty() && (access_key.len() < 6 || access_key.len() > 128) {
             return Err("访问密钥长度需在 6~128 字符之间".into());
         }
-        let svc = Service { name: name.clone(), title, kind: kind.clone(), target, private, access_key, created_ms: self.host.now_ms() };
+        let svc = Service { name: name.clone(), title, kind: kind.clone(), target, private, access_key, allow_nodes, created_ms: self.host.now_ms() };
         self.add_service(svc.clone());
         if !private {
             cx.effect(eff_gossip_join(&self.topic));
@@ -230,6 +238,7 @@ impl TunnelPlugin {
             "target": svc.target,
             "private": svc.private,
             "auth_required": !svc.access_key.is_empty(),
+            "allow_nodes": svc.allow_nodes,
             "access_key": if svc.access_key.is_empty() { Value::Null } else { json!(svc.access_key) },
             "public_url": format!("txxx://{}", svc.name),
             "broadcast": !svc.private,
@@ -468,7 +477,13 @@ impl Plugin for TunnelPlugin {
                     return;
                 }
                 let provided_key = ev.pointer("/meta/key").and_then(Value::as_str).unwrap_or("");
+                let peer_allowed = |svc: &Service| svc.allow_nodes.is_empty() || svc.allow_nodes.iter().any(|n| n == peer);
                 match self.services.iter().find(|s| s.name == service) {
+                    Some(svc) if !peer_allowed(svc) => {
+                        self.host.log("warn", &format!("拒绝服务 {} 的非白名单节点 {peer}", svc.name));
+                        cx.effect(eff_notify("tunnel/denied", json!({"service": svc.name, "from": peer, "reason": "allow_nodes"})));
+                        cx.effect(stardust_sdk::eff_stream_close(handle));
+                    }
                     Some(svc) if !svc.access_key.is_empty() && svc.access_key != provided_key => {
                         self.host.log("warn", &format!("拒绝服务 {} 的未授权访问（来自 {peer}）", svc.name));
                         cx.effect(eff_notify("tunnel/denied", json!({"service": svc.name, "from": peer})));

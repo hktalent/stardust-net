@@ -240,6 +240,18 @@ impl RuntimeHandle {
                 let cfg = NodeConfig::load(&self.shared.paths.config());
                 json!({"ok": true, "output": crate::discovery::doctor_view(&self.shared, &cfg)})
             }
+            "net_probe" => {
+                let mut targets: Vec<String> = req.get("targets").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+                if let Some(t) = req.get("target").and_then(Value::as_str) { targets.push(t.to_string()); }
+                if let Some(arr) = req.get("targets").and_then(Value::as_array) {
+                    let mut clean: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect();
+                    if let Some(t) = req.get("target").and_then(Value::as_str) { clean.push(t.trim().to_string()); }
+                    targets = clean;
+                }
+                if targets.is_empty() { targets = NodeConfig::load(&self.shared.paths.config()).transport.probe_targets; }
+                let out = crate::transport::run_probes(&self.shared, &targets).await;
+                json!({"ok": true, "output": {"results": out}})
+            }
             "status" => {
                 let peers = self.shared.peers_snapshot();
                 let online = peers.iter().filter(|p| p["online"] == json!(true)).count();
@@ -552,6 +564,9 @@ impl RuntimeHandle {
                             return json!({"ok": false, "error": "transport.slow_threshold_ms 需在 50~10000 之间"});
                         }
                         cfg.transport.slow_threshold_ms = n;
+                    }
+                    if let Some(arr) = t.get("probe_targets").and_then(Value::as_array) {
+                        cfg.transport.probe_targets = arr.iter().filter_map(|v| v.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect();
                     }
                 }
                 if let Some(s) = req.get("alpn_prefix").and_then(Value::as_str) {
@@ -888,7 +903,7 @@ pub async fn run_daemon(
         lan_sent: AtomicU64::new(0),
         lan_recv: AtomicU64::new(0),
         lan_error: std::sync::Mutex::new(None),
-        transport: crate::transport::TransportState::default(),
+        transport: crate::transport::TransportState::load(&paths.root.join("transport.json")),
     });
     // 优质节点状态（first_seen / 目录缓存 / 最新版本缓存）从 quality.json 恢复
     *shared.quality.lock().unwrap() = crate::quality::QualityState::load(&shared);
@@ -1067,6 +1082,13 @@ pub async fn run_daemon(
                                 inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
                             });
                         }
+                    }
+                }
+                if tick % 60 == 0 {
+                    let cfg = NodeConfig::load(&shared.paths.config());
+                    if !cfg.transport.probe_targets.is_empty() {
+                        let sh = shared.clone();
+                        tokio::spawn(async move { crate::transport::run_probes(&sh, &cfg.transport.probe_targets).await; });
                     }
                 }
                 if tick % 5 == 0 {
