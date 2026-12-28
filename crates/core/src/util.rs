@@ -61,3 +61,14 @@ mod tests {
         assert_ne!(random_hex(16), random_hex(16));
     }
 }
+/// 在同步上下文中安全地等待一个异步任务：
+/// 当前线程若已在 Tokio 运行时内（例如守护进程的 async 主循环里调用同步辅助函数），
+/// 使用 `block_in_place` 让出执行权，避免 "Cannot start a runtime from within a runtime" 崩溃；
+/// 否则直接 `Handle::block_on`（例如插件宿主线程）。
+pub fn block_on_rt<F: std::future::Future>(rt: &tokio::runtime::Handle, fut: F) -> F::Output {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(|| rt.block_on(fut))
+    } else {
+        rt.block_on(fut)
+    }
+}

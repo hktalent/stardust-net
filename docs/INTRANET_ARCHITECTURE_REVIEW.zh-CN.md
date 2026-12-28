@@ -649,3 +649,11 @@ docker network create --subnet 10.10.3.0/24 vlan30
 - WebRTC 默认 H264 优先（setCodecPreferences），可切 VP8；浏览器 8 秒 ICE 不通自动回退经 P2P 的 H.264·MSE；ICE 配置由 `/rtc/status` 下发。
 - 文件传输升级为 1 MiB 分片上传、断点续传（409 expected）、SHA-256 校验、重名改名、Range 断点下载、拖放/多选/进度/取消；上限默认空闲磁盘 2/3。
 - 边界：WebRTC 媒体不走 P2P 隧道（依赖 TURN 或回退 MSE）；MSE 首片延迟高；浏览器 UI 未做真实点击回归。
+
+## v12（2026-12-28）TURN 中继、消息库、多端同步与易用性重设计
+- TURN：assist helper 内置 RFC 5766 最小 TURN-over-TCP（401 质询、Allocate/CreatePermission/ChannelBind/ChannelData/Send Indication，IP 粒度权限）；assist 插件双 P2P 桥把 TURN 暴露给查看方本机，viewer 通过 URL 参数把 TURN 并入 iceServers；实测中继往返成功。
+- 消息库：核心新增 `msgstore`（追加 JSONL + 内存索引，去重/分页/搜索/增量/清理/统计），host_call 与 IPC 全量暴露，social 写入/恢复/清空均与消息库同步。
+- 多端同步：核心新增 `devsync`（8 位一次性配对码 + 设备列表鉴权 + nonce 去重 + 历史分片补发 + 实时 dmsg 广播 + 重试/补发重试），两节点 e2e 配对、历史补齐、双向实时同步、搜索、移除全部通过。
+- 易用性：控制台与各应用界面中英双语术语重设计（设备号/邀请链接/联系人/应用/安全与权限/加密聊天/加速节点等），仪表盘新增多端同步卡片。
+- 修复：`util::block_on_rt` 解决在 Tokio 运行时内 `block_on` 导致的启动崩溃（carrier/WSS 监听、桥接、配对）。
+- 边界：TURN 仅最小实现（无 TLS/配额/回收）；消息库非 SQLite；多端同步依赖 gossip 可达；控制台未做浏览器逐页视觉回归。

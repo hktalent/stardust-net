@@ -90,6 +90,12 @@ pub struct Shared {
     pub mailbox_inbox: Mutex<crate::mailbox::MailboxStore>,
     /// 待推送/已推送待 ACK 的本节点发件箱信封。
     pub mailbox_outgoing: Mutex<Vec<crate::mailbox::MailboxEnvelope>>,
+    /// Gossip 中心句柄（运行时装配完成后写入；供核心消息库 / 设备同步主动收发）。
+    pub hub: std::sync::OnceLock<Arc<crate::gossip_hub::GossipHub>>,
+    /// 持久化消息库（JSONL + 内存索引）。
+    pub msgstore: crate::msgstore::MsgStore,
+    /// 多端同步状态（设备列表、同步组密钥、待发队列、nonce 去重窗口）。
+    pub devsync: Mutex<crate::devsync::DevSyncState>,
 }
 
 impl Shared {
@@ -563,6 +569,120 @@ pub fn host_call(ctx: &HostCtx, req: &Value) -> Value {
                     ok(json!({"closed": req_id}))
                 }
                 None => err(format!("未找到转发监听 {req_id}")),
+            }
+        }
+        // ---- 消息库（持久化 JSONL + 内存索引） ----
+        "msg_append" => {
+            let Some(shared) = ctx.shared() else {
+                return err("msg_append 需要守护进程运行");
+            };
+            let channel = req.get("channel").and_then(Value::as_str).unwrap_or("");
+            let Some(msg) = req.get("msg") else { return err("msg_append 需要 msg") };
+            if channel.is_empty() {
+                return err("msg_append 需要 channel");
+            }
+            let added = shared.msgstore.append(channel, msg);
+            if added {
+                shared.msgstore.touch_channel(channel);
+                crate::devsync::enqueue_local(shared, channel, msg);
+            }
+            ok(json!({"added": added}))
+        }
+        "msg_query" => {
+            let Some(shared) = ctx.shared() else {
+                return ok(json!([]));
+            };
+            let channel = req.get("channel").and_then(Value::as_str).unwrap_or("");
+            let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+            let before_ts = req.get("before_ts").and_then(Value::as_u64);
+            let q = req.get("q").and_then(Value::as_str);
+            ok(json!(shared.msgstore.query(channel, limit, before_ts, q)))
+        }
+        "msg_search" => {
+            let Some(shared) = ctx.shared() else {
+                return ok(json!([]));
+            };
+            let q = req.get("q").and_then(Value::as_str).unwrap_or("");
+            let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+            ok(json!(shared.msgstore.search(q, limit)))
+        }
+        "msg_clear" => {
+            let Some(shared) = ctx.shared() else {
+                return err("msg_clear 需要守护进程运行");
+            };
+            let channel = req.get("channel").and_then(Value::as_str).unwrap_or("");
+            ok(json!({"cleared": shared.msgstore.clear(channel)}))
+        }
+        "msg_delete" => {
+            let Some(shared) = ctx.shared() else {
+                return err("msg_delete 需要守护进程运行");
+            };
+            let channel = req.get("channel").and_then(Value::as_str).unwrap_or("");
+            let key = req.get("key").and_then(Value::as_str).or_else(|| req.get("id").and_then(Value::as_str)).unwrap_or("");
+            ok(json!({"deleted": shared.msgstore.delete(channel, key)}))
+        }
+        "msg_stats" => {
+            let Some(shared) = ctx.shared() else {
+                return ok(json!({"channels": 0, "messages": 0}));
+            };
+            ok(shared.msgstore.stats())
+        }
+        "msg_channels" => {
+            let Some(shared) = ctx.shared() else {
+                return ok(json!([]));
+            };
+            ok(json!(shared.msgstore.channels()))
+        }
+        "msg_since" => {
+            let Some(shared) = ctx.shared() else {
+                return ok(json!([]));
+            };
+            let since_ts = req.get("since_ts").and_then(Value::as_u64).unwrap_or(0);
+            let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+            ok(json!(shared.msgstore.since(since_ts, limit)))
+        }
+        // ---- 多端同步 ----
+        "device_pair" => {
+            let Some(shared) = ctx.shared().cloned() else {
+                return err("device_pair 需要守护进程运行");
+            };
+            let name = req.get("name").and_then(Value::as_str);
+            match crate::util::block_on_rt(&shared.rt, crate::devsync::pair_start(&shared, name)) {
+                Ok(v) => ok(v),
+                Err(e) => err(e),
+            }
+        }
+        "device_join" => {
+            let Some(shared) = ctx.shared().cloned() else {
+                return err("device_join 需要守护进程运行");
+            };
+            let code = req.get("code").and_then(Value::as_str).unwrap_or("");
+            let name = req.get("name").and_then(Value::as_str);
+            match crate::util::block_on_rt(&shared.rt, crate::devsync::join(&shared, code, name)) {
+                Ok(v) => ok(v),
+                Err(e) => err(e),
+            }
+        }
+        "device_list" => {
+            let Some(shared) = ctx.shared() else {
+                return ok(json!({"devices": [], "paired": false}));
+            };
+            ok(crate::devsync::list(shared))
+        }
+        "device_remove" => {
+            let Some(shared) = ctx.shared() else {
+                return err("device_remove 需要守护进程运行");
+            };
+            let id = req.get("node_id").and_then(Value::as_str).unwrap_or("");
+            ok(crate::devsync::remove(shared, id))
+        }
+        "device_sync_now" => {
+            let Some(shared) = ctx.shared().cloned() else {
+                return err("device_sync_now 需要守护进程运行");
+            };
+            match crate::util::block_on_rt(&shared.rt, crate::devsync::sync_now(&shared)) {
+                Ok(v) => ok(v),
+                Err(e) => err(e),
             }
         }
         other => err(format!("未知宿主能力: {other}")),

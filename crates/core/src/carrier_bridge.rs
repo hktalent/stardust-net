@@ -27,9 +27,7 @@ fn local_ipv4() -> String {
 /// 启动 TCP carrier 监听；成功返回对外通告地址 `ip:port` 并写入 `Shared::carrier_addr`。
 pub fn start_carrier_listener(shared: Arc<Shared>, plugins: PluginHost, listen: &str) -> Result<String, String> {
     let bind_addr = listen.trim().to_string();
-    let listener: TcpListener = shared
-        .rt
-        .block_on(async { TcpListener::bind(&bind_addr).await })
+    let listener: TcpListener = crate::util::block_on_rt(&shared.rt, async { TcpListener::bind(&bind_addr).await })
         .map_err(|e| format!("绑定 carrier 监听 {bind_addr} 失败: {e}"))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     let host = if local.ip().is_unspecified() { local_ipv4() } else { local.ip().to_string() };
@@ -222,7 +220,7 @@ pub async fn try_carrier_fallbacks(
 pub fn start_wss_carrier(shared: Arc<Shared>, plugins: PluginHost, listen: &str) -> Result<(), String> {
     use sha2::Digest;
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let listener: TcpListener = shared.rt.block_on(async { TcpListener::bind(listen).await }).map_err(|e| format!("绑定 WSS carrier {listen} 失败: {e}"))?;
+    let listener: TcpListener = crate::util::block_on_rt(&shared.rt, async { TcpListener::bind(listen).await }).map_err(|e| format!("绑定 WSS carrier {listen} 失败: {e}"))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     let host = if local.ip().is_unspecified() { local_ipv4() } else { local.ip().to_string() };
     // 自签证书：身份认证不依赖 CA，而由 SDC2 节点身份握手 + hello 交换的证书 SHA-256 指纹固定共同保证

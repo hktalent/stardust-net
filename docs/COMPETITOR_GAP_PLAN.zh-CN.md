@@ -280,3 +280,39 @@ QUIC 直连/relay 均失败时按顺序尝试，全部失败返回聚合错误�
 - H.264 fMP4（MSE）首片延迟受 ffmpeg 与勾屏启动影响，本机高负载实测约 5 秒，之后持续输出；无音频轨、无硬件编码。
 - macOS `ffmpeg avfoundation` 屏幕抓取依赖系统“屏幕录制”权限且设备索引会随虚拟摄像头变化（运行时按名称解析）；权限缺失时 4 秒内自动回退到 `screencapture` 逐帧抓屏（约 1-2 fps）。
 - 浏览器端 UI 逻辑只做了 JS 语法检查与接口级自动化验证，未在真实浏览器里做拖放/点击回归。
+
+## 15. v12 增量（2026-12-28）：TURN 中继、持久化消息库、多端同步与易用性重设计
+
+### 15.1 TURN 中继（assist 子模块，RFC 5766 最小实现，仅 TCP 传输）
+- `plugins/assist/helper/assist_helper.py` 新增 TURN-over-TCP 服务：Allocate / Refresh / CreatePermission / ChannelBind / Send Indication / ChannelData 双向转发，STUN Binding；长期凭证 `MD5(user:realm:pass)` + HMAC-SHA1 MESSAGE-INTEGRITY，无鉴权或密码错误回 401（REALM + NONCE + ERROR-CODE）；权限按 IP 粒度校验（RFC 5766 语义：未授权 IP 的数据不转发），relay 使用独立 UDP 套接字，channel 号 0x4000–0x4FFF。
+- 凭证与端口由子模块注入：`--turn-port <p> --turn-user <sid> --turn-pass <token>`，每次会话随机端口 + 一次性凭证，helper 退出即失效。
+- assist 插件（Rust）改造：`spawn_helper` 同时分配 HTTP 端口与 TURN 端口并等待两个端口就绪；`Session` 新增 `turn_service / turn_bridge_req / local_turn`；查看方 `accept` 时额外建立第二条 P2P 流映射（`meta.kind = "turn"`）把发起方内置 TURN 暴露到查看方本机；`local_url` 追加 `?turn=<addr>&tu=<user>&tp=<pass>`；`handle_stream_in` 按 `kind` 分流到 TURN 或 HTTP 后端；`end`/对端结束同时关闭两条桥。
+- viewer 页面：`turnIce()` 从 URL 参数生成 `{urls:['turn:<addr>?transport=tcp'], username, credential}` 并并入 `iceServers`，WebRTC 在此前 NAT/STUN 打洞失败时可直接走 TURN 中继，仍失败才回退经 P2P 隧道的 H.264·MSE。
+- 实测：Python 客户端完成 401 质询 → 错密码拒绝 → Allocate（relay/mapped 地址 + MESSAGE-INTEGRITY 校验通过）→ CreatePermission → ChannelBind → ChannelData 往返（echo 服务收到并回包）→ Send Indication 转发；未授权 IP 不转发。
+
+### 15.2 持久化消息库 `crates/core/src/msgstore.rs`
+- 纯 Rust 追加写 JSONL（不引入 SQLite/外部依赖），`<data_dir>/msgstore/<blake3(channel)[..32]>.jsonl`，每行 `{"ch","msg"}`；内存索引按频道保存消息与去重键（消息 `id`，缺失退回 `from|ts_ms|text`）；单频道上限 5000 条，超出截断并原子重写（`.tmp` + rename）。
+- 能力：`append`（幂等去重 + fsync/flush）、`query(channel, limit, before_ts, q)` 分页/文本过滤、`search(q, limit)` 跨频道、`delete`、`clear`、`since(since_ts, limit)` 增量导出、`channels()` 频道统计、`stats()`、`channels.json` 频道名索引；启动时 `load_all` 扫描恢复。
+- 接入：宿主能力 `host_call` 新增 `msg_append / msg_query / msg_search / msg_clear / msg_delete / msg_stats / msg_channels / msg_since`；IPC/控制台新增 `msg_stats / msg_channels / msg_query / msg_search / msg_since / msg_append / msg_clear`（写操作纳入管理员权限）。
+- 社交插件（social）：`push_message` 同步写入消息库（并触发多端同步入队）；启动时把消息库与旧 kv 数据合并去重；`clear` 同步清空消息库对应频道。
+
+### 15.3 多端同步 `crates/core/src/devsync.rs`
+- 模型：每台设备保留独立身份（不共享私钥），通过 8 位配对码（字符集去除 0/O/1/I，10 分钟有效、一次性）建立同步组；配对主题 `derive_topic("stardust.device.pair.v1", [code])`，同步主题 `derive_topic("stardust.device.sync.v1", [group_key])`，均走已签名 gossip 信封。
+- 协议：`join` → `welcome`（发 group_key + 设备列表）→ 加入方在同步主题发 `req{since_ts}` → 已配对设备用 `data{items,seq,total,done}` 分片（每片 ≤12KB）补发历史 → `dmsg{ch,msg,n}` 实时同步。设备鉴权：仅设备列表内节点可发 `dmsg/req/data`；nonce 窗口去重防重放；写消息库后直接落盘不再回环广播。
+- 健壮性：gossip 邻居建立前首包可能丢失，加入方在收到 `welcome` 前每秒重发 `join`（最长 5 分钟），收到 `welcome` 后 60 秒内每秒重发 `req` 直到收到 `done`；已配对设备重发 `join` 时重发 `welcome`。
+- 状态持久化 `<data_dir>/devices.json`（设备列表、group_key、配对码）；宿主能力 `device_pair / device_join / device_list / device_remove / device_sync_now`；IPC 命令 `devices / device_pair_start / device_join / device_remove / device_unlink / device_sync_now`（写操作需管理员令牌）；心跳每秒 flush 待发队列、每 15 秒重新确保主题订阅。
+- 两节点实测（本机回环，各自独立数据目录）：配对成功 → 配对前历史消息补发到新设备 → 双向实时同步 → 两端消息 id 完全一致 → 跨频道搜索 → 移除设备，全部通过。
+
+### 15.4 易用性重设计（控制台 + 各应用界面）
+- 术语去技术化（中英双语同步）：节点 ID → 设备号 / Device ID；节点票据 → 邀请链接 / Invite link；对等节点 → 联系人 / Contacts；子模块、子程序 → 应用 / App；加载 → 启用、卸载 → 停用；策略库 → 安全与权限 / Security；白名单 → 允许列表；封禁 → 拉黑；信任分 → 信誉分；高匿名社交 → 加密聊天 / Encrypted Chat；优质节点 → 加速节点 / Accelerator node；节点参数 → 设备设置；守护进程 → 后台服务；独立窗口 → 新窗口。
+- 仪表盘新增「多端同步」卡片：显示已连接设备数、生成/输入配对码、设备列表（名称/设备号前缀/加入时间/移除）、立即同步、解除全部配对；事件流与 4 秒轮询自动刷新；文案全部中英双语。
+- 保留公共浮动 footer 与默认跟随系统语言。
+
+### 15.5 顺带修复
+- 运行中调用 `Handle::block_on` 触发 "Cannot start a runtime from within a runtime" 崩溃（fresh 数据目录启动守护进程时 carrier/WSS 监听、assist 桥接、设备配对均可能触发）：新增 `util::block_on_rt`，当前线程处于 Tokio 运行时内时用 `block_in_place` 让出执行权，否则直接 `block_on`；`carrier_bridge.rs / effects.rs / state.rs` 全部切换。
+
+### 15.6 诚实边界
+- TURN 为最小可用实现：仅 TCP 传输、无 TLS/DTLS、无 Refresh 过期回收与配额、无 IPv6、无 STUN 服务端；凭证随会话一次性下发。
+- 消息库为单进程 JSONL 追加 + 内存索引，非 SQLite：无全文索引（子串扫描）、单频道 5000 条上限、不做跨进程并发写保护。
+- 多端同步依赖 gossip 最终可达（跨 NAT 场景仍依赖 relay/打洞/加速节点）；同一设备被重复加入会按 node_id 去重；解除配对不会撤销已同步到对方的历史消息。
+- 控制台新卡片与术语替换做了 JS 语法检查、i18n 键完整性检查与接口级自动化（devices/配对/消息库）验证，未在真实浏览器做逐页视觉回归。

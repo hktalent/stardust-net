@@ -231,9 +231,7 @@ pub fn start_bridge(
     meta: Value,
 ) -> Result<String, String> {
     let peer_id: EndpointId = peer.parse().map_err(|_| format!("非法节点 ID: {peer}"))?;
-    let listener: TcpListener = shared
-        .rt
-        .block_on(async { tokio::net::TcpListener::bind(&bind).await })
+    let listener: TcpListener = crate::util::block_on_rt(&shared.rt, async { tokio::net::TcpListener::bind(&bind).await })
         .map_err(|e| format!("监听 {bind} 失败: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?.to_string();
     let addr_log = addr.clone();

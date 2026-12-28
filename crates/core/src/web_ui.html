@@ -99,7 +99,7 @@ tr:last-child td{border-bottom:none}
 .toast{padding:10px 14px;border-radius:10px;background:#1c2338;border:1px solid var(--line);box-shadow:var(--shadow);font-size:13px;max-width:420px;animation:fade .2s ease}
 .toast.err{border-color:rgba(255,93,108,.5);color:#ffb3ba}
 .toast.ok{border-color:rgba(61,220,151,.45);color:#aef2d3}
-/* 通用右键菜单：核心只提供注册表与渲染，具体菜单项由子模块注册（卸载即移除） */
+/* 通用右键菜单：核心只提供注册表与渲染，具体菜单项由应用注册（停用即移除） */
 .ctx-menu{position:fixed;z-index:120;min-width:190px;max-width:320px;padding:6px;border-radius:10px;background:#151b2e;border:1px solid var(--line);box-shadow:0 16px 40px rgba(0,0,0,.55);font-size:13px}
 .ctx-menu[hidden]{display:none!important}
 .ctx-item{display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;border:none;border-radius:7px;background:transparent;color:var(--text);text-align:left;cursor:pointer;font-size:13px}
@@ -110,7 +110,7 @@ tr:last-child td{border-bottom:none}
 .kv{display:grid;grid-template-columns:120px 1fr;gap:6px 12px;font-size:13px}
 .kv .k{color:var(--muted)}
 .hidden{display:none!important}
-/* 子模块独立窗口模式：隐藏主程序侧栏/核心内容，只承载单个子模块界面 */
+/* 应用新窗口模式：隐藏主程序侧栏/核心内容，只承载单个应用界面 */
 body.standalone .app{grid-template-columns:1fr}
 body.standalone .side{display:none}
 body.standalone .topbar{padding-left:18px}
@@ -143,15 +143,15 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
     </div>
     <nav id="nav">
       <div class="nav-item active" data-view="dash"><div class="ic">◈</div><span data-i="nav.dash">仪表盘</span></div>
-      <div class="nav-sep" data-i="nav.sec.modules">子模块</div>
+      <div class="nav-sep" data-i="nav.sec.modules">应用</div>
       <div id="plugin-nav" style="display:contents"></div>
       <div class="nav-sep" data-i="nav.sec.core">主程序</div>
-      <div class="nav-item" data-view="policy"><div class="ic">🛡</div><span data-i="nav.policy">策略库</span></div>
-      <div class="nav-item" data-view="config"><div class="ic">⚙</div><span data-i="nav.config">节点参数</span></div>
-      <div class="nav-item" data-view="net"><div class="ic">🌐</div><span data-i="nav.net">优质节点与升级</span></div>
+      <div class="nav-item" data-view="policy"><div class="ic">🛡</div><span data-i="nav.policy">安全与权限</span></div>
+      <div class="nav-item" data-view="config"><div class="ic">⚙</div><span data-i="nav.config">设备设置</span></div>
+      <div class="nav-item" data-view="net"><div class="ic">🌐</div><span data-i="nav.net">加速节点与升级</span></div>
     </nav>
     <div class="side-foot">
-      <div><span class="dot" id="side-dot"></span><span id="side-state">守护进程：检查中…</span></div>
+      <div><span class="dot" id="side-dot"></span><span id="side-state">后台服务：检查中…</span></div>
       <div class="mono dim" id="side-node" style="margin-top:6px"></div>
     </div>
   </aside>
@@ -170,44 +170,60 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       <!-- ============ Dashboard ============ -->
       <section class="view active" id="view-dash">
         <div class="grid g4" style="margin-bottom:16px">
-          <div class="card metric"><div class="k" data-i="dash.nodeId">节点 ID</div><div class="field-actions" data-field="node_id" id="m-node"></div></div>
-          <div class="card metric"><div class="k" data-i="dash.peersMetric">在线节点 / 已知</div><div class="v" id="m-peers">–</div></div>
-          <div class="card metric"><div class="k" data-i="dash.loaded">已加载子模块</div><div class="v" id="m-plugins">–</div></div>
+          <div class="card metric"><div class="k" data-i="dash.nodeId">设备号</div><div class="field-actions" data-field="node_id" id="m-node"></div></div>
+          <div class="card metric"><div class="k" data-i="dash.peersMetric">在线联系人 / 已知</div><div class="v" id="m-peers">–</div></div>
+          <div class="card metric"><div class="k" data-i="dash.loaded">已启用应用</div><div class="v" id="m-plugins">–</div></div>
           <div class="card metric"><div class="k" data-i="dash.streams">转发监听 / 应用流</div><div class="v" id="m-streams">–</div></div>
         </div>
 
         <div class="card" style="margin-bottom:16px">
-          <h3><span data-i="dash.ticket">节点票据</span> <span class="sub" data-i="dash.ticketSub">把这串票据发给对方，或让对方在「添加对等节点」中粘贴</span></h3>
+          <h3><span data-i="dash.ticket">邀请链接</span> <span class="sub" data-i="dash.ticketSub">把这串邀请链接发给对方，或让对方在「添加联系人」中粘贴</span></h3>
           <div class="row">
             <div class="field-actions" data-field="node_ticket" id="node-ticket"></div>
-            <span class="hint" data-i="dash.ticketHiddenHint" style="margin-left:8px">节点票据默认隐藏；加载并注册了复制扩展的子模块后会在此显示图标与使用说明。</span>
+            <span class="hint" data-i="dash.ticketHiddenHint" style="margin-left:8px">邀请链接默认隐藏；启用并注册了复制扩展的应用后会在此显示图标与使用说明。</span>
           </div>
         </div>
 
         <div class="card" style="margin-bottom:16px">
-          <h3><span data-i="dash.modules">子模块</span> <span class="sub" data-i="dash.modulesSub">勾选即加载并持久化到 config.json；卸载即退订其所有主题</span></h3>
+          <h3><span data-i="dash.modules">应用</span> <span class="sub" data-i="dash.modulesSub">勾选即启用并持久化到 config.json；停用即退订其所有主题</span></h3>
           <div class="grid g4" id="plugin-cards"></div>
         </div>
 
         <div class="grid g2" style="margin-bottom:16px">
           <div class="card">
-            <h3><span data-i="dash.peers">对等节点</span> <span class="sub" data-i="dash.peersSub">添加票据后经 gossip 发现主题互相认识</span></h3>
+            <h3><span data-i="dash.peers">联系人</span> <span class="sub" data-i="dash.peersSub">添加邀请链接后经 gossip 发现主题互相认识</span></h3>
             <div class="row" style="margin-bottom:8px">
-              <input type="text" id="peer-ticket" data-i-ph="dash.peerPh" placeholder="粘贴对方的完整节点票据（以 endpoint… 开头）或节点 ID" style="flex:1">
-              <button class="primary" id="btn-add-peer" onclick="addPeer()">添加对等节点</button>
+              <input type="text" id="peer-ticket" data-i-ph="dash.peerPh" placeholder="粘贴对方的完整邀请链接（以 endpoint… 开头）或设备号" style="flex:1">
+              <button class="primary" id="btn-add-peer" onclick="addPeer()">添加联系人</button>
             </div>
             <div class="hint" style="margin-bottom:10px;line-height:1.8">
-              <div data-i="dash.peerHelp1">从哪获得对方的票据（主程序 core 功能，无需加载任何子模块）：让对方在自己电脑打开「星尘之网」→ 左侧菜单「仪表盘」→「节点票据」卡片 → 点已加载子模块（如远程协助）提供的复制图标（悬停可看说明），把整串 endpoint… 发给您；或让对方在终端执行 stardust status，复制「节点票据」一行（脚本可用 stardust status --json 取 ticket）。</div>
-              <div data-i="dash.peerHelp2">怎么添加：把对方票据粘贴到上面的输入框 → 点「添加对等节点」；双方都启动时通过 gossip 发现主题互相认识，列表会显示在线状态。也可以让对方把您的票据（上方本机票据卡片）添加为对等节点，双方互加更稳妥。</div>
-              <div data-i="dash.peerHelp3">命令行等价方式：添加 stardust peer add "&lt;对方票据&gt;"；查看 stardust peer list。仅当本机启用公共 relay / 地址发现时才能只填节点 ID；局域网直连或 --no-relay 场景请务必使用完整票据。</div>
-              <div data-i="dash.peerHelp4">互认后自动复用：高匿名社交（social）、本地服务转发（tunnel）、工作成果同步（sync）、重复文件清理（dedup）、子模块按需获取（rcm/mplay 等）以及主程序/子模块升级，都会复用这份对等节点连接，无需在各子模块里重复添加。</div>
+              <div data-i="dash.peerHelp1">从哪获得对方的邀请链接（主程序 core 功能，无需启用任何应用）：让对方在自己电脑打开「星尘之网」→ 左侧菜单「仪表盘」→「邀请链接」卡片 → 点已启用应用（如远程协助）提供的复制图标（悬停可看说明），把整串 endpoint… 发给您；或让对方在终端执行 stardust status，复制「邀请链接」一行（脚本可用 stardust status --json 取 ticket）。</div>
+              <div data-i="dash.peerHelp2">怎么添加：把对方邀请链接粘贴到上面的输入框 → 点「添加联系人」；双方都启动时通过 gossip 发现主题互相认识，列表会显示在线状态。也可以让对方把您的邀请链接（上方本机邀请链接卡片）添加为联系人，双方互加更稳妥。</div>
+              <div data-i="dash.peerHelp3">命令行等价方式：添加 stardust peer add "&lt;对方邀请链接&gt;"；查看 stardust peer list。仅当本机启用公共 relay / 地址发现时才能只填设备号；局域网直连或 --no-relay 场景请务必使用完整邀请链接。</div>
+              <div data-i="dash.peerHelp4">互认后自动复用：加密聊天（social）、本地服务转发（tunnel）、工作成果同步（sync）、重复文件清理（dedup）、应用自动获取（rcm/mplay 等）以及主程序/应用升级，都会复用这份联系人连接，无需在各应用里重复添加。</div>
             </div>
             <div id="peers-table"></div>
           </div>
           <div class="card">
-            <h3><span data-i="ev.title">实时事件</span> <span class="sub" data-i="ev.sub">来自所有子模块的推送（SSE）</span></h3>
+            <h3><span data-i="ev.title">实时事件</span> <span class="sub" data-i="ev.sub">来自所有应用的推送（SSE）</span></h3>
             <div class="log" id="event-log"><div class="empty" data-i="ev.empty">暂无事件</div></div>
           </div>
+        </div>
+        <div class="card" id="devices-card" style="margin-bottom:16px">
+          <h3><span data-i="dev.title">多端同步</span> <span class="sub" data-i="dev.sub">让手机、公司电脑、家里电脑上的加密聊天记录自动保持一致</span></h3>
+          <div class="row" style="margin-bottom:8px;align-items:center">
+            <span class="chip" id="dev-state">–</span>
+            <button class="primary" id="btn-dev-pair" onclick="devPairStart()" data-i="dev.pairStart">在这台设备上生成配对码</button>
+            <button class="sm" id="btn-dev-sync" onclick="devSyncNow()" data-i="dev.syncNow">立即同步</button>
+            <button class="sm ghost" id="btn-dev-unlink" onclick="devUnlink()" data-i="dev.unlink">解除全部配对</button>
+          </div>
+          <div id="dev-pending" class="hint" style="display:none;margin-bottom:8px"></div>
+          <div class="row" style="margin-bottom:8px">
+            <input type="text" id="dev-code" data-i-ph="dev.joinPh" placeholder="输入 8 位配对码" maxlength="12" style="flex:0 0 200px">
+            <input type="text" id="dev-name" data-i-ph="dev.joinNamePh" placeholder="给这台设备起个名字（如：我的手机）" maxlength="48" style="flex:1">
+            <button class="primary" id="btn-dev-join" onclick="devJoin()" data-i="dev.joinBtn">加入</button>
+          </div>
+          <div id="devices-table"></div>
         </div>
       </section>
 
@@ -226,22 +242,22 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       <section class="view" id="view-policy">
         <div class="grid g2" style="margin-bottom:16px">
           <div class="card">
-            <h3><span data-i="policy.basic">基础策略</span> <span class="sub" data-i="policy.basicSub">保存后立即生效（policy.json）</span></h3>
+            <h3><span data-i="policy.basic">基本设置</span> <span class="sub" data-i="policy.basicSub">保存后立即生效（policy.json）</span></h3>
             <div class="grid" style="gap:10px">
               <div>
-                <div class="sm muted" style="margin-bottom:6px" data-i="policy.wl">允许加载的子程序白名单</div>
+                <div class="sm muted" style="margin-bottom:6px" data-i="policy.wl">允许启用的应用</div>
                 <div class="row" id="pol-whitelist"></div>
               </div>
               <div class="row">
-                <label class="check"><input type="checkbox" id="pol-dist"><span data-i="policy.dist">允许 P2P 子程序分发</span></label>
+                <label class="check"><input type="checkbox" id="pol-dist"><span data-i="policy.dist">允许 P2P 应用分发</span></label>
                 <label class="check"><input type="checkbox" id="pol-streams"><span data-i="policy.streams">接受入站应用流（本地服务转发）</span></label>
               </div>
               <div class="grid g3" style="gap:10px">
-                <label class="f"><span data-i="policy.minTrust">分发最低信任分</span><input type="number" id="pol-minTrust"></label>
-                <label class="f"><span data-i="policy.ban">封禁阈值（低于则拒）</span><input type="number" id="pol-ban"></label>
-                <label class="f"><span data-i="policy.init">初始信任分</span><input type="number" id="pol-init"></label>
+                <label class="f"><span data-i="policy.minTrust">分发最低信誉分</span><input type="number" id="pol-minTrust"></label>
+                <label class="f"><span data-i="policy.ban">拉黑阈值（低于则拒）</span><input type="number" id="pol-ban"></label>
+                <label class="f"><span data-i="policy.init">初始信誉分</span><input type="number" id="pol-init"></label>
               </div>
-              <div class="row"><button class="primary" onclick="savePolicy()" data-i="policy.save">保存基础策略</button></div>
+              <div class="row"><button class="primary" onclick="savePolicy()" data-i="policy.save">保存基本设置</button></div>
             </div>
           </div>
           <div class="card">
@@ -260,9 +276,9 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
 
         <div class="grid g2">
           <div class="card">
-            <h3><span data-i="policy.trust">信任分账本</span> <span class="sub" data-i="policy.trustSub">奖惩记录（正数奖励，负数惩罚）</span></h3>
+            <h3><span data-i="policy.trust">信誉分账本</span> <span class="sub" data-i="policy.trustSub">奖惩记录（正数奖励，负数惩罚）</span></h3>
             <div class="row" style="margin-bottom:10px">
-              <input type="text" id="tr-peer" data-i-ph="policy.peerPh" placeholder="节点 ID" style="flex:1">
+              <input type="text" id="tr-peer" data-i-ph="policy.peerPh" placeholder="设备号" style="flex:1">
               <input type="number" id="tr-delta" value="10" style="width:90px">
               <input type="text" id="tr-reason" value="人工调整" style="width:130px">
               <button class="primary sm" onclick="trustAdjust()" data-i="policy.adjust">调整</button>
@@ -270,10 +286,10 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
             <div id="trust-table"></div>
           </div>
           <div class="card">
-            <h3><span data-i="policy.blocked">封禁管理</span> <span class="sub" data-i="policy.blockedSub">封禁后拒绝该节点全部请求</span></h3>
+            <h3><span data-i="policy.blocked">拉黑管理</span> <span class="sub" data-i="policy.blockedSub">拉黑后拒绝该设备全部请求</span></h3>
             <div class="row" style="margin-bottom:10px">
-              <input type="text" id="blk-peer" data-i-ph="policy.peerPh" placeholder="节点 ID" style="flex:1">
-              <button class="danger sm" onclick="blockPeer()" data-i="policy.block">封禁</button>
+              <input type="text" id="blk-peer" data-i-ph="policy.peerPh" placeholder="设备号" style="flex:1">
+              <button class="danger sm" onclick="blockPeer()" data-i="policy.block">拉黑</button>
             </div>
             <div id="blocked-list"></div>
           </div>
@@ -284,15 +300,15 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       <section class="view" id="view-config">
         <div class="grid g2" style="margin-bottom:16px">
           <div class="card">
-            <h3><span data-i="cfg.title">节点参数</span> <span class="sub">config.json</span></h3>
+            <h3><span data-i="cfg.title">设备设置</span> <span class="sub">config.json</span></h3>
             <div class="grid" style="gap:10px">
               <label class="check"><input type="checkbox" id="cfg-relay"><span data-i="cfg.relay">使用公共 relay 与地址发现（N0）</span></label>
               <label class="f"><span data-i="cfg.alpn">ALPN 前缀</span><input type="text" id="cfg-alpn" placeholder="/stardust/1"></label>
-              <label class="f"><span data-i="cfg.peers">引导节点列表（每行一个票据或节点 ID）</span><textarea id="cfg-peers" rows="4"></textarea>
-                <span class="hint" data-i="cfg.peersHelp">票据来源与「仪表盘 → 添加对等节点」相同：对方在 仪表盘 → 节点票据 点「复制」，或对方终端执行 stardust status 复制「节点票据」（主程序 core 功能，不需要任何子模块）。每行填一个，保存后用于启动/重连时自动加入这些节点；与「添加对等节点」写入的是同一份对等节点列表。</span>
+              <label class="f"><span data-i="cfg.peers">引导设备列表（每行一个邀请链接或设备号）</span><textarea id="cfg-peers" rows="4"></textarea>
+                <span class="hint" data-i="cfg.peersHelp">邀请链接来源与「仪表盘 → 添加联系人」相同：对方在 仪表盘 → 邀请链接 点「复制」，或对方终端执行 stardust status 复制「邀请链接」（主程序 core 功能，不需要任何应用）。每行填一个，保存后用于启动/重连时自动加入这些设备；与「添加联系人」写入的是同一份联系人列表。</span>
               </label>
-              <label class="f"><span data-i="cfg.enabled">下次启动自动加载的子程序（逗号分隔）</span><input type="text" id="cfg-enabled" placeholder="留空 = 全部按需加载，如 social,rcm">
-                <span class="hint" data-i="cfg.enabledHelp">默认留空：只启动主程序，其他子模块在「仪表盘 → 子模块」卡片点「加载」时按需从 sdn / GitHub / 对等节点获取并校验。这里填写的名称会在下次启动自动加载（一般无需手工填写）。</span>
+              <label class="f"><span data-i="cfg.enabled">下次启动自动启用的应用（逗号分隔）</span><input type="text" id="cfg-enabled" placeholder="留空 = 全部按需启用，如 social,rcm">
+                <span class="hint" data-i="cfg.enabledHelp">默认留空：只启动主程序，其他应用在「仪表盘 → 应用」卡片点「启用」时按需从 sdn / GitHub / 联系人获取并校验。这里填写的名称会在下次启动自动启用（一般无需手工填写）。</span>
               </label>
               <div class="row"><button class="primary" onclick="saveConfig()" data-i="cfg.save">保存参数</button><span class="hint" id="cfg-note"></span></div>
             </div>
@@ -303,8 +319,8 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
             <hr style="border:none;border-top:1px solid var(--line);margin:14px 0">
             <h3 style="color:#ff9aa4" data-i="cfg.danger">危险操作</h3>
             <div class="row">
-              <button class="danger" onclick="stopDaemon()" data-i="cfg.stop">停止守护进程</button>
-              <span class="hint" data-i="cfg.stopHint">停止后所有子模块下线；再执行任意子程序命令或重启控制台会自动重新拉起。</span>
+              <button class="danger" onclick="stopDaemon()" data-i="cfg.stop">停止后台服务</button>
+              <span class="hint" data-i="cfg.stopHint">停止后所有应用下线；再执行任意应用命令或重启控制台会自动重新拉起。</span>
             </div>
           </div>
         </div>
@@ -314,17 +330,17 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       <section class="view" id="view-net">
         <div class="grid g2" style="margin-bottom:16px">
           <div class="card">
-            <h3><span data-i="net.quality">优质节点</span> <span class="sub" data-i="net.qualitySub">综合分达到门槛且信任分达标的节点承担目录 / 版本 / 频道缓存推送与优先路由</span></h3>
+            <h3><span data-i="net.quality">加速节点</span> <span class="sub" data-i="net.qualitySub">综合分达到门槛且信誉分达标的设备承担目录 / 版本 / 频道缓存推送与优先路由</span></h3>
             <div class="kv" id="net-quality-kv"></div>
             <div class="grid g3" style="gap:10px;margin-top:12px">
-              <label class="f"><span data-i="net.minScore">优质门槛（0–1000）</span><input type="number" id="net-min-score" min="0" max="1000"></label>
-              <label class="f"><span data-i="net.minTrust">最低信任分</span><input type="number" id="net-min-trust" min="-100" max="100"></label>
+              <label class="f"><span data-i="net.minScore">加速节点门槛（0–1000）</span><input type="number" id="net-min-score" min="0" max="1000"></label>
+              <label class="f"><span data-i="net.minTrust">最低信誉分</span><input type="number" id="net-min-trust" min="-100" max="100"></label>
               <label class="f"><span data-i="net.maxDir">目录上限</span><input type="number" id="net-max-dir" min="4" max="256"></label>
             </div>
             <div class="row" style="margin-top:10px">
-              <label class="check"><input type="checkbox" id="net-enabled"><span data-i="net.enabled">启用优质节点功能</span></label>
-              <label class="check"><input type="checkbox" id="net-force"><span data-i="net.force">强制本节点为优质节点</span></label>
-              <button class="primary" onclick="saveQuality()" data-i="net.save">保存优质节点设置</button>
+              <label class="check"><input type="checkbox" id="net-enabled"><span data-i="net.enabled">启用加速节点功能</span></label>
+              <label class="check"><input type="checkbox" id="net-force"><span data-i="net.force">强制本设备为加速节点</span></label>
+              <button class="primary" onclick="saveQuality()" data-i="net.save">保存加速节点设置</button>
             </div>
           </div>
           <div class="card">
@@ -339,11 +355,11 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
         </div>
         <div class="grid g2">
           <div class="card">
-            <h3><span data-i="net.directory">活跃节点目录</span> <span class="sub" data-i="net.directorySub">优质节点缓存并推送给新上线节点</span></h3>
+            <h3><span data-i="net.directory">活跃联系人目录</span> <span class="sub" data-i="net.directorySub">加速节点缓存并推送给新上线设备</span></h3>
             <div id="net-directory"></div>
           </div>
           <div class="card">
-            <h3><span data-i="net.peers">节点质量与路由</span> <span class="sub" data-i="net.peersSub">按综合分排序；gossip 引导与 P2P 分发优先走优质节点</span></h3>
+            <h3><span data-i="net.peers">联系人质量与路由</span> <span class="sub" data-i="net.peersSub">按综合分排序；gossip 引导与 P2P 分发优先走加速节点</span></h3>
             <div id="net-peers"></div>
           </div>
         </div>
@@ -364,96 +380,96 @@ const I18N = {
   "brand.name": "星尘之网",
   "brand.sub": "Stardust Net · 去中心化 P2P",
   "nav.dash": "仪表盘",
-  "nav.sec.modules": "子模块",
-  "nav.social": "高匿名社交",
+  "nav.sec.modules": "应用",
+  "nav.social": "加密聊天",
   "nav.tunnel": "本地服务转发",
   "nav.sync": "工作成果同步",
   "nav.dedup": "重复文件清理",
   "nav.sec.core": "主程序",
-  "nav.policy": "策略库",
-  "nav.config": "节点参数",
-  "side.checking": "守护进程：检查中…",
-  "side.running": "守护进程：运行中",
-  "side.stopped": "守护进程：未运行",
-  "top.peers": "在线节点",
+  "nav.policy": "安全与权限",
+  "nav.config": "设备设置",
+  "side.checking": "后台服务：检查中…",
+  "side.running": "后台服务：运行中",
+  "side.stopped": "后台服务：未运行",
+  "top.peers": "在线联系人",
   "top.relay": "网络模式",
   "relay.on": "公共 relay",
   "relay.off": "仅直连",
-  "top.plugins": "已加载模块",
+  "top.plugins": "已启用应用",
   "top.none": "无",
   "btn.refresh": "刷新",
   "btn.copy": "复制",
-  "dash.ticketHiddenHint": "节点票据默认隐藏；加载并注册了复制扩展的子模块后会在此显示图标与使用说明。",
-  "dash.nodeId": "节点 ID",
-  "dash.peersMetric": "在线节点 / 已知",
-  "dash.loaded": "已加载子模块",
+  "dash.ticketHiddenHint": "邀请链接默认隐藏；启用并注册了复制扩展的应用后会在此显示图标与使用说明。",
+  "dash.nodeId": "设备号",
+  "dash.peersMetric": "在线联系人 / 已知",
+  "dash.loaded": "已启用应用",
   "dash.streams": "转发监听 / 应用流",
-  "dash.ticket": "节点票据",
-  "dash.ticketSub": "把这串票据发给对方，或让对方在「添加对等节点」中粘贴",
-  "dash.ticketHelp1": "这是什么：本机在当前网络中的「联系地址」，形如 endpoint…（包含节点 ID 与可直连/打洞地址）。对等节点之间靠它建立首次连接。",
-  "dash.ticketHelp2": "从哪获得：① 就是本卡片，点右侧「复制」发给对方；② 或在本机终端执行 stardust status，复制输出中的「节点票据」一行（脚本可用 stardust status --json 取 ticket 字段）。",
-  "dash.ticketHelp3": "属于哪个模块：这是主程序 core 自带功能（当前菜单：仪表盘 → 节点票据），不需要加载 social / tunnel / sync / dedup / rcm / mplay 等任何子模块；子模块互通后会自动复用这条 P2P 连接。",
-  "dash.modules": "子模块",
-  "dash.modulesSub": "勾选即加载并持久化到 config.json；卸载即退订其所有主题",
-  "dash.peers": "对等节点",
-  "dash.peersSub": "添加票据后经 gossip 发现主题互相认识",
-  "dash.peerPh": "粘贴对方的完整节点票据（以 endpoint… 开头）或节点 ID",
-  "dash.peerHelp1": "从哪获得对方的票据（主程序 core 功能，无需加载任何子模块）：让对方在自己电脑打开「星尘之网」→ 左侧菜单「仪表盘」→「节点票据」卡片 → 点已加载子模块（如远程协助）提供的复制图标（悬停可看说明），把整串 endpoint… 发给您；或让对方在终端执行 stardust status，复制「节点票据」一行（脚本可用 stardust status --json 取 ticket）。",
-  "dash.peerHelp2": "怎么添加：把对方票据粘贴到上面的输入框 → 点「添加对等节点」；双方都启动时通过 gossip 发现主题互相认识，列表会显示在线状态。也可以让对方把您的票据（上方本机票据卡片）添加为对等节点，双方互加更稳妥。",
-  "dash.peerHelp3": "命令行等价方式：添加 stardust peer add \"<对方票据>\"；查看 stardust peer list。仅当本机启用公共 relay / 地址发现时才能只填节点 ID；局域网直连或 --no-relay 场景请务必使用完整票据。",
-  "dash.peerHelp4": "互认后自动复用：高匿名社交（social）、本地服务转发（tunnel）、工作成果同步（sync）、重复文件清理（dedup）、子模块按需获取（rcm/mplay 等）以及主程序/子模块升级，都会复用这份对等节点连接，无需在各子模块里重复添加。",
-  "dash.addPeer": "添加对等节点",
-  "peers.node": "节点",
+  "dash.ticket": "邀请链接",
+  "dash.ticketSub": "把这串邀请链接发给对方，或让对方在「添加联系人」中粘贴",
+  "dash.ticketHelp1": "这是什么：本机在当前网络中的「联系地址」，形如 endpoint…（包含设备号 与可直连/打洞地址）。联系人之间靠它建立首次连接。",
+  "dash.ticketHelp2": "从哪获得：① 就是本卡片，点右侧「复制」发给对方；② 或在本机终端执行 stardust status，复制输出中的「邀请链接」一行（脚本可用 stardust status --json 取 ticket 字段）。",
+  "dash.ticketHelp3": "属于哪个模块：这是主程序 core 自带功能（当前菜单：仪表盘 → 邀请链接），不需要启用 social / tunnel / sync / dedup / rcm / mplay 等任何应用；应用互通后会自动复用这条 P2P 连接。",
+  "dash.modules": "应用",
+  "dash.modulesSub": "勾选即启用并持久化到 config.json；停用即退订其所有主题",
+  "dash.peers": "联系人",
+  "dash.peersSub": "添加邀请链接后经 gossip 发现主题互相认识",
+  "dash.peerPh": "粘贴对方的完整邀请链接（以 endpoint… 开头）或设备号",
+  "dash.peerHelp1": "从哪获得对方的邀请链接（主程序 core 功能，无需启用任何应用）：让对方在自己电脑打开「星尘之网」→ 左侧菜单「仪表盘」→「邀请链接」卡片 → 点已启用应用（如远程协助）提供的复制图标（悬停可看说明），把整串 endpoint… 发给您；或让对方在终端执行 stardust status，复制「邀请链接」一行（脚本可用 stardust status --json 取 ticket）。",
+  "dash.peerHelp2": "怎么添加：把对方邀请链接粘贴到上面的输入框 → 点「添加联系人」；双方都启动时通过 gossip 发现主题互相认识，列表会显示在线状态。也可以让对方把您的邀请链接（上方本机邀请链接卡片）添加为联系人，双方互加更稳妥。",
+  "dash.peerHelp3": "命令行等价方式：添加 stardust peer add \"<对方邀请链接>\"；查看 stardust peer list。仅当本机启用公共 relay / 地址发现时才能只填设备号；局域网直连或 --no-relay 场景请务必使用完整邀请链接。",
+  "dash.peerHelp4": "互认后自动复用：加密聊天（social）、本地服务转发（tunnel）、工作成果同步（sync）、重复文件清理（dedup）、应用自动获取（rcm/mplay 等）以及主程序/应用升级，都会复用这份联系人连接，无需在各应用里重复添加。",
+  "dash.addPeer": "添加联系人",
+  "peers.node": "设备",
   "peers.status": "状态",
   "peers.seen": "最近活跃",
   "peers.online": "在线",
   "peers.offline": "离线",
-  "peers.empty": "尚无对等节点。把上方「节点票据」发给对方，或按上面说明取得对方票据后粘贴到输入框添加。",
+  "peers.empty": "尚无联系人。把上方「邀请链接」发给对方，或按上面说明取得对方邀请链接后粘贴到输入框添加。",
   "ev.title": "实时事件",
-  "ev.sub": "来自所有子模块的推送（SSE）",
+  "ev.sub": "来自所有应用的推送（SSE）",
   "ev.empty": "暂无事件",
-  "plugin.load": "加载",
+  "plugin.load": "启用",
   "plugin.checking": "检查更新中…",
-  "plugin.unload": "卸载",
-  "plugin.standalone": "独立窗口",
-  "plugin.standaloneTip": "在独立窗口运行该子模块，与主窗口及其他子模块互不影响",
+  "plugin.unload": "停用",
+  "plugin.standalone": "新窗口",
+  "plugin.standaloneTip": "在新窗口运行该应用，与主窗口及其他应用互不影响",
   "plugin.standaloneBlocked": "浏览器拦截了弹出窗口，请允许此站点弹窗",
-  "standalone.gone": "该子模块未加载或已卸载；在控制台点击「加载」后此窗口会自动恢复。",
+  "standalone.gone": "该应用未启用或已停用；在控制台点击「启用」后此窗口会自动恢复。",
   "plugin.running": "运行中",
   "plugin.stopped": "已停止",
   "plugin.notInstalled": "未安装",
-  "plugin.loadOnDemand": "未安装 · 加载时按需获取",
-  "plugin.blocked": "白名单禁用",
+  "plugin.loadOnDemand": "未安装 · 启用时自动获取",
+  "plugin.blocked": "允许列表禁用",
   "plugin.localOnly": "仅本地",
-  "plugin.wlHint": "不在策略白名单：请在「策略库」勾选后保存",
-  "plugin.social.desc": "高匿名社交：公开/匿名频道聊天，图片、视频、文件 P2P 传输，发现规则、头像。",
-  "plugin.tunnel.desc": "本地服务转发：把内网 Web/SSH/桌面/数据库映射为 txxx://名.数字，任何对等节点可访问。",
+  "plugin.wlHint": "不在允许列表：请在「安全与权限」勾选后保存",
+  "plugin.social.desc": "加密聊天：公开/匿名频道聊天，图片、视频、文件 P2P 传输，发现规则、头像。",
+  "plugin.tunnel.desc": "本地服务转发：把内网 Web/SSH/桌面/数据库映射为 txxx://名.数字，任何联系人可访问。",
   "plugin.sync.desc": "工作成果同步：类 Syncthing 的多设备目录同步，密码派生加密频道，冲突保留副本。",
   "plugin.dedup.desc": "重复文件清理：相同文件只留一个真身，其余硬链接；空文件与临时文件进回收站（本地执行）。",
-  "plugin.rcm.desc": "Remote Connect Manager：在控制台内嵌 SSH/VNC/RDP/Telnet 连接管理台（连接卡片、历史截图、Netcat 等），按需加载。",
-  "plugin.mplay.desc": "mplay 媒体库：自托管音视频媒体库与播放器（歌词字幕、DLNA / OpenSubsonic、多用户、P2P 曲库共享），在控制台内嵌，按需加载。",
-  "plugin.assist.desc": "远程协助：聊天头像或任意位置右键发起邀请，对方点击接受后无需密码，经加密 P2P 流实时查看并操作发起方桌面（本机启动远程桌面服务并映射），按需加载。",
-  "plugin.third.desc": "第三方子模块",
-  "toast.ticketCopied": "票据已复制",
+  "plugin.rcm.desc": "Remote Connect Manager：在控制台内嵌 SSH/VNC/RDP/Telnet 连接管理台（连接卡片、历史截图、Netcat 等），按需启用。",
+  "plugin.mplay.desc": "mplay 媒体库：自托管音视频媒体库与播放器（歌词字幕、DLNA / OpenSubsonic、多用户、P2P 曲库共享），在控制台内嵌，按需启用。",
+  "plugin.assist.desc": "远程协助：聊天头像或任意位置右键发起邀请，对方点击接受后无需密码，经加密 P2P 流实时查看并操作发起方桌面（本机启动远程桌面服务并映射），按需启用。",
+  "plugin.third.desc": "第三方应用",
+  "toast.ticketCopied": "邀请链接已复制",
   "toast.copied": "已复制",
   "toast.nothingCopy": "没有可复制的内容",
   "toast.copyFail": "复制失败",
   "toast.unauthorized": "访问令牌无效：请用控制台启动时打印的完整地址打开",
   "toast.connectFail": "无法连接控制台服务",
   "toast.fail": "操作失败",
-  "toast.daemonDown": "守护进程未运行",
-  "toast.pluginLoaded": "子模块 {name} 已加载",
-  "toast.pluginUnloaded": "子模块 {name} 已卸载",
-  "toast.needTicket": "请先粘贴节点票据",
-  "toast.peerAdded": "已添加对等节点 {id}",
-  "toast.stopConfirm": "确定停止守护进程？所有子模块将下线。",
+  "toast.daemonDown": "后台服务未运行",
+  "toast.pluginLoaded": "应用 {name} 已启用",
+  "toast.pluginUnloaded": "应用 {name} 已停用",
+  "toast.needTicket": "请先粘贴邀请链接",
+  "toast.peerAdded": "已添加联系人 {id}",
+  "toast.stopConfirm": "确定停止后台服务？所有应用将下线。",
   "toast.stopSent": "已发送停止指令",
   "toast.refreshed": "已刷新",
   "toast.pluginChecking": "正在检查 {name} 的最新版本（sdn / GitHub / P2P）…",
-  "toast.pluginUpdated": "{name} 已更新 {from} → {to}（来源 {src}）并加载",
-  "toast.pluginUpToDate": "{name} 已加载（已检查 sdn / GitHub / P2P，无更新）",
-  "toast.pluginUpdateFail": "{name} 已加载本地版本（更新失败：{e}）",
-  "plugin.note.restart": "已保存；部分参数重启守护进程后生效（stardust stop 后再执行任意命令）",
+  "toast.pluginUpdated": "{name} 已更新 {from} → {to}（来源 {src}）并启用",
+  "toast.pluginUpToDate": "{name} 已启用（已检查 sdn / GitHub / P2P，无更新）",
+  "toast.pluginUpdateFail": "{name} 已启用本地版本（更新失败：{e}）",
+  "plugin.note.restart": "已保存；部分参数重启后台服务后生效（stardust stop 后再执行任意命令）",
   "plugin.note.saved": "已保存",
   "ev.fileReceived": "收到文件 {name}：{path}",
   "ev.fileFailed": "文件接收失败 {name}: {error}",
@@ -464,15 +480,15 @@ const I18N = {
   "gender.m": "男",
   "gender.f": "女",
   "gender.o": "其他",
-  "policy.basic": "基础策略",
+  "policy.basic": "基本设置",
   "policy.basicSub": "保存后立即生效（policy.json）",
-  "policy.wl": "允许加载的子程序白名单（不在白名单的模块拒绝加载）",
-  "policy.dist": "允许 P2P 子程序分发",
+  "policy.wl": "允许启用的应用（不在允许列表的应用无法启用）",
+  "policy.dist": "允许 P2P 应用分发",
   "policy.streams": "接受入站应用流（本地服务转发）",
-  "policy.minTrust": "分发最低信任分",
-  "policy.ban": "封禁阈值（低于则拒）",
-  "policy.init": "初始信任分",
-  "policy.save": "保存基础策略",
+  "policy.minTrust": "分发最低信誉分",
+  "policy.ban": "拉黑阈值（低于则拒）",
+  "policy.init": "初始信誉分",
+  "policy.save": "保存基本设置",
   "policy.limits": "资源限额",
   "policy.limitsSub": "单位：字节 / 个数",
   "lim.max_blob_bytes": "单 blob 上限（默认 8 GiB = 8589934592）",
@@ -482,38 +498,38 @@ const I18N = {
   "lim.max_streams_per_peer": "每对端并发应用流（默认 64）",
   "lim.max_stream_opens_per_min": "每对端每分钟打开流数（默认 240）",
   "policy.saveLimits": "保存限额",
-  "policy.trust": "信任分账本",
+  "policy.trust": "信誉分账本",
   "policy.trustSub": "奖惩记录（正数奖励，负数惩罚）",
-  "policy.peerPh": "节点 ID",
+  "policy.peerPh": "设备号",
   "policy.adjust": "调整",
-  "policy.blocked": "封禁管理",
-  "policy.blockedSub": "封禁后拒绝该节点全部请求",
-  "policy.block": "封禁",
+  "policy.blocked": "拉黑管理",
+  "policy.blockedSub": "拉黑后拒绝该设备全部请求",
+  "policy.block": "拉黑",
   "policy.unblock": "解除",
   "policy.trustEmpty": "暂无奖惩记录",
-  "policy.blockedEmpty": "没有被封禁的节点",
-  "policy.col.peer": "节点",
-  "policy.col.score": "信任分",
+  "policy.blockedEmpty": "没有被拉黑的设备",
+  "policy.col.peer": "设备",
+  "policy.col.score": "信誉分",
   "policy.col.last": "最近奖惩",
-  "policy.col.blocked": "已封禁节点",
-  "policy.needId": "需要节点 ID 与非零分值",
-  "policy.needPeer": "请填写节点 ID",
-  "policy.saved": "基础策略已保存并生效",
+  "policy.col.blocked": "已拉黑设备",
+  "policy.needId": "需要设备号 与非零分值",
+  "policy.needPeer": "请填写设备号",
+  "policy.saved": "基本设置已保存并生效",
   "policy.limitsSaved": "资源限额已保存并生效",
-  "policy.wlMin": "白名单至少保留一个子模块",
-  "policy.adjusted": "信任分已调整",
-  "policy.blockedToast": "已封禁",
-  "policy.unblockedToast": "已解除封禁",
-  "cfg.title": "节点参数",
-  "cfg.relay": "使用公共 relay 与地址发现（N0）；关闭后仅直连，需手动 peer add 票据",
+  "policy.wlMin": "允许列表至少保留一个应用",
+  "policy.adjusted": "信誉分已调整",
+  "policy.blockedToast": "已拉黑",
+  "policy.unblockedToast": "已解除拉黑",
+  "cfg.title": "设备设置",
+  "cfg.relay": "使用公共 relay 与地址发现（N0）；关闭后仅直连，需手动 peer add 邀请链接",
   "cfg.alpn": "ALPN 前缀",
-  "cfg.peers": "引导节点列表（每行一个票据或节点 ID）",
-  "cfg.peersHelp": "票据来源与「仪表盘 → 添加对等节点」相同：对方在 仪表盘 → 节点票据 点「复制」，或对方终端执行 stardust status 复制「节点票据」（主程序 core 功能，不需要任何子模块）。每行填一个，保存后用于启动/重连时自动加入这些节点；与「添加对等节点」写入的是同一份对等节点列表。",
-  "cfg.enabled": "下次启动自动加载的子程序（逗号分隔）",
-  "cfg.enabledHelp": "默认留空：只启动主程序，其他子模块在「仪表盘 → 子模块」卡片点「加载」时按需从 sdn / GitHub / 对等节点获取并校验。这里填写的名称会在下次启动自动加载（一般无需手工填写）。",
+  "cfg.peers": "引导设备列表（每行一个邀请链接或设备号）",
+  "cfg.peersHelp": "邀请链接来源与「仪表盘 → 添加联系人」相同：对方在 仪表盘 → 邀请链接 点「复制」，或对方终端执行 stardust status 复制「邀请链接」（主程序 core 功能，不需要任何应用）。每行填一个，保存后用于启动/重连时自动加入这些设备；与「添加联系人」写入的是同一份联系人列表。",
+  "cfg.enabled": "下次启动自动启用的应用（逗号分隔）",
+  "cfg.enabledHelp": "默认留空：只启动主程序，其他应用在「仪表盘 → 应用」卡片点「启用」时按需从 sdn / GitHub / 联系人获取并校验。这里填写的名称会在下次启动自动启用（一般无需手工填写）。",
   "cfg.save": "保存参数",
   "cfg.runtime": "运行信息",
-  "cfg.info.node": "节点 ID",
+  "cfg.info.node": "设备号",
   "cfg.info.dir": "数据目录",
   "cfg.info.file": "配置文件",
   "cfg.info.alpn": "实际 ALPN",
@@ -522,35 +538,35 @@ const I18N = {
   "cfg.info.mode": "网络模式",
   "cfg.info.modeRelay": "公共 relay + 地址发现",
   "cfg.info.modeDirect": "仅直连（无 relay）",
-  "cfg.info.plugins": "已加载子模块",
+  "cfg.info.plugins": "已启用应用",
   "cfg.danger": "危险操作",
-  "cfg.stop": "停止守护进程",
-  "cfg.stopHint": "停止后所有子模块下线；再执行任意子程序命令或重启控制台会自动重新拉起。",
-  "cfg.saved": "节点参数已保存",
-  "cfg.savedRestart": "已保存；部分参数重启守护进程后生效",
+  "cfg.stop": "停止后台服务",
+  "cfg.stopHint": "停止后所有应用下线；再执行任意应用命令或重启控制台会自动重新拉起。",
+  "cfg.saved": "设备设置已保存",
+  "cfg.savedRestart": "已保存；部分参数重启后台服务后生效",
   "cfg.note": "已保存",
   "reason.default": "人工调整",
   "lang.switch": "切换语言",
-  "nav.net": "优质节点与升级",
-  "net.quality": "优质节点",
-  "net.qualitySub": "综合分达到门槛且信任分达标的节点承担目录 / 版本 / 频道缓存推送与优先路由",
+  "nav.net": "加速节点与升级",
+  "net.quality": "加速节点",
+  "net.qualitySub": "综合分达到门槛且信誉分达标的设备承担目录 / 版本 / 频道缓存推送与优先路由",
   "net.score": "综合分",
-  "net.trust": "信任分",
+  "net.trust": "信誉分",
   "net.uptime": "在线资历",
   "net.disk": "磁盘空闲 / 总量",
   "net.bw": "实测下载吞吐",
   "net.cached": "缓存公开频道数",
-  "net.dirSize": "已缓存节点数",
-  "net.isQuality": "优质节点",
-  "net.notQuality": "普通节点",
-  "net.q": "优质",
-  "net.minScore": "优质门槛（0–1000）",
-  "net.minTrust": "最低信任分",
+  "net.dirSize": "已缓存设备数",
+  "net.isQuality": "加速节点",
+  "net.notQuality": "普通设备",
+  "net.q": "加速",
+  "net.minScore": "加速节点门槛（0–1000）",
+  "net.minTrust": "最低信誉分",
   "net.maxDir": "目录上限",
-  "net.enabled": "启用优质节点功能",
-  "net.force": "强制本节点为优质节点",
-  "net.save": "保存优质节点设置",
-  "net.saved": "优质节点设置已保存",
+  "net.enabled": "启用加速节点功能",
+  "net.force": "强制本设备为加速节点",
+  "net.save": "保存加速节点设置",
+  "net.saved": "加速节点设置已保存",
   "net.release": "主程序版本与独立升级",
   "net.releaseSub": "校验信息只信任 GitHub 发布版本 checksums.json",
   "net.current": "当前版本",
@@ -561,119 +577,146 @@ const I18N = {
   "net.no": "否（STARDUST_UPDATE_CHECK=0）",
   "net.check": "检查更新",
   "net.apply": "下载并升级主程序",
-  "net.applyConfirm": "将从 GitHub Release 下载并校验新版本主程序，校验通过后替换并重启守护进程。继续？",
+  "net.applyConfirm": "将从 GitHub Release 下载并校验新版本主程序，校验通过后替换并重启后台服务。继续？",
   "net.upToDate": "已是最新版本",
   "net.hasUpdate": "发现新版本",
   "net.checkFail": "检查更新失败",
   "net.applyDisabled": "更新功能已关闭（STARDUST_UPDATE_CHECK=0）",
-  "net.applyOk": "升级完成，守护进程正在重启…",
+  "net.applyOk": "升级完成，后台服务正在重启…",
   "net.applyFail": "升级失败",
-  "net.directory": "活跃节点目录",
-  "net.directorySub": "优质节点缓存并推送给新上线节点",
-  "net.peers": "节点质量与路由",
-  "net.peersSub": "按综合分排序；gossip 引导与 P2P 分发优先走优质节点",
-  "net.col.node": "节点",
+  "net.directory": "活跃联系人目录",
+  "net.directorySub": "加速节点缓存并推送给新上线设备",
+  "net.peers": "联系人质量与路由",
+  "net.peersSub": "按综合分排序；gossip 引导与 P2P 分发优先走加速节点",
+  "net.col.node": "设备",
   "net.col.score": "综合分",
   "net.col.ver": "版本 / 平台",
   "net.col.seen": "最近活跃",
-  "net.dirEmpty": "目录为空（等待优质节点推送或对等节点上线）",
-  "net.peersEmpty": "尚未收到对等节点质量公告"
+  "net.dirEmpty": "目录为空（等待加速节点推送或联系人上线）",
+  "net.peersEmpty": "尚未收到联系人质量公告",
+  "nav.sec.devices": "多端同步",
+  "dev.title": "多端同步",
+  "dev.sub": "让手机、公司电脑、家里电脑上的加密聊天记录自动保持一致",
+  "dev.status": "同步状态",
+  "dev.paired": "已连接 {n} 台设备",
+  "dev.unpaired": "尚未连接其他设备",
+  "dev.pairStart": "在这台设备上生成配对码",
+  "dev.pairCode": "配对码：{code}（{ttl} 秒内有效）",
+  "dev.pairHint": "在另一台设备打开同一页面，输入上面的配对码并点击「加入」。",
+  "dev.joinTitle": "加入另一台设备",
+  "dev.joinPh": "输入 8 位配对码",
+  "dev.joinNamePh": "给这台设备起个名字（如：我的手机）",
+  "dev.joinBtn": "加入",
+  "dev.syncNow": "立即同步",
+  "dev.unlink": "解除全部配对",
+  "dev.remove": "移除",
+  "dev.empty": "还没有已连接的设备",
+  "dev.col.name": "设备",
+  "dev.col.id": "设备号",
+  "dev.col.added": "加入时间",
+  "dev.pairedToast": "配对成功，正在同步消息…",
+  "dev.joinToast": "已发送加入请求，等待另一台设备确认…",
+  "dev.joinedEvt": "已加入同步组",
+  "dev.syncRequested": "已请求同步最新消息",
+  "dev.unlinked": "已解除全部配对",
+  "dev.removed": "已移除该设备",
+  "dev.failed": "操作失败"
  },
  "en": {
   "doc.title": "Stardust Net · Console",
   "brand.name": "Stardust Net",
   "brand.sub": "Decentralized P2P network",
   "nav.dash": "Dashboard",
-  "nav.sec.modules": "MODULES",
-  "nav.social": "Anonymous Social",
+  "nav.sec.modules": "APPS",
+  "nav.social": "Encrypted Chat",
   "nav.tunnel": "Service Tunnel",
   "nav.sync": "Work Sync",
   "nav.dedup": "Duplicate Cleanup",
   "nav.sec.core": "CORE",
-  "nav.policy": "Policy",
-  "nav.config": "Node Settings",
-  "side.checking": "Daemon: checking…",
-  "side.running": "Daemon: running",
-  "side.stopped": "Daemon: not running",
-  "top.peers": "Online peers",
+  "nav.policy": "Security",
+  "nav.config": "Device Settings",
+  "side.checking": "Background service: checking…",
+  "side.running": "Background service: running",
+  "side.stopped": "Background service: not running",
+  "top.peers": "Online contacts",
   "top.relay": "Network",
   "relay.on": "Public relay",
   "relay.off": "Direct only",
-  "top.plugins": "Loaded modules",
+  "top.plugins": "Enabled apps",
   "top.none": "none",
   "btn.refresh": "Refresh",
   "btn.copy": "Copy",
-  "dash.ticketHiddenHint": "Node ticket is hidden by default; copy icons and tooltips appear here when a module registers field extensions.",
-  "dash.nodeId": "Node ID",
-  "dash.peersMetric": "Online / known peers",
-  "dash.loaded": "Loaded submodules",
+  "dash.ticketHiddenHint": "Invite link is hidden by default; copy icons and tooltips appear here when a app registers field extensions.",
+  "dash.nodeId": "Device ID",
+  "dash.peersMetric": "Online / known contacts",
+  "dash.loaded": "Enabled apps",
   "dash.streams": "Bridges / open streams",
-  "dash.ticket": "Node ticket",
-  "dash.ticketSub": "Share this ticket with a peer, or paste theirs under “Add peer”",
-  "dash.ticketHelp1": "What it is: this node's reachable address in the network, like endpoint… (node ID plus direct/relay addresses). Peers use it to establish the first connection.",
-  "dash.ticketHelp2": "Where to get it: (1) this card — click Copy and send it to the peer; (2) or run stardust status in a terminal and copy the “Node ticket” line (scripts can read the ticket field from stardust status --json).",
-  "dash.ticketHelp3": "Which module owns it: a built-in core feature (menu: Dashboard → Node ticket). No submodule (social / tunnel / sync / dedup / rcm / mplay) needs to be loaded; once peers know each other, all submodules reuse this P2P connection.",
-  "dash.modules": "Submodules",
-  "dash.modulesSub": "Loading persists to config.json; unloading leaves all its topics",
-  "dash.peers": "Peers",
-  "dash.peersSub": "Peers meet through the gossip discovery topic after adding a ticket",
-  "dash.peerPh": "Paste the peer's full ticket (starts with endpoint…) or node ID",
-  "dash.peerHelp1": "How to get the peer's ticket (core feature, no submodule needed): on the peer's computer open Stardust Net → sidebar “Dashboard” → “Node ticket” card → Copy, then send you the whole endpoint… string; or the peer runs stardust status and copies the “Node ticket” line (stardust status --json exposes ticket).",
-  "dash.peerHelp2": "How to add: paste the ticket above and click “Add peer”. When both nodes are online they meet through the gossip discovery topic and the table shows online status. You can also ask the peer to add your ticket from the Node ticket card above — adding both ways is the most reliable.",
-  "dash.peerHelp3": "CLI equivalents: stardust peer add \"<ticket>\" to add, stardust peer list to inspect. A bare node ID only works when public relay / address discovery is enabled; on a LAN or with --no-relay always use the full ticket.",
-  "dash.peerHelp4": "Reused automatically: Anonymous Social (social), Service Tunnel (tunnel), Work Sync (sync), Duplicate Cleanup (dedup), on-demand submodule fetch (rcm/mplay, …) and host/submodule upgrades all share this peer connection — no need to add peers again inside each submodule.",
-  "dash.addPeer": "Add peer",
-  "peers.node": "Node",
+  "dash.ticket": "Invite link",
+  "dash.ticketSub": "Share this invite link with a contact, or paste theirs under “Add contact”",
+  "dash.ticketHelp1": "What it is: this device's reachable address in the network, like endpoint… (device ID plus direct/relay addresses). Contacts use it to establish the first connection.",
+  "dash.ticketHelp2": "Where to get it: (1) this card — click Copy and send it to the contact; (2) or run stardust status in a terminal and copy the “Invite link” line (scripts can read the invite link field from stardust status --json).",
+  "dash.ticketHelp3": "Which app owns it: a built-in core feature (menu: Dashboard → Invite link). No app (social / tunnel / sync / dedup / rcm / mplay) needs to be enabled; once contacts know each other, all apps reuse this P2P connection.",
+  "dash.modules": "Apps",
+  "dash.modulesSub": "Enabling persists to config.json; disabling leaves all its topics",
+  "dash.peers": "Contacts",
+  "dash.peersSub": "Contacts meet through the gossip discovery topic after adding a invite link",
+  "dash.peerPh": "Paste the contact's full invite link (starts with endpoint…) or device ID",
+  "dash.peerHelp1": "How to get the contact's invite link (core feature, no app needed): on the contact's computer open Stardust Net → sidebar “Dashboard” → “Invite link” card → Copy, then send you the whole endpoint… string; or the contact runs stardust status and copies the “Invite link” line (stardust status --json exposes invite link).",
+  "dash.peerHelp2": "How to add: paste the invite link above and click “Add contact”. When both nodes are online they meet through the gossip discovery topic and the table shows online status. You can also ask the contact to add your invite link from the Invite link card above — adding both ways is the most reliable.",
+  "dash.peerHelp3": "CLI equivalents: stardust contact add \"<invite link>\" to add, stardust contact list to inspect. A bare device ID only works when public relay / address discovery is enabled; on a LAN or with --no-relay always use the full invite link.",
+  "dash.peerHelp4": "Reused automatically: Encrypted Chat (social), Service Tunnel (tunnel), Work Sync (sync), Duplicate Cleanup (dedup), on-demand app fetch (rcm/mplay, …) and host/app upgrades all share this contact connection — no need to add contacts again inside each app.",
+  "dash.addPeer": "Add contact",
+  "peers.node": "Device",
   "peers.status": "Status",
   "peers.seen": "Last seen",
   "peers.online": "Online",
   "peers.offline": "Offline",
-  "peers.empty": "No peers yet. Share the Node ticket above, or obtain the peer's ticket as explained above and paste it here.",
+  "peers.empty": "No contacts yet. Share the Invite link above, or obtain the contact's invite link as explained above and paste it here.",
   "ev.title": "Live events",
-  "ev.sub": "Pushes from all submodules (SSE)",
+  "ev.sub": "Pushes from all apps (SSE)",
   "ev.empty": "No events yet",
-  "plugin.load": "Load",
+  "plugin.load": "Enable",
   "plugin.checking": "Checking…",
-  "plugin.unload": "Unload",
-  "plugin.standalone": "Standalone",
-  "plugin.standaloneTip": "Run this submodule in its own window, independent of the main console and other modules",
+  "plugin.unload": "Disable",
+  "plugin.standalone": "New window",
+  "plugin.standaloneTip": "Run this app in its own window, independent of the main console and other apps",
   "plugin.standaloneBlocked": "Popup blocked by the browser; please allow popups for this site",
-  "standalone.gone": "This submodule is not loaded or was unloaded. Click Load in the console and this window will recover automatically.",
+  "standalone.gone": "This app is not enabled or was unloaded. Click Enable in the console and this window will recover automatically.",
   "plugin.running": "Running",
   "plugin.stopped": "Stopped",
   "plugin.notInstalled": "Not installed",
-  "plugin.loadOnDemand": "Not installed · fetched on Load",
-  "plugin.blocked": "Blocked by whitelist",
+  "plugin.loadOnDemand": "Not installed · fetched on Enable",
+  "plugin.blocked": "Blocked by allowed list",
   "plugin.localOnly": "Local only",
-  "plugin.wlHint": "Not in the policy whitelist: enable it under Policy and save",
-  "plugin.social.desc": "Anonymous social: public/anonymous channels, P2P text, image, video and file transfer, discovery rules, avatars.",
-  "plugin.tunnel.desc": "Service tunnel: map LAN web/SSH/RDP/database services to txxx://name.number, reachable by any peer.",
+  "plugin.wlHint": "Not in the allowed apps list: turn it on under Security and save",
+  "plugin.social.desc": "Encrypted chat: public/anonymous channels, P2P text, image, video and file transfer, discovery rules, avatars.",
+  "plugin.tunnel.desc": "Service tunnel: map LAN web/SSH/RDP/database services to txxx://name.number, reachable by any contact.",
   "plugin.sync.desc": "Work sync: Syncthing-style multi-device folder sync, encrypted topic derived from a password, conflicts kept as copies.",
   "plugin.dedup.desc": "Duplicate cleanup: keep one real copy and hard-link the rest; empty and temp files go to trash (runs locally).",
-  "plugin.rcm.desc": "Remote Connect Manager: SSH/VNC/RDP/Telnet connection console (connection cards, screenshot history, Netcat…) embedded in the console, loaded on demand.",
-  "plugin.mplay.desc": "mplay media library: self-hosted audio/video library and player (lyrics & subtitles, DLNA / OpenSubsonic, multi-user, P2P library sharing), embedded in the console, loaded on demand.",
-  "plugin.assist.desc": "Remote Assistance: right-click a chat avatar or anywhere to invite; once accepted the peer views and controls your desktop in real time without a password over an encrypted P2P stream (local remote-desktop service mapped via P2P), loaded on demand.",
-  "plugin.third.desc": "Third-party submodule",
-  "toast.ticketCopied": "Ticket copied",
+  "plugin.rcm.desc": "Remote Connect Manager: SSH/VNC/RDP/Telnet connection console (connection cards, screenshot history, Netcat…) embedded in the console, enabled on demand.",
+  "plugin.mplay.desc": "mplay media library: self-hosted audio/video library and player (lyrics & subtitles, DLNA / OpenSubsonic, multi-user, P2P library sharing), embedded in the console, enabled on demand.",
+  "plugin.assist.desc": "Remote Assistance: right-click a chat avatar or anywhere to invite; once accepted the contact views and controls your desktop in real time without a password over an encrypted P2P stream (local remote-desktop service mapped via P2P), enabled on demand.",
+  "plugin.third.desc": "Third-party app",
+  "toast.ticketCopied": "Invite link copied",
   "toast.copied": "Copied",
   "toast.nothingCopy": "Nothing to copy",
   "toast.copyFail": "Copy failed",
   "toast.unauthorized": "Invalid token: open the full URL printed when the console started",
   "toast.connectFail": "Cannot reach console service",
   "toast.fail": "Operation failed",
-  "toast.daemonDown": "Daemon is not running",
-  "toast.pluginLoaded": "Submodule {name} loaded",
-  "toast.pluginUnloaded": "Submodule {name} unloaded",
-  "toast.needTicket": "Paste a peer ticket first",
-  "toast.peerAdded": "Added peer {id}",
-  "toast.stopConfirm": "Stop the daemon? All submodules will go offline.",
+  "toast.daemonDown": "Background service is not running",
+  "toast.pluginLoaded": "App {name} enabled",
+  "toast.pluginUnloaded": "App {name} unloaded",
+  "toast.needTicket": "Paste a contact invite link first",
+  "toast.peerAdded": "Added contact {id}",
+  "toast.stopConfirm": "Stop the background service? All apps will go offline.",
   "toast.stopSent": "Stop signal sent",
   "toast.refreshed": "Refreshed",
   "toast.pluginChecking": "Checking latest version of {name} (sdn / GitHub / P2P)…",
-  "toast.pluginUpdated": "{name} updated {from} → {to} (source: {src}) and loaded",
-  "toast.pluginUpToDate": "{name} loaded (checked sdn / GitHub / P2P, already up to date)",
-  "toast.pluginUpdateFail": "{name} loaded from local copy (update failed: {e})",
-  "plugin.note.restart": "Saved; some settings take effect after restarting the daemon (stardust stop, then run any command)",
+  "toast.pluginUpdated": "{name} updated {from} → {to} (source: {src}) and enabled",
+  "toast.pluginUpToDate": "{name} enabled (checked sdn / GitHub / P2P, already up to date)",
+  "toast.pluginUpdateFail": "{name} enabled from local copy (update failed: {e})",
+  "plugin.note.restart": "Saved; some settings take effect after restarting the background service (stardust stop, then run any command)",
   "plugin.note.saved": "Saved",
   "ev.fileReceived": "File received {name}: {path}",
   "ev.fileFailed": "File receive failed {name}: {error}",
@@ -684,56 +727,56 @@ const I18N = {
   "gender.m": "Male",
   "gender.f": "Female",
   "gender.o": "Other",
-  "policy.basic": "Basic policy",
-  "policy.basicSub": "Applied immediately (policy.json)",
-  "policy.wl": "Submodules allowed to load (others are rejected)",
-  "policy.dist": "Allow P2P submodule distribution",
+  "policy.basic": "Basic security",
+  "policy.basicSub": "Applied immediately (security.json)",
+  "policy.wl": "Apps allowed to run (others are blocked)",
+  "policy.dist": "Allow P2P app distribution",
   "policy.streams": "Accept inbound application streams (service tunnel)",
   "policy.minTrust": "Min trust for distribution",
   "policy.ban": "Ban threshold (below is denied)",
   "policy.init": "Initial trust",
-  "policy.save": "Save basic policy",
+  "policy.save": "Save basic security",
   "policy.limits": "Resource limits",
   "policy.limitsSub": "Units: bytes / count",
   "lim.max_blob_bytes": "Max blob size (default 8 GiB = 8589934592)",
   "lim.max_gossip_bytes": "Max gossip message (default 1 MiB = 1048576)",
   "lim.max_attachment_bytes": "Max attachment (default 2 GiB)",
   "lim.max_sync_file_bytes": "Max sync file (default 8 GiB)",
-  "lim.max_streams_per_peer": "Concurrent streams per peer (default 64)",
-  "lim.max_stream_opens_per_min": "Stream opens per peer per minute (default 240)",
+  "lim.max_streams_per_peer": "Concurrent streams per contact (default 64)",
+  "lim.max_stream_opens_per_min": "Stream opens per contact per minute (default 240)",
   "policy.saveLimits": "Save limits",
   "policy.trust": "Trust ledger",
   "policy.trustSub": "Rewards and penalties (positive rewards, negative penalizes)",
-  "policy.peerPh": "Node ID",
+  "policy.peerPh": "Device ID",
   "policy.adjust": "Adjust",
   "policy.blocked": "Blocklist",
-  "policy.blockedSub": "Blocked peers are denied every request",
+  "policy.blockedSub": "Blocked contacts are denied every request",
   "policy.block": "Block",
   "policy.unblock": "Unblock",
   "policy.trustEmpty": "No trust records yet",
-  "policy.blockedEmpty": "No blocked peers",
-  "policy.col.peer": "Peer",
+  "policy.blockedEmpty": "No blocked contacts",
+  "policy.col.peer": "Contact",
   "policy.col.score": "Score",
   "policy.col.last": "Last change",
-  "policy.col.blocked": "Blocked peer",
-  "policy.needId": "Node ID and a non-zero delta are required",
-  "policy.needPeer": "Enter a node ID",
-  "policy.saved": "Basic policy saved and applied",
+  "policy.col.blocked": "Blocked contact",
+  "policy.needId": "Device ID and a non-zero delta are required",
+  "policy.needPeer": "Enter a device ID",
+  "policy.saved": "Basic security saved and applied",
   "policy.limitsSaved": "Limits saved and applied",
-  "policy.wlMin": "Keep at least one submodule in the whitelist",
+  "policy.wlMin": "Keep at least one app in the allowed list",
   "policy.adjusted": "Trust score adjusted",
   "policy.blockedToast": "Blocked",
   "policy.unblockedToast": "Unblocked",
-  "cfg.title": "Node settings",
-  "cfg.relay": "Use public relay and address discovery (N0); when off, direct connections only and tickets must be added manually",
+  "cfg.title": "Device settings",
+  "cfg.relay": "Use public relay and address discovery (N0); when off, direct connections only and invite links must be added manually",
   "cfg.alpn": "ALPN prefix",
-  "cfg.peers": "Bootstrap peers (one ticket or node ID per line)",
-  "cfg.peersHelp": "Tickets come from the same place as Dashboard → Add peer: the peer clicks Copy on Dashboard → Node ticket, or runs stardust status and copies the “Node ticket” line (core feature, no submodule needed). One per line; used to auto-join these nodes at startup/reconnect — the same peer list as “Add peer”.",
-  "cfg.enabled": "Submodules auto-loaded on next start (comma separated)",
-  "cfg.enabledHelp": "Leave empty by default: only the host starts, and submodules are fetched and verified on demand (sdn / GitHub / peers) when you click Load on a Dashboard card. Names entered here are auto-loaded on the next start (normally unnecessary).",
+  "cfg.peers": "Bootstrap contacts (one invite link or device ID per line)",
+  "cfg.peersHelp": "Tickets come from the same place as Dashboard → Add contact: the contact clicks Copy on Dashboard → Invite link, or runs stardust status and copies the “Invite link” line (core feature, no app needed). One per line; used to auto-join these nodes at startup/reconnect — the same contact list as “Add contact”.",
+  "cfg.enabled": "Apps auto-enabled on next start (comma separated)",
+  "cfg.enabledHelp": "Leave empty by default: only the host starts, and apps are fetched and verified on demand (sdn / GitHub / contacts) when you click Enable on a Dashboard card. Names entered here are auto-enabled on the next start (normally unnecessary).",
   "cfg.save": "Save settings",
   "cfg.runtime": "Runtime info",
-  "cfg.info.node": "Node ID",
+  "cfg.info.node": "Device ID",
   "cfg.info.dir": "Data directory",
   "cfg.info.file": "Config file",
   "cfg.info.alpn": "Effective ALPN",
@@ -742,17 +785,17 @@ const I18N = {
   "cfg.info.mode": "Network mode",
   "cfg.info.modeRelay": "Public relay + address discovery",
   "cfg.info.modeDirect": "Direct only (no relay)",
-  "cfg.info.plugins": "Loaded submodules",
+  "cfg.info.plugins": "Enabled apps",
   "cfg.danger": "Danger zone",
-  "cfg.stop": "Stop daemon",
-  "cfg.stopHint": "All submodules go offline; any subcommand or restarting the console brings the daemon back.",
-  "cfg.saved": "Node settings saved",
-  "cfg.savedRestart": "Saved; some settings take effect after restarting the daemon",
+  "cfg.stop": "Stop background service",
+  "cfg.stopHint": "All apps go offline; any subcommand or restarting the console brings the background service back.",
+  "cfg.saved": "Device settings saved",
+  "cfg.savedRestart": "Saved; some settings take effect after restarting the background service",
   "cfg.note": "Saved",
   "reason.default": "Manual adjustment",
   "lang.switch": "Switch language",
-  "nav.net": "Quality & Upgrade",
-  "net.quality": "Quality node",
+  "nav.net": "Accelerator & Upgrade",
+  "net.quality": "Accelerator device",
   "net.qualitySub": "Nodes above the score threshold with sufficient trust cache and push directory, release and channel data and are preferred for routing",
   "net.score": "Score",
   "net.trust": "Trust",
@@ -760,17 +803,17 @@ const I18N = {
   "net.disk": "Disk free / total",
   "net.bw": "Measured download throughput",
   "net.cached": "Cached public channels",
-  "net.dirSize": "Cached peers",
-  "net.isQuality": "Quality node",
-  "net.notQuality": "Regular node",
-  "net.q": "quality",
-  "net.minScore": "Quality threshold (0–1000)",
+  "net.dirSize": "Cached contacts",
+  "net.isQuality": "Accelerator device",
+  "net.notQuality": "Regular device",
+  "net.q": "accelerator",
+  "net.minScore": "Accelerator threshold (0–1000)",
   "net.minTrust": "Minimum trust score",
   "net.maxDir": "Directory cap",
-  "net.enabled": "Enable quality-node features",
-  "net.force": "Force this node to be a quality node",
-  "net.save": "Save quality settings",
-  "net.saved": "Quality settings saved",
+  "net.enabled": "Enable accelerator-device features",
+  "net.force": "Force this device to be a accelerator device",
+  "net.save": "Save accelerator settings",
+  "net.saved": "Accelerator settings saved",
   "net.release": "Core version & independent upgrade",
   "net.releaseSub": "Trust anchor: GitHub Release checksums.json only",
   "net.current": "Current version",
@@ -781,23 +824,50 @@ const I18N = {
   "net.no": "No (STARDUST_UPDATE_CHECK=0)",
   "net.check": "Check for updates",
   "net.apply": "Download and upgrade core",
-  "net.applyConfirm": "The new core binary will be downloaded from the GitHub Release, verified against checksums.json, replaced atomically and the daemon restarted. Continue?",
+  "net.applyConfirm": "The new core binary will be downloaded from the GitHub Release, verified against checksums.json, replaced atomically and the background service restarted. Continue?",
   "net.upToDate": "Already up to date",
   "net.hasUpdate": "Update available",
   "net.checkFail": "Update check failed",
   "net.applyDisabled": "Updates are disabled (STARDUST_UPDATE_CHECK=0)",
-  "net.applyOk": "Upgrade installed; daemon is restarting…",
+  "net.applyOk": "Upgrade installed; background service is restarting…",
   "net.applyFail": "Upgrade failed",
-  "net.directory": "Active peer directory",
-  "net.directorySub": "Cached by quality nodes and pushed to newly online nodes",
-  "net.peers": "Peer quality & routing",
-  "net.peersSub": "Sorted by score; gossip bootstrap and P2P distribution prefer quality nodes",
-  "net.col.node": "Node",
+  "net.directory": "Active contact directory",
+  "net.directorySub": "Cached by accelerator nodes and pushed to newly online nodes",
+  "net.peers": "Contact accelerator & routing",
+  "net.peersSub": "Sorted by score; gossip bootstrap and P2P distribution prefer accelerator nodes",
+  "net.col.node": "Device",
   "net.col.score": "Score",
   "net.col.ver": "Version / platform",
   "net.col.seen": "Last seen",
-  "net.dirEmpty": "Directory is empty (waiting for a quality-node push or peers to come online)",
-  "net.peersEmpty": "No peer quality announcements yet"
+  "net.dirEmpty": "Directory is empty (waiting for a accelerator-device push or contacts to come online)",
+  "net.peersEmpty": "No contact accelerator announcements yet",
+  "nav.sec.devices": "DEVICES",
+  "dev.title": "Multi-device sync",
+  "dev.sub": "Keep your encrypted chats in step across phone, work and home computers",
+  "dev.status": "Sync status",
+  "dev.paired": "Connected to {n} device(s)",
+  "dev.unpaired": "No other devices connected yet",
+  "dev.pairStart": "Generate a pairing code on this device",
+  "dev.pairCode": "Pairing code: {code} (valid for {ttl}s)",
+  "dev.pairHint": "Open this page on the other device, enter the code above and click Join.",
+  "dev.joinTitle": "Join another device",
+  "dev.joinPh": "Enter the 8-character pairing code",
+  "dev.joinNamePh": "Name this device (e.g. My phone)",
+  "dev.joinBtn": "Join",
+  "dev.syncNow": "Sync now",
+  "dev.unlink": "Unlink all",
+  "dev.remove": "Remove",
+  "dev.empty": "No connected devices yet",
+  "dev.col.name": "Device",
+  "dev.col.id": "Device ID",
+  "dev.col.added": "Joined",
+  "dev.pairedToast": "Paired, syncing messages…",
+  "dev.joinToast": "Join request sent, waiting for the other device…",
+  "dev.joinedEvt": "Joined the sync group",
+  "dev.syncRequested": "Requested the latest messages",
+  "dev.unlinked": "All devices unlinked",
+  "dev.removed": "Device removed",
+  "dev.failed": "Operation failed"
  }
 };
 const SUPPORTED = ['zh','en'];
@@ -808,10 +878,10 @@ function detectLang(){
   for (const l of list) { if (String(l).toLowerCase().startsWith('zh')) return 'zh'; if (String(l).toLowerCase().startsWith('en')) return 'en'; }
   return 'en';
 }
-/* 壳状态：只保留主程序自己的数据；各子模块的状态存放在 state[<plugin>]（加载时创建、卸载时删除） */
+/* 壳状态：只保留主程序自己的数据；各应用的状态存放在 state[<plugin>]（启用时创建、停用时删除） */
 const state = { lang: detectLang(), status:null, plugins:[], peers:[], view:'dash', prevView:null,
   policy:null, config:null, events:[], syncLog:[], pluginUi:{}, pluginUiOrder:[], fieldActions:[] };
-/* 子模块自带的多语言文案，加载时合并、卸载时移除 */
+/* 应用自带的多语言文案，启用时合并、停用时移除 */
 const PLUGIN_I18N = { zh:{}, en:{} };
 
 function t(k, vars){
@@ -823,7 +893,7 @@ function t(k, vars){
   if (vars) for (const a of Object.keys(vars)) s = s.split('{'+a+'}').join(String(vars[a]));
   return s;
 }
-/* 当前视图标题：核心视图来自 nav.*，子模块视图来自子模块自己提供的 title */
+/* 当前视图标题：核心视图来自 nav.*，应用视图来自应用自己提供的 title */
 function viewTitle(v){
   const m = state.pluginUi[v];
   if (m && m.owner && m.owner.title) return m.owner.title[state.lang] || m.owner.title.zh || m.owner.title.en || v;
@@ -858,7 +928,7 @@ window.toggleLang = toggleLang;
 /* ---------------- 基础设施 ---------------- */
 const TOKEN = new URLSearchParams(location.search).get('token') || localStorage.getItem('sd_token') || '';
 if (TOKEN) localStorage.setItem('sd_token', TOKEN);
-/* 独立窗口模式：/standalone?standalone=<pluginId>&token=... 仅加载该子模块的界面与事件 */
+/* 新窗口模式：/standalone?standalone=<pluginId>&token=... 仅启用该应用的界面与事件 */
 const STANDALONE = new URLSearchParams(location.search).get('standalone') || '';
 const $ = id => document.getElementById(id);
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -892,10 +962,10 @@ async function copyText(text, okMsg){
 }
 window.copyText = copyText;
 
-/* ---------------- 字段扩展注册表（拷贝/使用说明，可由多个子模块对同一字段扩展） ----------------
- * 内核不直接展示节点 ID / 节点票据；子模块通过 SD.core.fields.register(field, def) 注册后，
+/* ---------------- 字段扩展注册表（拷贝/使用说明，可由多个应用对同一字段扩展） ----------------
+ * 内核不直接展示设备号 / 邀请链接；应用通过 SD.core.fields.register(field, def) 注册后，
  * 对应字段位置才渲染图标按钮，鼠标悬停 title 显示使用说明，点击执行复制或自定义动作。
- * 同一字段允许多个模块注册，互不冲突；卸载模块时其注册项自动移除。 */
+ * 同一字段允许多个模块注册，互不冲突；停用模块时其注册项自动移除。 */
 const FIELD_ACTION_PROVIDERS = [];
 function registerFieldAction(owner, field, def){
   if(!field || !def || typeof def !== 'object') return ()=>{};
@@ -942,9 +1012,9 @@ document.addEventListener('click', async ev => {
 window.__sdFieldValue = fieldValue;
 
 /* ---------------- 通用右键菜单注册表 ----------------
- * 核心只负责：监听 contextmenu、收集各子模块注册的菜单项、渲染浮动菜单并派发 action。
- * 任何具体功能（目录分享、远程协助……）都不写在核心里，由对应子模块通过 SD.core.contextMenu.register 注册；
- * 子模块卸载时其注册项自动移除，菜单项随模块出现/消失。 */
+ * 核心只负责：监听 contextmenu、收集各应用注册的菜单项、渲染浮动菜单并派发 action。
+ * 任何具体功能（目录分享、远程协助……）都不写在核心里，由对应应用通过 SD.core.contextMenu.register 注册；
+ * 应用停用时其注册项自动移除，菜单项随模块出现/消失。 */
 const CTX_PROVIDERS = [];
 function registerCtxProvider(owner, fn){
   if(typeof fn !== 'function') return ()=>{};
@@ -957,7 +1027,7 @@ function contextFromEvent(e){
   const el = e.target && e.target.closest ? e.target.closest('[data-ctx]') : null;
   const d = (el && el.dataset) || {};
   const ctx = {type: d.ctx || 'any', nodeId: d.nodeId || '', nickname: d.nickname || '', channel: d.channel || '', messageTs: d.messageTs || ''};
-  // 也允许子模块把自己的当前上下文（例如当前选中的聊天对象）挂在 shell 上
+  // 也允许应用把自己的当前上下文（例如当前选中的聊天对象）挂在 shell 上
   if(window.__sdCtxExtra && typeof window.__sdCtxExtra === 'object') Object.assign(ctx, window.__sdCtxExtra);
   return ctx;
 }
@@ -989,12 +1059,12 @@ document.addEventListener('click', hideCtxMenu, true);
 document.addEventListener('scroll', hideCtxMenu, true);
 document.addEventListener('keydown', e => { if(e.key === 'Escape') hideCtxMenu(); });
 
-/* ---------------- 导航（核心 + 子模块动态注入） ---------------- */
+/* ---------------- 导航（核心 + 应用动态注入） ---------------- */
 const CORE_VIEWS = ['dash','policy','config','net'];
 $('nav').addEventListener('click', e => { const it = e.target.closest('.nav-item'); if (it && it.dataset.view) nav(it.dataset.view); });
 
 function nav(v){
-  if (STANDALONE) v = STANDALONE;   // 独立窗口只承载单一子模块
+  if (STANDALONE) v = STANDALONE;   // 新窗口只承载单一应用
   else if (!CORE_VIEWS.includes(v) && !state.pluginUi[v]) { v = 'dash'; }
   const prev = state.view;
   if (prev && prev !== v && state.pluginUi[prev] && state.pluginUi[prev].hooks.hide) { try{ state.pluginUi[prev].hooks.hide(); }catch(e){} }
@@ -1015,7 +1085,7 @@ async function loadView(v){
   }catch(e){ toast(e.message, 'err'); }
 }
 
-/* ---------------- 子模块界面：由子模块自己提供（ui 命令返回 html/css/js/i18n/title） ---------------- */
+/* ---------------- 应用界面：由应用自己提供（ui 命令返回 html/css/js/i18n/title） ---------------- */
 function renderPluginNav(){
   const box = $('plugin-nav'); if(!box) return;
   box.innerHTML = state.pluginUiOrder.map(id => {
@@ -1041,7 +1111,7 @@ function pluginSignature(u){ return [u.title&&u.title.zh, u.title&&u.title.en, u
 function loadPluginUi(u){
   const id = u.id;
   if(!id || state.pluginUi[id]) return;
-  if(!state[id]) state[id] = {};           // 子模块私有状态命名空间
+  if(!state[id]) state[id] = {};           // 应用私有状态命名空间
   const st = document.createElement('style'); st.id = 'ui-css-' + id; st.textContent = u.css || ''; document.head.appendChild(st);
   const wrap = document.createElement('div'); wrap.id = 'ui-view-wrap-' + id; wrap.style.display = 'contents';
   wrap.innerHTML = `<section class="view" id="view-${esc(id)}">${u.html || ''}</section>`;
@@ -1052,7 +1122,7 @@ function loadPluginUi(u){
   state.pluginUiOrder.push(id);
   try{
     (new Function('SD', (u.js || '')))(makePluginSD(id));
-    // 子模块注册完钩子后先跑一次它自己的语言钩子（补上非 data-i 的静态文案）
+    // 应用注册完钩子后先跑一次它自己的语言钩子（补上非 data-i 的静态文案）
     if (state.pluginUi[id].hooks.lang) state.pluginUi[id].hooks.lang();
   }catch(e){
     console.error('plugin ui init failed: ' + id, e);
@@ -1102,7 +1172,7 @@ async function refreshPluginUi(){
     if(cur && cur.sig !== pluginSignature(u)) unloadPluginUi(u.id);
     if(!state.pluginUi[u.id]) loadPluginUi(u);
   }
-  // 保持模块顺序：按子模块声明的 order 排序
+  // 保持模块顺序：按应用声明的 order 排序
   state.pluginUiOrder.sort((a,b) => ((state.pluginUi[a].owner.order||0) - (state.pluginUi[b].owner.order||0)) || a.localeCompare(b));
   renderPluginNav();
   restartEvents();
@@ -1119,7 +1189,7 @@ function renderTop(){
   $('chip-plugins').innerHTML = `${t('top.plugins')} <b>${names.length ? names.join(', ') : t('top.none')}</b>`;
   $('side-state').textContent = t('side.running');
   $('side-dot').classList.remove('off');
-  $('side-node').textContent = state.lang==='zh' ? '节点已就绪' : 'node ready';
+  $('side-node').textContent = state.lang==='zh' ? '设备已就绪' : 'node ready';
   $('m-peers').textContent = `${s.peers_online} / ${s.peers_total}`;
   $('m-plugins').textContent = state.lang==='zh' ? `${names.length} 个` : String(names.length);
   $('m-streams').textContent = `${s.bridges} / ${s.open_streams}`;
@@ -1148,7 +1218,7 @@ function renderPlugins(){
   const box = $('plugin-cards');
   box.innerHTML = state.plugins.map(p => {
     const meta = pluginMeta[p.name] || {icon:'🧩', color:'#8b96b0'};
-    // 子模块元数据（p.meta）自带介绍/描述属性，优先展示；旧插件回退到 i18n / 通用第三方描述
+    // 应用元数据（p.meta）自带介绍/描述属性，优先展示；旧插件回退到 i18n / 通用第三方描述
     const langKey = (state.lang === 'en') ? 'en' : 'zh';
     const desc = (p.meta && p.meta.description && (p.meta.description[langKey] || p.meta.description.zh))
       || (pluginMeta[p.name] ? t('plugin.' + p.name + '.desc') : t('plugin.third.desc'));
@@ -1188,7 +1258,7 @@ async function refreshPlugins(){
 }
 window.openStandalone = (name) => {
   name = decodeURIComponent(name);
-  // 每个子模块一个固定窗口名：再次点击聚焦已有独立窗口；与主窗口、其他子模块窗口互不阻塞
+  // 每个应用一个固定窗口名：再次点击聚焦已有新窗口；与主窗口、其他应用窗口互不阻塞
   const url = '/standalone?standalone=' + encodeURIComponent(name) + '&token=' + encodeURIComponent(TOKEN);
   const w = window.open(url, 'sd-plugin-' + name, 'width=1240,height=880,resizable=yes,scrollbars=yes');
   if (!w) toast(t('plugin.standaloneBlocked'), 'err');
@@ -1197,7 +1267,7 @@ window.togglePlugin = async (name, load) => {
   name = decodeURIComponent(name);
   try{
     if(load){
-      // 点击「加载」时才并发检查更新：sdn.51pwn.com / GitHub / P2P，取最新版本校验后安装并加载
+      // 点击「启用」时才并发检查更新：sdn.51pwn.com / GitHub / P2P，取最新版本校验后安装并启用
       state.pluginBusy = state.pluginBusy || {}; state.pluginBusy[name] = true; renderPlugins();
       toast(t('toast.pluginChecking',{name}), 'ok');
       let out = null;
@@ -1267,13 +1337,13 @@ function pushEvent(topic, payload){
     state.syncLog.unshift({time, text: eventText(ev)}); state.syncLog = state.syncLog.slice(0, 200);
     renderSyncLog();
   }
-  // 事件交给所属子模块自己的处理器
+  // 事件交给所属应用自己的处理器
   const owner = topic.split('/')[0];
   const mod = state.pluginUi[owner];
   if(mod && mod.hooks.event){ try{ mod.hooks.event(topic, P, time); }catch(e){} }
 }
 let esConn = null;
-/* SSE 订阅范围 = 当前已加载子模块的 id（加载/卸载后自动重建连接） */
+/* SSE 订阅范围 = 当前已启用应用的 id（启用/停用后自动重建连接） */
 function restartEvents(){
   if(!TOKEN) return;
   const ids = Object.keys(state.pluginUi);
@@ -1289,7 +1359,7 @@ function restartEvents(){
 }
 
 /* plugin UI modules (served by the plugins themselves) are loaded at runtime */
-/* ---------------- 策略库 ---------------- */
+/* ---------------- 安全与权限 ---------------- */
 const PLUGINS_ALL = ['social','tunnel','sync','dedup','rcm','mplay','assist'];
 async function loadPolicy(){
   const out = await ipc({cmd:'policy_show'});
@@ -1338,7 +1408,7 @@ window.blockPeer = async () => {
 };
 window.unblockPeer = async (peer) => { try{ await ipc({cmd:'policy_unblock', peer}); toast(t('policy.unblockedToast'),'ok'); await loadPolicy(); }catch(e){ toast(e.message,'err'); } };
 
-/* ---------------- 节点参数 ---------------- */
+/* ---------------- 设备设置 ---------------- */
 async function loadConfig(){
   const out = await ipc({cmd:'config_show'});
   const c = out.config; state.config = out;
@@ -1371,7 +1441,7 @@ window.saveConfig = async () => {
   }catch(e){ toast(e.message,'err'); }
 };
 
-/* ---------------- 优质节点与升级 ---------------- */
+/* ---------------- 加速节点与升级 ---------------- */
 async function loadNet(){
   const q = await ipc({cmd:'quality_status'});
   state.quality = q;
@@ -1440,10 +1510,50 @@ window.applyUpgrade = async () => {
 };
 
 /* ---------------- 启动 ---------------- */
+/* ---------------- 多端同步（核心功能） ---------------- */
+async function refreshDevices(){
+  try{
+    const d = await ipc({cmd:'devices'});
+    const st = $('dev-state'); if(!st) return;
+    st.textContent = d.paired ? t('dev.paired', {n: (d.devices||[]).length}) : t('dev.unpaired');
+    const pend = $('dev-pending');
+    if(pend){
+      if(d.pending_pair){ pend.style.display='block'; pend.textContent = t('dev.pairCode',{code:d.pending_pair.code, ttl:d.pending_pair.ttl_s}) + ' ' + t('dev.pairHint'); }
+      else { pend.style.display='none'; pend.textContent=''; }
+    }
+    const tb = $('devices-table'); if(!tb) return;
+    const rows = (d.devices||[]).map(x => `<tr><td>${esc(x.name||'')}</td><td class="mono">${esc((x.node_id||'').slice(0,16))}…</td><td>${esc(new Date(x.added_ms||0).toLocaleString())}</td><td><button class="sm ghost" onclick="devRemove('${esc(x.node_id||'')}')">${esc(t('dev.remove'))}</button></td></tr>`).join('');
+    tb.innerHTML = rows ? `<table><thead><tr><th>${t('dev.col.name')}</th><th>${t('dev.col.id')}</th><th>${t('dev.col.added')}</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<div class="empty">${t('dev.empty')}</div>`;
+  }catch(e){}
+}
+async function devPairStart(){
+  try{ const r = await ipc({cmd:'device_pair_start', name: ($('dev-name')||{}).value || ''}); await refreshDevices(); }
+  catch(e){ toast(t('dev.failed')+': '+e.message,'err'); }
+}
+async function devJoin(){
+  const code = (($('dev-code')||{}).value || '').trim();
+  const name = (($('dev-name')||{}).value || '').trim();
+  if(!code){ toast(t('dev.joinPh'),'err'); return; }
+  try{ await ipc({cmd:'device_join', code, name}); toast(t('dev.joinToast'),'ok'); await refreshDevices(); }
+  catch(e){ toast(t('dev.failed')+': '+e.message,'err'); }
+}
+async function devSyncNow(){
+  try{ await ipc({cmd:'device_sync_now'}); toast(t('dev.syncRequested'),'ok'); }
+  catch(e){ toast(t('dev.failed')+': '+e.message,'err'); }
+}
+async function devUnlink(){
+  try{ await ipc({cmd:'device_unlink'}); toast(t('dev.unlinked'),'ok'); await refreshDevices(); }
+  catch(e){ toast(t('dev.failed')+': '+e.message,'err'); }
+}
+async function devRemove(id){
+  try{ await ipc({cmd:'device_remove', node_id:id}); toast(t('dev.removed'),'ok'); await refreshDevices(); }
+  catch(e){ toast(t('dev.failed')+': '+e.message,'err'); }
+}
+window.devPairStart=devPairStart; window.devJoin=devJoin; window.devSyncNow=devSyncNow; window.devUnlink=devUnlink; window.devRemove=devRemove;
 async function refreshAll(){
   try{
     await refreshStatus(); await refreshPlugins(); await refreshPluginUi();
-    if(state.view==='dash') await loadPeers(); else await loadView(state.view);
+    if(state.view==='dash'){ await loadPeers(); await refreshDevices(); } else await loadView(state.view);
     toast(t('toast.refreshed'));
   }catch(e){ toast(e.message,'err'); }
 }
@@ -1456,7 +1566,7 @@ window.refreshAll = refreshAll;
   window.addEventListener('dragover', e => e.preventDefault());
   window.addEventListener('drop', e => e.preventDefault());
   if(STANDALONE){
-    // 独立窗口：只加载目标子模块的界面与事件流，不刷新主程序仪表盘/其他模块，互不影响
+    // 新窗口：只启用目标应用的界面与事件流，不刷新主程序仪表盘/其他模块，互不影响
     await refreshPluginUi().catch(()=>{});
     if (state.pluginUi[STANDALONE]) nav(STANDALONE);
     setInterval(() => { if(!document.hidden) refreshStatus().catch(()=>{}); }, 5000);
@@ -1465,7 +1575,8 @@ window.refreshAll = refreshAll;
   }
   await refreshAll().catch(e => toast(e.message,'err'));
   setInterval(() => { if(!document.hidden) refreshStatus().catch(()=>{}); }, 5000);
-  // 定时与守护进程的 ui_list 对账：子模块在 CLI/别处被加载或卸载时，界面同样自动出现/消失
+  setInterval(() => { if(!document.hidden && state.view==='dash') refreshDevices().catch(()=>{}); }, 4000);
+  // 定时与后台服务的 ui_list 对账：应用在 CLI/别处被启用或停用时，界面同样自动出现/消失
   setInterval(() => { if(!document.hidden) refreshPluginUi().catch(()=>{}); }, 3000);
 })();
 </script>

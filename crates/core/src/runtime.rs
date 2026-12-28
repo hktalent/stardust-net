@@ -252,6 +252,66 @@ impl RuntimeHandle {
                 let out = crate::transport::run_probes(&self.shared, &targets).await;
                 json!({"ok": true, "output": {"results": out}})
             }
+            // ---- 消息库 ----
+            "msg_stats" => json!({"ok": true, "output": self.shared.msgstore.stats()}),
+            "msg_channels" => json!({"ok": true, "output": self.shared.msgstore.channels()}),
+            "msg_query" => {
+                let channel = req.get("channel").and_then(Value::as_str).unwrap_or("");
+                let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+                let before_ts = req.get("before_ts").and_then(Value::as_u64);
+                let q = req.get("q").and_then(Value::as_str);
+                json!({"ok": true, "output": self.shared.msgstore.query(channel, limit, before_ts, q)})
+            }
+            "msg_search" => {
+                let q = req.get("q").and_then(Value::as_str).unwrap_or("");
+                let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+                json!({"ok": true, "output": self.shared.msgstore.search(q, limit)})
+            }
+            "msg_since" => {
+                let since_ts = req.get("since_ts").and_then(Value::as_u64).unwrap_or(0);
+                let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+                json!({"ok": true, "output": self.shared.msgstore.since(since_ts, limit)})
+            }
+            // ---- 多端同步 ----
+            "devices" => json!({"ok": true, "output": crate::devsync::list(&self.shared)}),
+            "device_pair_start" => {
+                let name = req.get("name").and_then(Value::as_str);
+                match crate::devsync::pair_start(&self.shared, name).await {
+                    Ok(v) => json!({"ok": true, "output": v}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "device_join" => {
+                let code = req.get("code").and_then(Value::as_str).unwrap_or("");
+                let name = req.get("name").and_then(Value::as_str);
+                match crate::devsync::join(&self.shared, code, name).await {
+                    Ok(v) => json!({"ok": true, "output": v}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "device_remove" => {
+                let id = req.get("node_id").and_then(Value::as_str).unwrap_or("");
+                json!({"ok": true, "output": crate::devsync::remove(&self.shared, id)})
+            }
+            "device_unlink" => json!({"ok": true, "output": crate::devsync::unlink_all(&self.shared)}),
+            "device_sync_now" => match crate::devsync::sync_now(&self.shared).await {
+                Ok(v) => json!({"ok": true, "output": v}),
+                Err(e) => json!({"ok": false, "error": e}),
+            },
+            "msg_clear" => {
+                let ch = req.get("channel").and_then(Value::as_str).unwrap_or("");
+                json!({"ok": true, "output": {"cleared": self.shared.msgstore.clear(ch)}})
+            }
+            "msg_append" => {
+                let ch = req.get("channel").and_then(Value::as_str).unwrap_or("");
+                let Some(msg) = req.get("msg") else { return json!({"ok": false, "error": "msg_append 需要 msg"}) };
+                let added = self.shared.msgstore.append(ch, msg);
+                if added {
+                    self.shared.msgstore.touch_channel(ch);
+                    crate::devsync::enqueue_local(&self.shared, ch, msg);
+                }
+                json!({"ok": true, "output": {"added": added}})
+            }
             "status" => {
                 let peers = self.shared.peers_snapshot();
                 let online = peers.iter().filter(|p| p["online"] == json!(true)).count();
@@ -933,6 +993,9 @@ pub async fn run_daemon(
         mailbox_relay: std::sync::Mutex::new(crate::mailbox::MailboxStore::load(&paths.root.join("mailbox_relay.json"))),
         mailbox_inbox: std::sync::Mutex::new(crate::mailbox::MailboxStore::load(&paths.root.join("mailbox_inbox.json"))),
         mailbox_outgoing: std::sync::Mutex::new(Vec::new()),
+        hub: std::sync::OnceLock::new(),
+        msgstore: crate::msgstore::MsgStore::open(paths.root.join("msgstore")),
+        devsync: std::sync::Mutex::new(crate::devsync::DevSyncState::default()),
     });
     // 优质节点状态（first_seen / 目录缓存 / 最新版本缓存）从 quality.json 恢复
     *shared.quality.lock().unwrap() = crate::quality::QualityState::load(&shared);
@@ -949,6 +1012,7 @@ pub async fn run_daemon(
     // 5. Gossip 中心 + 事件通道
     let (hub_evt_tx, mut hub_evt_rx) = tokio::sync::mpsc::unbounded_channel::<HubEvent>();
     let hub = GossipHub::new(gossip.clone(), shared.clone(), hub_evt_tx);
+    let _ = shared.hub.set(hub.clone());
 
     // 6. 路由：gossip / blobs / app
     let router = Router::builder(endpoint.clone())
@@ -1042,6 +1106,12 @@ pub async fn run_daemon(
     if let Err(e) = hub.join("", crate::mailbox::MAILBOX_TOPIC).await {
         crate::log_line("warn", &format!("加入加密信箱 Gossip 主题失败: {e}"));
     }
+    // 消息库：加载已落盘的频道消息；多端同步：恢复同步组主题订阅
+    let loaded_channels = shared.msgstore.load_all();
+    if loaded_channels > 0 {
+        crate::log_line("info", &format!("消息库已加载 {loaded_channels} 个频道"));
+    }
+    crate::devsync::ensure_joined(&shared).await;
 
     // 9.5 局域网多播发现（同网段零配置发现；跨网段依赖 bootstrap_peers 站点种子）
     crate::discovery::spawn_lan_discovery(shared.clone(), hub.clone(), cfg.clone());
@@ -1075,6 +1145,14 @@ pub async fn run_daemon(
                         }
                         if topic == crate::plugin_update::release_topic() {
                             crate::plugin_update::handle_release_gossip(&shared, &hub, &from, &body).await;
+                            continue;
+                        }
+                        // 多端同步 / 设备配对协议（核心拦截，不走普通插件分发）
+                        if crate::devsync::accepts_topic(&shared, &topic, &body) {
+                            let evs = crate::devsync::handle_gossip(&shared, &hub, &topic, &from, &body).await;
+                            for (plugin, event) in evs {
+                                plugins.call(&plugin, json!({"op": "event", "event": event})).await;
+                            }
                             continue;
                         }
                         for plugin in hub.subscribers(&topic).await {
@@ -1181,6 +1259,16 @@ pub async fn run_daemon(
                 // 加密信箱：每 10 秒推送发件箱、拉取寄给本节点的信封
                 if tick % 10 == 0 {
                     crate::mailbox::tick(&shared, &hub, tick % 30 == 0).await;
+                }
+                // 多端同步：每秒把本地新消息广播到同步组；每 15 秒确保同步/配对主题已订阅
+                {
+                    let sent = crate::devsync::tick(&shared).await;
+                    if sent > 0 {
+                        crate::log_line("info", &format!("多端同步：已广播 {sent} 条消息"));
+                    }
+                    if tick % 15 == 0 {
+                        crate::devsync::ensure_joined(&shared).await;
+                    }
                 }
                 // 优质节点：周期广播自身质量公告 + 给未知 RTT 的节点测速；每 30 秒持久化目录
                 {

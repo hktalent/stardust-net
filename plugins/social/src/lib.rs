@@ -521,9 +521,12 @@ impl SocialPlugin {
         if has_message(self.messages.get(channel).map(|v| v.as_slice()).unwrap_or(&[]), &msg.id, &msg.from, msg.ts_ms, &msg.text) {
             return;
         }
+        let stored = msg.clone();
         let list = self.messages.entry(channel.to_string()).or_default();
         list.push(msg);
         trim_messages(list);
+        // 写入核心消息库（JSONL 持久化 + 多端同步队列）
+        let _ = self.host.call(json!({"op": "msg_append", "channel": channel, "msg": stored}));
         self.save_messages();
     }
 
@@ -1378,6 +1381,15 @@ impl SocialPlugin {
                 list.clear();
             }
         }
+        // 同步清空核心消息库中的对应频道
+        let chans: Vec<String> = if all {
+            self.messages.keys().cloned().collect()
+        } else {
+            target.clone().into_iter().collect()
+        };
+        for c in chans {
+            let _ = self.host.call(json!({"op": "msg_clear", "channel": c}));
+        }
         self.save_messages();
         Ok(json!({"cleared": cleared, "all": all, "channel": if all { Value::Null } else { json!(target) }}))
     }
@@ -1975,6 +1987,22 @@ impl Plugin for SocialPlugin {
         }
         let channels: Vec<Channel> = serde_json::from_value(host.kv_get("channels")).unwrap_or_default();
         let mut messages: BTreeMap<String, Vec<Message>> = serde_json::from_value(host.kv_get("messages")).unwrap_or_default();
+        // 与核心消息库（JSONL）合并：以消息库为准补齐 kv 里没有的消息（含其他设备同步来的历史）
+        if let Some(chs) = host.call(json!({"op": "msg_channels"})).get("data").and_then(Value::as_array) {
+            for c in chs {
+                let Some(name) = c.get("channel").and_then(Value::as_str) else { continue };
+                let resp = host.call(json!({"op": "msg_query", "channel": name, "limit": 500}));
+                let Some(arr) = resp.get("data").and_then(Value::as_array) else { continue };
+                let entry = messages.entry(name.to_string()).or_default();
+                for v in arr {
+                    if let Ok(m) = serde_json::from_value::<Message>(v.clone()) {
+                        if !has_message(entry, &m.id, &m.from, m.ts_ms, &m.text) {
+                            entry.push(m);
+                        }
+                    }
+                }
+            }
+        }
         for list in messages.values_mut() {
             dedup_messages(list);
         }
@@ -2017,9 +2045,9 @@ impl Plugin for SocialPlugin {
         match cmd {
             "meta" => Ok(serde_json::json!({
                 "name": "social",
-                "title": {"zh": "高匿社交", "en": "Anonymous Social"},
+                "title": {"zh": "加密聊天", "en": "Encrypted Chat"},
                 "description": {
-                    "zh": "高匿名社交：公开/匿名频道聊天，图片、视频、文件 P2P 传输，发现规则、头像，消息定时自动删除。",
+                    "zh": "加密聊天：公开/匿名频道聊天，图片、视频、文件 P2P 传输，发现规则、头像，消息定时自动删除，多设备同步。",
                     "en": "Anonymous social: public/anonymous channels, P2P text, image, video and file transfer, discovery rules, avatars, timed message auto-delete."
                 },
                 "icon": "💬", "category": "social",
@@ -2086,6 +2114,25 @@ impl Plugin for SocialPlugin {
             }
             Some("blob_added") => self.handle_blob_added(ev, cx),
             Some("blob_downloaded") => self.handle_blob_downloaded(ev, cx),
+            // 多端同步：其他设备同步过来的消息（核心消息库已落盘，这里合并进界面状态并通知前端）
+            Some("msgstore_synced") => {
+                let ch = ev.get("channel").and_then(Value::as_str).unwrap_or("");
+                let Some(mv) = ev.get("msg") else { return };
+                let Ok(msg) = serde_json::from_value::<Message>(mv.clone()) else { return };
+                if ch.is_empty() || self.find_channel(ch).is_none() {
+                    return;
+                }
+                if has_message(self.messages.get(ch).map(|v| v.as_slice()).unwrap_or(&[]), &msg.id, &msg.from, msg.ts_ms, &msg.text) {
+                    return;
+                }
+                let list = self.messages.entry(ch.to_string()).or_default();
+                list.push(msg.clone());
+                trim_messages(list);
+                self.save_messages();
+                cx.effect(eff_notify("social/message", json!({
+                    "channel": ch, "message": msg, "synced": true
+                })));
+            }
             Some("tick") => self.tick(cx),
             _ => {}
         }
@@ -2236,7 +2283,7 @@ pub fn ui_bundle() -> Value {
         "id": "social",
         "order": 10,
         "icon": "💬",
-        "title": {"zh": "高匿名社交", "en": "Anonymous Social"},
+        "title": {"zh": "加密聊天", "en": "Encrypted Chat"},
         "html": include_str!("../ui/ui.html"),
         "css": include_str!("../ui/ui.css"),
         "js": include_str!("../ui/ui.js"),

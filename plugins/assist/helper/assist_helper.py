@@ -34,9 +34,12 @@ STARDUST_ASSIST_DISK_PERCENT 可覆盖），分片 1 MiB、断开可续传、SHA
 """
 import argparse
 import hashlib
+import hmac
 import io
 import json
 import os
+import socket
+import struct
 import platform
 import re
 import secrets
@@ -1080,7 +1083,14 @@ function useMSE(){
     })();
   });
 }
-async function rtcIce(){ try{ const r=await fetch('/rtc/status').then(x=>x.json()); return r.ice_servers||[]; }catch(e){ return []; } }
+function turnIce(){
+  // 发起方内置 TURN 中继：由 assist 子模块经第二条 P2P 流映射到本机，地址与一次性凭证通过 URL 参数传入
+  try{
+    const p=new URLSearchParams(location.search); const t=p.get('turn'); if(!t) return [];
+    return [{urls:['turn:'+t+'?transport=tcp'], username:p.get('tu')||'', credential:p.get('tp')||''}];
+  }catch(e){ return []; }
+}
+async function rtcIce(){ let base=[]; try{ const r=await fetch('/rtc/status').then(x=>x.json()); base=r.ice_servers||[]; }catch(e){} return base.concat(turnIce()); }
 // WebRTC：/rtc/offer 完成 SDP 信令 + Trickle ICE，远端屏幕作为真实视频轨道到达 <video>；H.264 优先。
 // 若 8 秒内 ICE 未连通（跨 NAT/防火墙），自动回退到经加密 P2P 隧道传输的 H.264·MSE。
 async function useRTC(){
@@ -1531,11 +1541,396 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": ok, "error": err})
 
 
+
+# ---------------------------------------------------------------------------
+# 内置 TURN 中继（RFC 5766 最小实现，仅 TCP 传输，长期凭证 = 会话 sid/token）
+# 用途：浏览器与发起方处于对称 NAT / 无法直连时，浏览器经本地桥接到本 TURN 做中继，
+#       媒体仍为端到端 DTLS-SRTP 加密，本服务只转发加密后的 UDP 载荷。
+# ---------------------------------------------------------------------------
+_STUN_COOKIE = b"\x21\x12\xa4\x42"
+
+
+def _stun_attr(t, v):
+    pad = (-len(v)) % 4
+    return struct.pack("!HH", t, len(v)) + v + b"\x00" * pad
+
+
+def _stun_parse_attrs(body):
+    out = []
+    i = 0
+    while i + 4 <= len(body):
+        t, l = struct.unpack("!HH", body[i:i + 4])
+        i += 4
+        v = body[i:i + l]
+        i += l + ((-l) % 4)
+        out.append((t, v))
+    return out
+
+
+def _attr_get(attrs, t, default=None):
+    for k, v in attrs:
+        if k == t:
+            return v
+    return default
+
+
+def _stun_xor_addr(ip, port):
+    packed = socket.inet_aton(ip)
+    x = bytes(a ^ b for a, b in zip(packed, _STUN_COOKIE))
+    return struct.pack("!BBH", 0, 1, port ^ 0x2112) + x
+
+
+def _stun_unxor_addr(v):
+    if not v or len(v) < 8 or v[1] != 1:
+        return None
+    port = struct.unpack("!H", v[2:4])[0] ^ 0x2112
+    ip = socket.inet_ntoa(bytes(a ^ b for a, b in zip(v[4:8], _STUN_COOKIE)))
+    return ip, port
+
+
+def _stun_mtype(method, cls):
+    return (method & 0x000F) | ((method & 0x0070) << 1) | ((method & 0x0F80) << 2) | ((cls & 1) << 4) | ((cls & 2) << 7)
+
+
+def _stun_decode_type(t):
+    method = (t & 0x000F) | ((t >> 1) & 0x0070) | ((t >> 2) & 0x0F80)
+    cls = ((t >> 4) & 1) | ((t >> 7) & 2)
+    return method, cls
+
+
+def _stun_pack(method, cls, tid, attrs, key=None):
+    body = b"".join(_stun_attr(t, v) for t, v in attrs)
+    typ = _stun_mtype(method, cls)
+    if key is not None:
+        hdr = struct.pack("!HHI12s", typ, len(body) + 24, 0x2112A442, tid)
+        mac = hmac.new(key, hdr + body, hashlib.sha1).digest()
+        body = body + _stun_attr(0x0008, mac)
+    return struct.pack("!HHI12s", typ, len(body), 0x2112A442, tid) + body
+
+
+def _turn_key(user, realm, password):
+    return hashlib.md5(("%s:%s:%s" % (user, realm, password)).encode()).digest()
+
+
+def _verify_mi(raw, key):
+    if len(raw) < 24:
+        return False
+    length = struct.unpack("!H", raw[2:4])[0]
+    end = 20 + length
+    i = 20
+    mi_off = None
+    while i + 4 <= end:
+        t, l = struct.unpack("!HH", raw[i:i + 4])
+        if t == 0x0008:
+            mi_off = i
+            break
+        i += 4 + l + ((-l) % 4)
+    if mi_off is None or mi_off + 24 > len(raw):
+        return False
+    hdr = raw[:2] + struct.pack("!H", mi_off - 20 + 24) + raw[4:mi_off]
+    mac = hmac.new(key, hdr, hashlib.sha1).digest()
+    return hmac.compare_digest(mac, raw[mi_off + 4:mi_off + 24])
+
+
+def _local_ip():
+    try:
+        p = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        p.connect(("192.0.2.1", 9))
+        ip = p.getsockname()[0]
+        p.close()
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
+class _TurnAlloc:
+    def __init__(self, conn):
+        self.conn = conn
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("0.0.0.0", 0))
+        self.sock.settimeout(0.25)
+        self.relay = (_local_ip(), self.sock.getsockname()[1])
+        self.perms = set()
+        self.channels = {}
+        self.peer_to_ch = {}
+        self.expires = time.time() + 600
+        self.closed = False
+        threading.Thread(target=self._udp_loop, name="assist-turn-alloc", daemon=True).start()
+
+    def _udp_loop(self):
+        while not self.closed:
+            try:
+                data, addr = self.sock.recvfrom(65535)
+            except socket.timeout:
+                if time.time() > self.expires:
+                    self.close()
+                continue
+            except OSError:
+                break
+            ip, port = addr[0], addr[1]
+            if ip not in self.perms:
+                continue
+            ch = self.peer_to_ch.get((ip, port))
+            if ch is not None:
+                pad = (-len(data)) % 4
+                self.conn._send(struct.pack("!HH", ch, len(data)) + data + b"\x00" * pad)
+            else:
+                self.conn._send(_stun_pack(0x007, 1, os.urandom(12), [(0x0012, _stun_xor_addr(ip, port)), (0x0013, data)]))
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class TurnServer:
+    """TURN over TCP 中继服务器：只接受长期凭证 username/password（每次协助会话的 sid/token）。"""
+
+    def __init__(self, bind, port, username, password):
+        self.username = username
+        self.password = password
+        self.realm = "stardust"
+        self.nonces = set()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((bind, port))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._accept_loop, name="assist-turn", daemon=True).start()
+
+    def new_nonce(self):
+        n = secrets.token_hex(12)
+        self.nonces.add(n)
+        if len(self.nonces) > 256:
+            self.nonces = set(list(self.nonces)[-128:])
+        return n
+
+    def _accept_loop(self):
+        while True:
+            try:
+                c, a = self.sock.accept()
+            except OSError:
+                break
+            try:
+                c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            TurnConn(self, c, a)
+
+
+class TurnConn:
+    def __init__(self, srv, sock, peer):
+        self.srv = srv
+        self.sock = sock
+        self.peer = peer
+        self.wlock = threading.Lock()
+        self.alloc = None
+        self.closed = False
+        threading.Thread(target=self._loop, name="assist-turn-conn", daemon=True).start()
+
+    def _send(self, data):
+        with self.wlock:
+            try:
+                self.sock.sendall(data)
+            except OSError:
+                self.closed = True
+
+    def _recv_exact(self, n):
+        buf = b""
+        while len(buf) < n:
+            try:
+                d = self.sock.recv(n - len(buf))
+            except OSError:
+                return None
+            if not d:
+                return None
+            buf += d
+        return buf
+
+    def _key(self):
+        return _turn_key(self.srv.username, self.srv.realm, self.srv.password)
+
+    def _loop(self):
+        try:
+            while not self.closed:
+                head = self._recv_exact(4)
+                if not head:
+                    break
+                if 0x40 <= head[0] <= 0x7F:
+                    ch, ln = struct.unpack("!HH", head)
+                    data = self._recv_exact(ln) if ln else b""
+                    if data is None:
+                        break
+                    pad = (-ln) % 4
+                    if pad and self._recv_exact(pad) is None:
+                        break
+                    a = self.alloc
+                    if a is not None and not a.closed:
+                        peer = a.channels.get(ch)
+                        if peer is not None and peer[0] in a.perms:
+                            try:
+                                a.sock.sendto(data, peer)
+                            except OSError:
+                                pass
+                else:
+                    rest = self._recv_exact(16)
+                    if not rest:
+                        break
+                    typ, length = struct.unpack("!HH", head)
+                    body = self._recv_exact(length) if length else b""
+                    if body is None:
+                        break
+                    raw = head + rest + body
+                    tid = rest[4:16]
+                    try:
+                        self._handle(raw, typ, tid)
+                    except Exception as e:
+                        try:
+                            sys.stderr.write("[assist turn] %r\n" % (e,))
+                        except Exception:
+                            pass
+        finally:
+            self._close()
+
+    def _close(self):
+        self.closed = True
+        if self.alloc is not None:
+            self.alloc.close()
+            self.alloc = None
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _auth_ok(self, raw, attrs):
+        user = _attr_get(attrs, 0x0006)
+        mi = _attr_get(attrs, 0x0008)
+        if user is None or mi is None:
+            return False
+        if user.decode("utf-8", "ignore") != self.srv.username:
+            return False
+        return _verify_mi(raw, self._key())
+
+    def _challenge(self, method, tid):
+        attrs = [
+            (0x0009, b"\x00\x00" + struct.pack("!H", 0x0401) + b"Unauthorized"),
+            (0x0014, self.srv.realm.encode()),
+            (0x0015, self.srv.new_nonce().encode()),
+        ]
+        self._send(_stun_pack(method, 3, tid, attrs))
+
+    def _err(self, method, tid, code, reason):
+        ec = b"\x00\x00" + struct.pack("!H", ((code // 100) << 8) | (code % 100)) + reason.encode()
+        self._send(_stun_pack(method, 3, tid, [(0x0009, ec)]))
+
+    def _ok(self, method, tid, attrs):
+        self._send(_stun_pack(method, 2, tid, attrs, self._key()))
+
+    def _handle(self, raw, typ, tid):
+        method, cls = _stun_decode_type(typ)
+        attrs = _stun_parse_attrs(raw[20:])
+        if cls == 1:
+            if method == 0x006:  # Send indication
+                a = self.alloc
+                peer = _stun_unxor_addr(_attr_get(attrs, 0x0012) or b"")
+                data = _attr_get(attrs, 0x0013) or b""
+                if a is not None and not a.closed and peer and peer[0] in a.perms:
+                    try:
+                        a.sock.sendto(data, peer)
+                    except OSError:
+                        pass
+            return
+        if cls != 0:
+            return
+        if method == 0x001:  # Binding
+            self._send(_stun_pack(0x001, 2, tid, [(0x0020, _stun_xor_addr(self.peer[0], self.peer[1]))]))
+            return
+        if method not in (0x003, 0x004, 0x008, 0x009):
+            self._err(method, tid, 400, "Bad Request")
+            return
+        if not self._auth_ok(raw, attrs):
+            self._challenge(method, tid)
+            return
+        if method == 0x003:  # Allocate
+            rt = _attr_get(attrs, 0x0019)
+            if rt is None or len(rt) != 4 or rt[0] != 17:
+                self._err(0x003, tid, 442, "Unsupported Transport Protocol")
+                return
+            if self.alloc is None or self.alloc.closed:
+                self.alloc = _TurnAlloc(self)
+            a = self.alloc
+            self._ok(0x003, tid, [
+                (0x0016, _stun_xor_addr(*a.relay)),
+                (0x0020, _stun_xor_addr(self.peer[0], self.peer[1])),
+                (0x000D, struct.pack("!I", 600)),
+            ])
+            return
+        if method == 0x004:  # Refresh
+            a = self.alloc
+            life = _attr_get(attrs, 0x000D)
+            lifetime = struct.unpack("!I", life[:4])[0] if life and len(life) >= 4 else 600
+            if a is None or a.closed:
+                self._err(0x004, tid, 437, "Allocation Mismatch")
+                return
+            if lifetime == 0:
+                a.close()
+                self.alloc = None
+                self._ok(0x004, tid, [(0x000D, struct.pack("!I", 0))])
+            else:
+                a.expires = time.time() + lifetime
+                self._ok(0x004, tid, [(0x000D, struct.pack("!I", lifetime))])
+            return
+        if method == 0x008:  # CreatePermission
+            a = self.alloc
+            if a is None or a.closed:
+                self._err(0x008, tid, 437, "Allocation Mismatch")
+                return
+            for v in attrs:
+                if v[0] == 0x0012:
+                    p = _stun_unxor_addr(v[1])
+                    if p:
+                        a.perms.add(p[0])
+            self._ok(0x008, tid, [])
+            return
+        if method == 0x009:  # ChannelBind
+            a = self.alloc
+            if a is None or a.closed:
+                self._err(0x009, tid, 437, "Allocation Mismatch")
+                return
+            chv = _attr_get(attrs, 0x000C)
+            p = _stun_unxor_addr(_attr_get(attrs, 0x0012) or b"")
+            if not chv or len(chv) < 2 or not p:
+                self._err(0x009, tid, 400, "Bad Request")
+                return
+            ch = struct.unpack("!H", chv[:2])[0]
+            if not (0x4000 <= ch <= 0x4FFF):
+                self._err(0x009, tid, 400, "Bad Request")
+                return
+            a.channels[ch] = p
+            a.peer_to_ch[p] = ch
+            a.perms.add(p[0])
+            self._ok(0x009, tid, [])
+            return
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--bind", default="127.0.0.1")
+    ap.add_argument("--turn-port", type=int, default=0, help="内置 TURN 中继 TCP 端口（0=不启用）")
+    ap.add_argument("--turn-user", default="", help="TURN 用户名（会话 sid）")
+    ap.add_argument("--turn-pass", default="", help="TURN 密码（会话 token）")
     args = ap.parse_args()
+    if args.turn_port > 0 and args.turn_user and args.turn_pass:
+        try:
+            ts = TurnServer(args.bind, args.turn_port, args.turn_user, args.turn_pass)
+            sys.stderr.write("[assist turn] listening on %s:%d\n" % (args.bind, ts.port))
+        except Exception as e:
+            sys.stderr.write("[assist turn] start failed: %r\n" % (e,))
     CAPTURE.start()
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     srv.daemon_threads = True

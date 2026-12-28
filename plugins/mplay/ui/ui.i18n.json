@@ -1,7 +1,7 @@
 {
   "zh": {
     "mplay.title": "mplay 媒体库（mplay Media Library）",
-    "mplay.sub": "自托管音视频媒体库与播放器：歌词字幕、DLNA / OpenSubsonic、P2P 曲库共享 —— 按需加载的子模块",
+    "mplay.sub": "自托管音视频媒体库与播放器：歌词字幕、DLNA / OpenSubsonic、P2P 曲库共享 —— 启用时自动获取的应用",
     "mplay.endpoint": "mplay 服务地址",
     "mplay.save": "保存并连接",
     "mplay.reload": "重新加载",
@@ -16,7 +16,7 @@
   },
   "en": {
     "mplay.title": "mplay Media Library",
-    "mplay.sub": "Self-hosted audio/video media library and player: lyrics & subtitles, DLNA / OpenSubsonic, P2P library sharing — loaded on demand",
+    "mplay.sub": "Self-hosted audio/video media library and player: lyrics & subtitles, DLNA / OpenSubsonic, P2P library sharing — loaded when enabled",
     "mplay.endpoint": "mplay server endpoint",
     "mplay.save": "Save & connect",
     "mplay.reload": "Reload",

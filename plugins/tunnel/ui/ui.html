@@ -14,7 +14,7 @@
               </div>
               <label class="f"><span data-i="tunnel.title">标题（展示给其他人）</span><input type="text" id="tn-title" data-i-ph="tunnel.titlePh" placeholder="例如：A 的内网 Web"></label>
               <div class="row">
-                <label class="check"><input type="checkbox" id="tn-private"><span data-i="tunnel.private">不广播（仅知道完整服务名 + 节点 ID 的人可访问）</span></label>
+                <label class="check"><input type="checkbox" id="tn-private"><span data-i="tunnel.private">不广播（仅知道完整服务名 + 设备号 的人可访问）</span></label>
                 <span class="spacer"></span>
                 <button class="primary" onclick="exposeService()" data-i="tunnel.exposeBtn">暴露服务</button>
               </div>
@@ -29,7 +29,7 @@
                 <button class="primary" onclick="openService()" data-i="tunnel.openBtn">打开转发</button>
               </div>
               <div class="row">
-                <label class="f" style="flex:1"><span data-i="tunnel.peerOpt">对方节点 ID（仅私有服务需要）</span><input type="text" id="tn-open-peer" data-i-ph="tunnel.peerPh" placeholder="留空表示使用发现到的公开服务"></label>
+                <label class="f" style="flex:1"><span data-i="tunnel.peerOpt">对方设备号（仅私有服务需要）</span><input type="text" id="tn-open-peer" data-i-ph="tunnel.peerPh" placeholder="留空表示使用发现到的公开服务"></label>
                 <label class="f" style="width:190px"><span data-i="tunnel.listen">本地监听地址</span><input type="text" id="tn-open-listen" value="127.0.0.1:0"></label>
               </div>
               <div class="hint" id="tn-open-result"></div>

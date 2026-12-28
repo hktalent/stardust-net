@@ -65,6 +65,15 @@ pub struct Session {
     pub local_url: String,
     #[serde(default)]
     pub bridge_req: String,
+    /// 发起方本机内置 TURN 中继地址（127.0.0.1:port），浏览器经第二条 P2P 流中继时使用。
+    #[serde(default)]
+    pub turn_service: String,
+    /// 查看方本地 TURN 映射的 req_id。
+    #[serde(default)]
+    pub turn_bridge_req: String,
+    /// 查看方本地 TURN 映射地址（127.0.0.1:port），通过 local_url 的 ?turn= 传给浏览器。
+    #[serde(default)]
+    pub local_turn: String,
 }
 
 /// 校验 host:port 形式的本机/内网目标（仅允许回环或私有地址由策略决定，这里做基本格式校验）。
@@ -170,7 +179,7 @@ impl AssistPlugin {
         cx.effect(eff_gossip_send(&self.topic, v));
     }
 
-    fn spawn_helper(&self, sid: &str) -> Result<(String, Child), String> {
+    fn spawn_helper(&self, sid: &str, token: &str) -> Result<(String, String, Child), String> {
         let dir = std::path::PathBuf::from(self.host.storage_dir());
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建子模块数据目录失败: {e}"))?;
         let script = dir.join("assist_helper.py");
@@ -181,40 +190,53 @@ impl AssistPlugin {
         }
         let py = python_bin()?;
         let port = pick_free_port()?;
+        let turn_port = pick_free_port()?;
         let mut child = Command::new(&py)
             .arg(&script)
             .arg("--port")
             .arg(port.to_string())
+            .arg("--turn-port")
+            .arg(turn_port.to_string())
+            .arg("--turn-user")
+            .arg(sid)
+            .arg("--turn-pass")
+            .arg(token)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("启动本地远程桌面服务失败（{py}）: {e}"))?;
-        // 等待本地服务就绪（最多约 2.5 秒）
+        // 等待本地 HTTP 服务与内置 TURN 中继就绪（最多约 2.5 秒）
         let deadline = Instant::now() + Duration::from_millis(2500);
-        let mut ready = false;
+        let mut ready_http = false;
+        let mut ready_turn = false;
         while Instant::now() < deadline {
             if let Ok(Some(st)) = child.try_wait() {
                 return Err(format!("本地远程桌面服务启动后立即退出（状态 {st}），请确认 Python 可用"));
             }
-            if std::net::TcpStream::connect_timeout(
-                &format!("127.0.0.1:{port}").parse().unwrap(),
-                Duration::from_millis(120),
-            )
-            .is_ok()
-            {
-                ready = true;
+            for (p, flag) in [(port, &mut ready_http), (turn_port, &mut ready_turn)] {
+                if !*flag
+                    && std::net::TcpStream::connect_timeout(
+                        &format!("127.0.0.1:{p}").parse().unwrap(),
+                        Duration::from_millis(120),
+                    )
+                    .is_ok()
+                {
+                    *flag = true;
+                }
+            }
+            if ready_http && ready_turn {
                 break;
             }
             std::thread::sleep(Duration::from_millis(60));
         }
-        if !ready {
+        if !ready_http {
             let _ = child.kill();
             let _ = child.wait();
             return Err("本地远程桌面服务在 2.5 秒内未就绪".into());
         }
-        self.host.log("info", &format!("[assist] 本地远程桌面服务已启动 sid={sid} -> 127.0.0.1:{port}"));
-        Ok((format!("127.0.0.1:{port}"), child))
+        self.host.log("info", &format!("[assist] 本地远程桌面服务已启动 sid={sid} -> 127.0.0.1:{port}，TURN 中继 127.0.0.1:{turn_port}（就绪={ready_turn}）"));
+        Ok((format!("127.0.0.1:{port}"), if ready_turn { format!("127.0.0.1:{turn_port}") } else { String::new() }, child))
     }
 
     fn kill_helper(&mut self, sid: &str) {
@@ -231,7 +253,7 @@ impl AssistPlugin {
         )?;
         let peer = peer.trim().to_string();
         if !valid_peer_arg(&peer) {
-            return Err("对方节点 ID 非法（应为 64 位节点 ID 或节点票据，不能含空白）".into());
+            return Err("对方设备号 非法（应为 64 位设备号或邀请链接，不能含空白）".into());
         }
         // 同一对端已有未结束的主动会话：直接返回，避免重复启动多个本地服务
         if let Some(s) = self.sessions.values().find(|s| s.role == "host" && s.peer == peer && matches!(s.status.as_str(), "pending" | "active")) {
@@ -241,15 +263,15 @@ impl AssistPlugin {
         let token = self.host.random_hex(16);
         let me = self.node_id();
         let nick = flags.get("nick").cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("节点 {}", me.chars().take(8).collect::<String>()));
-        let (service, child) = if let Some(t) = flags.get("target") {
+        let (service, turn_service, child) = if let Some(t) = flags.get("target") {
             let t = t.trim().to_string();
             if !valid_target(&t) {
                 return Err(format!("--target 格式应为 host:port，例如 127.0.0.1:5900（收到 {t}）"));
             }
-            (t, None)
+            (t, String::new(), None)
         } else {
-            let (target, child) = self.spawn_helper(&sid)?;
-            (target, Some(child))
+            let (target, turn, child) = self.spawn_helper(&sid, &token)?;
+            (target, turn, Some(child))
         };
         let sess = Session {
             sid: sid.clone(),
@@ -264,6 +286,9 @@ impl AssistPlugin {
             local_service: service,
             local_url: String::new(),
             bridge_req: String::new(),
+            turn_service,
+            turn_bridge_req: String::new(),
+            local_turn: String::new(),
         };
         if let Some(c) = child {
             self.children.insert(sid.clone(), c);
@@ -299,11 +324,40 @@ impl AssistPlugin {
         if addr.is_empty() {
             return Err("核心未返回本地映射地址".into());
         }
+        // 第二条 P2P 映射：把发起方内置 TURN 中继（仅 TCP）暴露到查看方本机，供浏览器在 NAT 不通时中继
+        let mut local_turn = String::new();
+        let mut turn_req_id = String::new();
+        if !s.turn_service.is_empty() {
+            let treq = format!("assist-turn-{}-{}", sid, self.now());
+            let tresp = self.host.call(json!({
+                "op": "bridge_listen",
+                "req_id": treq,
+                "bind": "127.0.0.1:0",
+                "peer": s.peer,
+                "plugin": PLUGIN_NAME,
+                "proto": "assist",
+                "meta": {"sid": sid, "token": s.token, "kind": "turn"},
+            }));
+            if tresp.get("ok").and_then(Value::as_bool) == Some(true) {
+                let taddr = tresp.pointer("/data/addr").and_then(Value::as_str).unwrap_or("").to_string();
+                if !taddr.is_empty() {
+                    local_turn = taddr.replace("0.0.0.0", "127.0.0.1");
+                    turn_req_id = treq;
+                }
+            }
+        }
         let sess = self.sessions.get_mut(sid).unwrap();
         sess.status = "active".into();
-        // 优先用 127.0.0.1 形式给浏览器
-        sess.local_url = format!("http://{}", addr.replace("0.0.0.0", "127.0.0.1"));
+        // 优先用 127.0.0.1 形式给浏览器；?turn= 告知浏览器可用的本地 TURN 中继地址与一次性凭证
+        let base = format!("http://{}", addr.replace("0.0.0.0", "127.0.0.1"));
+        sess.local_url = if local_turn.is_empty() {
+            base
+        } else {
+            format!("{base}/?turn={local_turn}&tu={sid}&tp={}", s.token)
+        };
         sess.bridge_req = req_id;
+        sess.turn_bridge_req = turn_req_id;
+        sess.local_turn = local_turn;
         let sess = sess.clone();
         self.save();
         self.signal(cx, "accept", &sess);
@@ -317,6 +371,10 @@ impl AssistPlugin {
         if !s.bridge_req.is_empty() {
             let _ = self.host.call(json!({"op": "bridge_close", "req_id": s.bridge_req}));
             s.bridge_req.clear();
+        }
+        if !s.turn_bridge_req.is_empty() {
+            let _ = self.host.call(json!({"op": "bridge_close", "req_id": s.turn_bridge_req}));
+            s.turn_bridge_req.clear();
         }
         s.status = "ended".into();
         self.sessions.insert(sid.to_string(), s.clone());
@@ -339,6 +397,8 @@ impl AssistPlugin {
             "local_service": s.local_service,
             "local_url": s.local_url,
             "bridge_req": s.bridge_req,
+            "local_turn": s.local_turn,
+            "turn_ready": !s.turn_service.is_empty(),
         });
         if s.role == "viewer" {
             v["remote"] = json!(s.peer);
@@ -386,6 +446,9 @@ impl AssistPlugin {
                     local_service: String::new(),
                     local_url: String::new(),
                     bridge_req: String::new(),
+                    turn_service: String::new(),
+                    turn_bridge_req: String::new(),
+                    local_turn: String::new(),
                 };
                 self.sessions.insert(sid.clone(), sess.clone());
                 self.save();
@@ -430,6 +493,11 @@ impl AssistPlugin {
                             let _ = self.host.call(json!({"op": "bridge_close", "req_id": req}));
                         }
                     }
+                    if let Some(treq) = self.sessions.get(&sid).map(|s| s.turn_bridge_req.clone()) {
+                        if !treq.is_empty() {
+                            let _ = self.host.call(json!({"op": "bridge_close", "req_id": treq}));
+                        }
+                    }
                     self.save();
                     cx.effect(eff_notify("assist/sessions", json!({"action": "ended", "sid": sid, "peer": from})));
                 }
@@ -445,20 +513,29 @@ impl AssistPlugin {
         }
         let sid = meta.get("sid").and_then(Value::as_str).unwrap_or("");
         let token = meta.get("token").and_then(Value::as_str).unwrap_or("");
+        let want_turn = meta.get("kind").and_then(Value::as_str) == Some("turn");
         let found = self.sessions.values().find(|s| {
             s.role == "host" && s.sid == sid && s.token == token && s.peer == peer && matches!(s.status.as_str(), "pending" | "active")
         }).cloned();
         match found {
             Some(mut s) => {
-                if s.status == "pending" {
+                let target = if want_turn {
+                    if s.turn_service.is_empty() { return cx.effect(eff_stream_close(handle)); }
+                    s.turn_service.clone()
+                } else {
+                    s.local_service.clone()
+                };
+                if s.status == "pending" && !want_turn {
                     s.status = "active".into();
                     self.sessions.insert(sid.to_string(), s.clone());
                     self.save();
                     cx.effect(eff_notify("assist/sessions", json!({"action": "accepted", "sid": sid, "peer": peer})));
                 }
-                self.host.log("info", &format!("[assist] 已授权对端 {peer} 的远程协助流 #{handle} -> {}", s.local_service));
-                cx.effect(json!({"effect": "stream_connect_tcp", "handle": handle, "target": s.local_service}));
-                cx.effect(eff_notify("assist/active", json!({"sid": sid, "from": peer, "service": s.local_service})));
+                self.host.log("info", &format!("[assist] 已授权对端 {peer} 的远程协助流 #{handle}（{}）-> {target}", if want_turn { "turn" } else { "http" }));
+                cx.effect(json!({"effect": "stream_connect_tcp", "handle": handle, "target": target}));
+                if !want_turn {
+                    cx.effect(eff_notify("assist/active", json!({"sid": sid, "from": peer, "service": s.local_service})));
+                }
             }
             None => {
                 self.host.log("warn", &format!("[assist] 拒绝未授权/已结束的远程协助流 #{handle}（来自 {peer}，sid={sid}）"));

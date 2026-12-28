@@ -1,7 +1,7 @@
 {
   "zh": {
     "rcm.title": "远程连接管理（Remote Connect Manager）",
-    "rcm.sub": "SSH / VNC / RDP / Telnet 连接卡片、历史截图幻灯、Web Netcat —— 按需加载的子模块",
+    "rcm.sub": "SSH / VNC / RDP / Telnet 连接卡片、历史截图幻灯、Web Netcat —— 启用时自动获取的应用",
     "rcm.endpoint": "RCM 服务地址",
     "rcm.save": "保存并连接",
     "rcm.reload": "重新加载",
@@ -16,7 +16,7 @@
   },
   "en": {
     "rcm.title": "Remote Connect Manager",
-    "rcm.sub": "SSH / VNC / RDP / Telnet connection cards, screenshot slideshow and Web Netcat — loaded on demand",
+    "rcm.sub": "SSH / VNC / RDP / Telnet connection cards, screenshot slideshow and Web Netcat — loaded when enabled",
     "rcm.endpoint": "RCM server endpoint",
     "rcm.save": "Save & connect",
     "rcm.reload": "Reload",
