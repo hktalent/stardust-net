@@ -101,7 +101,10 @@ impl Paths {
 /// 节点级配置（`config.json`）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NodeConfig {
-    /// 启动时自动加载的插件（守护进程）。
+    /// 配置结构版本；用于一次性迁移旧版本自动写入的 `enabled_plugins`。
+    #[serde(default)]
+    pub config_version: u32,
+    /// 启动时自动加载的插件（守护进程）。默认空：只加载主程序，子模块全部按需加载。
     #[serde(default = "default_plugins")]
     pub enabled_plugins: Vec<String>,
     /// 是否使用公共 relay / DNS 发现（iroh presets::N0）。`false` 时仅本机/局域网直连（presets::Minimal）。
@@ -198,6 +201,9 @@ impl Default for QualityConfig {
 fn default_plugins() -> Vec<String> {
     Vec::new()
 }
+/// 当前配置结构版本。
+/// v1：清空旧版本默认写入的 `enabled_plugins`，确保升级后首次启动只加载主程序。
+pub const CONFIG_VERSION: u32 = 1;
 fn default_true() -> bool {
     true
 }
@@ -208,6 +214,7 @@ fn default_alpn() -> String {
 impl Default for NodeConfig {
     fn default() -> Self {
         NodeConfig {
+            config_version: CONFIG_VERSION,
             enabled_plugins: default_plugins(),
             use_relay: true,
             bootstrap_peers: Vec::new(),
@@ -223,10 +230,21 @@ impl Default for NodeConfig {
 
 impl NodeConfig {
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        let mut cfg: NodeConfig = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if cfg.config_version < CONFIG_VERSION {
+            // 旧版本默认把 social/tunnel/sync/dedup 写入 enabled_plugins，导致“默认加载了 4 个子模块”。
+            // 一次性迁移：清空自动加载列表并落盘；之后用户主动加载的子模块仍会正常持久化。
+            let had = !cfg.enabled_plugins.is_empty();
+            cfg.enabled_plugins.clear();
+            cfg.config_version = CONFIG_VERSION;
+            if had || path.exists() {
+                let _ = cfg.save(path);
+            }
+        }
+        cfg
     }
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
@@ -253,4 +271,45 @@ pub fn save_json<T: serde::Serialize>(path: &Path, value: &T) -> std::io::Result
     std::fs::write(&tmp, serde_json::to_string_pretty(value).unwrap_or_default())?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("stardust-cfg-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("config.json")
+    }
+
+    #[test]
+    fn default_has_no_plugins() {
+        let cfg = NodeConfig::default();
+        assert!(cfg.enabled_plugins.is_empty());
+        assert_eq!(cfg.config_version, CONFIG_VERSION);
+    }
+
+    #[test]
+    fn legacy_config_migrates_to_core_only() {
+        let p = tmp("legacy");
+        std::fs::write(&p, r#"{"enabled_plugins":["social","tunnel","sync","dedup"],"use_relay":false}"#).unwrap();
+        let cfg = NodeConfig::load(&p);
+        assert!(cfg.enabled_plugins.is_empty(), "legacy auto-loaded plugins must be cleared");
+        assert_eq!(cfg.config_version, CONFIG_VERSION);
+        // 迁移结果已落盘：再次读取不会恢复旧列表
+        let again = NodeConfig::load(&p);
+        assert!(again.enabled_plugins.is_empty());
+        assert!(std::fs::read_to_string(&p).unwrap().contains(&format!("\"config_version\": {CONFIG_VERSION}")));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn explicit_plugins_survive_after_migration() {
+        let p = tmp("explicit");
+        std::fs::write(&p, format!(r#"{{"config_version":{CONFIG_VERSION},"enabled_plugins":["social"]}}"#)).unwrap();
+        let cfg = NodeConfig::load(&p);
+        assert_eq!(cfg.enabled_plugins, vec!["social".to_string()]);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
 }

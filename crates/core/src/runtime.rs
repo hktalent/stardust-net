@@ -967,13 +967,31 @@ pub async fn run_daemon(
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // 各子模块的 tick 独立并发执行并带超时：单个模块卡顿/阻塞不会拖慢其他模块和主程序
+            let inflight: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+                Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
             loop {
                 interval.tick().await;
                 tick += 1;
                 if let Some(names) = plugins.list().await.as_array().cloned() {
                     for p in names {
-                        if let Some(name) = p.get("name").and_then(Value::as_str) {
-                            plugins.call(name, json!({"op": "event", "event": {"type": "tick"}})).await;
+                        if let Some(name) = p.get("name").and_then(Value::as_str).map(String::from) {
+                            {
+                                let mut g = inflight.lock().unwrap_or_else(|e| e.into_inner());
+                                if !g.insert(name.clone()) {
+                                    continue; // 上一个 tick 尚未返回：跳过本轮，避免堆积
+                                }
+                            }
+                            let plugins = plugins.clone();
+                            let inflight = inflight.clone();
+                            tokio::spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    plugins.call(&name, json!({"op": "event", "event": {"type": "tick"}})),
+                                )
+                                .await;
+                                inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+                            });
                         }
                     }
                 }

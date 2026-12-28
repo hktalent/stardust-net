@@ -103,6 +103,13 @@ tr:last-child td{border-bottom:none}
 .kv{display:grid;grid-template-columns:120px 1fr;gap:6px 12px;font-size:13px}
 .kv .k{color:var(--muted)}
 .hidden{display:none!important}
+/* 子模块独立窗口模式：隐藏主程序侧栏/核心内容，只承载单个子模块界面 */
+body.standalone .app{grid-template-columns:1fr}
+body.standalone .side{display:none}
+body.standalone .topbar{padding-left:18px}
+.nav-item .nav-pop{margin-left:auto;opacity:.45;font-size:12px;padding:1px 5px;border-radius:5px;line-height:1.2}
+.nav-item .nav-pop:hover{opacity:1;background:rgba(124,108,255,.28)}
+.standalone-gone{padding:28px;text-align:center;color:var(--muted)}
 /* shared site-links footer: always visible, fixed to the bottom */
 footer.app-footer{position:fixed;left:0;right:0;bottom:0;z-index:80;display:flex;align-items:center;gap:12px;padding:0 16px;min-height:40px;flex-wrap:wrap;
   background:rgba(9,12,20,.94);backdrop-filter:blur(10px);border-top:1px solid var(--line);box-shadow:0 -6px 18px rgba(0,0,0,.35);font-size:12px;color:var(--muted)}
@@ -382,6 +389,10 @@ const I18N = {
   "plugin.load": "加载",
   "plugin.checking": "检查更新中…",
   "plugin.unload": "卸载",
+  "plugin.standalone": "独立窗口",
+  "plugin.standaloneTip": "在独立窗口运行该子模块，与主窗口及其他子模块互不影响",
+  "plugin.standaloneBlocked": "浏览器拦截了弹出窗口，请允许此站点弹窗",
+  "standalone.gone": "该子模块未加载或已卸载；在控制台点击「加载」后此窗口会自动恢复。",
   "plugin.running": "运行中",
   "plugin.stopped": "已停止",
   "plugin.notInstalled": "未安装",
@@ -587,6 +598,10 @@ const I18N = {
   "plugin.load": "Load",
   "plugin.checking": "Checking…",
   "plugin.unload": "Unload",
+  "plugin.standalone": "Standalone",
+  "plugin.standaloneTip": "Run this submodule in its own window, independent of the main console and other modules",
+  "plugin.standaloneBlocked": "Popup blocked by the browser; please allow popups for this site",
+  "standalone.gone": "This submodule is not loaded or was unloaded. Click Load in the console and this window will recover automatically.",
   "plugin.running": "Running",
   "plugin.stopped": "Stopped",
   "plugin.notInstalled": "Not installed",
@@ -804,6 +819,8 @@ window.toggleLang = toggleLang;
 /* ---------------- 基础设施 ---------------- */
 const TOKEN = new URLSearchParams(location.search).get('token') || localStorage.getItem('sd_token') || '';
 if (TOKEN) localStorage.setItem('sd_token', TOKEN);
+/* 独立窗口模式：/standalone?standalone=<pluginId>&token=... 仅加载该子模块的界面与事件 */
+const STANDALONE = new URLSearchParams(location.search).get('standalone') || '';
 const $ = id => document.getElementById(id);
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const q = s => encodeURIComponent(String(s==null?'':s));
@@ -841,7 +858,8 @@ const CORE_VIEWS = ['dash','policy','config','net'];
 $('nav').addEventListener('click', e => { const it = e.target.closest('.nav-item'); if (it && it.dataset.view) nav(it.dataset.view); });
 
 function nav(v){
-  if (!CORE_VIEWS.includes(v) && !state.pluginUi[v]) { v = 'dash'; }
+  if (STANDALONE) v = STANDALONE;   // 独立窗口只承载单一子模块
+  else if (!CORE_VIEWS.includes(v) && !state.pluginUi[v]) { v = 'dash'; }
   const prev = state.view;
   if (prev && prev !== v && state.pluginUi[prev] && state.pluginUi[prev].hooks.hide) { try{ state.pluginUi[prev].hooks.hide(); }catch(e){} }
   state.prevView = prev;
@@ -867,7 +885,7 @@ function renderPluginNav(){
   box.innerHTML = state.pluginUiOrder.map(id => {
     const u = state.pluginUi[id].owner;
     const title = (u.title && (u.title[state.lang] || u.title.zh || u.title.en)) || id;
-    return `<div class="nav-item${state.view===id?' active':''}" data-view="${esc(id)}"><div class="ic">${esc(u.icon||'◻')}</div><span>${esc(title)}</span></div>`;
+    return `<div class="nav-item${state.view===id?' active':''}" data-view="${esc(id)}"><div class="ic">${esc(u.icon||'◻')}</div><span>${esc(title)}</span><span class="nav-pop" title="${esc(t('plugin.standaloneTip'))}" onclick="event.stopPropagation();openStandalone('${esc(id)}')">⧉</span></div>`;
   }).join('');
   document.querySelectorAll('#plugin-nav .nav-item').forEach(e => e.classList.toggle('active', e.dataset.view === state.view));
 }
@@ -915,14 +933,24 @@ function unloadPluginUi(id){
   state.pluginUiOrder = state.pluginUiOrder.filter(x => x !== id);
   if(state[id]) delete state[id];
   try{ Object.keys(localStorage).filter(k => k.indexOf('sd.' + id + '.') === 0).forEach(k => localStorage.removeItem(k)); }catch(e){}
-  if(state.view === id){ state.view = 'dash'; nav('dash'); }
+  if(state.view === id){
+    if(STANDALONE){ if($('plugin-views')) $('plugin-views').innerHTML = `<div class="standalone-gone" id="standalone-gone">${esc(t('standalone.gone'))}</div>`; }
+    else { state.view = 'dash'; nav('dash'); }
+  }
   renderPluginNav();
 }
 async function refreshPluginUi(){
   let out;
   try{ out = await ipc({cmd:'ui_list'}); }catch(e){ return; }
-  const list = (out && out.plugins) || [];
+  let list = (out && out.plugins) || [];
+  if (STANDALONE) list = list.filter(u => u && u.id === STANDALONE);
   const wanted = new Map(list.filter(u => u && u.id).map(u => [u.id, u]));
+  if (STANDALONE && !wanted.size && !state.pluginUi[STANDALONE]) {
+    const pv = $('plugin-views');
+    if (pv && !$('standalone-gone')) pv.innerHTML = `<div class="standalone-gone" id="standalone-gone">${esc(t('standalone.gone'))}</div>`;
+    return;
+  }
+  if (STANDALONE) { const g = $('standalone-gone'); if (g) g.remove(); }
   for(const id of Object.keys(state.pluginUi)) if(!wanted.has(id)) unloadPluginUi(id);
   for(const u of list){
     if(!u || !u.id) continue;
@@ -934,6 +962,7 @@ async function refreshPluginUi(){
   state.pluginUiOrder.sort((a,b) => ((state.pluginUi[a].owner.order||0) - (state.pluginUi[b].owner.order||0)) || a.localeCompare(b));
   renderPluginNav();
   restartEvents();
+  if (STANDALONE && state.pluginUi[STANDALONE] && state.view !== STANDALONE) nav(STANDALONE);
   if($('page-title')) $('page-title').textContent = viewTitle(state.view);
 }
 
@@ -988,8 +1017,11 @@ function renderPlugins(){
     else badge = `<span class="badge">${t('plugin.stopped')}</span>`;
     const busy = !!(state.pluginBusy && state.pluginBusy[p.name]);
     const ver = p.manifest && p.manifest.version ? `<span class="badge" title="manifest">v${esc(String(p.manifest.version))}</span>` : '';
+    const pop = p.loaded
+      ? `<button class="sm ghost" onclick="openStandalone('${q(p.name)}')" title="${esc(t('plugin.standaloneTip'))}">⧉ ${t('plugin.standalone')}</button>`
+      : '';
     const btn = p.loaded
-      ? `<button class="sm danger" onclick="togglePlugin('${q(p.name)}', false)">${t('plugin.unload')}</button>`
+      ? `${pop}<button class="sm danger" onclick="togglePlugin('${q(p.name)}', false)">${t('plugin.unload')}</button>`
       : busy
         ? `<button class="sm primary" disabled>⏳ ${t('plugin.checking')}</button>`
         : `<button class="sm primary" onclick="togglePlugin('${q(p.name)}', true)" ${(p.installed||p.available)&&p.in_whitelist?'':'disabled'}>${t('plugin.load')}</button>`;
@@ -1010,6 +1042,13 @@ async function refreshPlugins(){
   state.plugins = out.plugins || [];
   renderPlugins();
 }
+window.openStandalone = (name) => {
+  name = decodeURIComponent(name);
+  // 每个子模块一个固定窗口名：再次点击聚焦已有独立窗口；与主窗口、其他子模块窗口互不阻塞
+  const url = '/standalone?standalone=' + encodeURIComponent(name) + '&token=' + encodeURIComponent(TOKEN);
+  const w = window.open(url, 'sd-plugin-' + name, 'width=1240,height=880,resizable=yes,scrollbars=yes');
+  if (!w) toast(t('plugin.standaloneBlocked'), 'err');
+};
 window.togglePlugin = async (name, load) => {
   name = decodeURIComponent(name);
   try{
@@ -1267,10 +1306,19 @@ async function refreshAll(){
 window.refreshAll = refreshAll;
 
 (async function init(){
+  if(STANDALONE) document.body.classList.add('standalone');
   applyI18n();
   if(!TOKEN){ toast(t('toast.unauthorized'), 'err'); }
   window.addEventListener('dragover', e => e.preventDefault());
   window.addEventListener('drop', e => e.preventDefault());
+  if(STANDALONE){
+    // 独立窗口：只加载目标子模块的界面与事件流，不刷新主程序仪表盘/其他模块，互不影响
+    await refreshPluginUi().catch(()=>{});
+    if (state.pluginUi[STANDALONE]) nav(STANDALONE);
+    setInterval(() => { if(!document.hidden) refreshStatus().catch(()=>{}); }, 5000);
+    setInterval(() => { if(!document.hidden) refreshPluginUi().catch(()=>{}); }, 3000);
+    return;
+  }
   await refreshAll().catch(e => toast(e.message,'err'));
   setInterval(() => { if(!document.hidden) refreshStatus().catch(()=>{}); }, 5000);
   // 定时与守护进程的 ui_list 对账：子模块在 CLI/别处被加载或卸载时，界面同样自动出现/消失

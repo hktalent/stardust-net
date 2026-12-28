@@ -101,9 +101,16 @@ async function loadMessages(){
   if(!sel){ renderMessages(); return; }
   try{
     const out = await call('social','recv', sel, '--limit','100');
-    state.social.messages = out.messages || [];
-    if(out.auto_delete_secs != null) state.social.ttl = Number(out.auto_delete_secs);
+    const ttl = (out.auto_delete_secs != null) ? Number(out.auto_delete_secs) : (state.social.ttl || 0);
+    state.social.ttl = ttl;
     if(out.now_ms) state.social.clockSkew = Number(out.now_ms) - Date.now();
+    // 本地二次过滤：到期消息即刻消失，绝不停留在「删除中…」占位
+    const now = Date.now() + (state.social.clockSkew || 0);
+    state.social.messages = (out.messages || []).filter(m => {
+      if(!(ttl > 0)) return true;
+      const exp = (m.received_ms || m.ts_ms || 0) + ttl * 1000;
+      return exp > now;
+    });
     renderMessages();
   }catch(e){
     if(String(e.message).includes('未加入频道') || /not.*join/i.test(String(e.message))){ state.social.sel = null; toast(t('social.channelGone'),'err'); await loadChannels(); }
@@ -175,9 +182,18 @@ function tickCountdowns(){
     if(left <= 0){ el.textContent = t('social.ttlGone'); expired = true; }
     else el.textContent = '⏳ ' + (left >= 60 ? Math.floor(left/60) + 'm' + String(left%60).padStart(2,'0') + 's' : left + 's');
   });
-  if(expired && !tickCountdowns._pending){
-    tickCountdowns._pending = true;
-    setTimeout(() => { tickCountdowns._pending = false; if(state.view==='social' && state.social.sel) loadMessages().catch(()=>{}); }, 400);
+  if(expired){
+    // 到期即刻从本地列表移除并重绘，随后再向守护进程对账（避免卡在「删除中…」）
+    const ttl = state.social.ttl || 0;
+    state.social.messages = (state.social.messages || []).filter(m => {
+      const exp = ttl > 0 ? ((m.received_ms || m.ts_ms || 0) + ttl * 1000) : 0;
+      return exp > now;
+    });
+    renderMessages();
+    if(!tickCountdowns._pending){
+      tickCountdowns._pending = true;
+      setTimeout(() => { tickCountdowns._pending = false; if(state.social.sel) loadMessages().catch(()=>{}); }, 250);
+    }
   }
 }
 function renderChatHead(){
@@ -451,7 +467,7 @@ SD.on({
     } else if (topic.startsWith('social/upload_failed')) {
       toast(t('ev.uploadFailed',{error:P.error||''}), 'err');
     } else if (topic.startsWith('social/expired')) {
-      if (inView && state.social.sel) loadMessages();
+      if (state.social.sel) loadMessages();
     }
   },
 });

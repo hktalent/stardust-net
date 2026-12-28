@@ -1063,7 +1063,16 @@ impl SocialPlugin {
         if let Some(pos) = args.iter().position(|a| a == "--limit") {
             limit = args.get(pos + 1).and_then(|v| v.parse().ok()).unwrap_or(50);
         }
-        let msgs = self.messages.get(ch_name).cloned().unwrap_or_default();
+        let now = self.host.now_ms();
+        let ttl_ms = self.profile.auto_delete_secs.saturating_mul(1000);
+        // 防御：返回前再按 TTL 过滤一次，避免 tick 尚未执行时把已到期消息发给界面
+        let mut msgs = self.messages.get(ch_name).cloned().unwrap_or_default();
+        if ttl_ms > 0 {
+            msgs.retain(|m| {
+                let seen = if m.received_ms > 0 { m.received_ms } else { m.ts_ms };
+                now.saturating_sub(seen) < ttl_ms
+            });
+        }
         let total = msgs.len();
         let start = total.saturating_sub(limit);
         Ok(json!({
@@ -1071,7 +1080,7 @@ impl SocialPlugin {
             "total": total,
             "messages": msgs[start..].to_vec(),
             "auto_delete_secs": self.profile.auto_delete_secs,
-            "now_ms": self.host.now_ms(),
+            "now_ms": now,
         }))
     }
 
