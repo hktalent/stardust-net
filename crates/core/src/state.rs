@@ -57,6 +57,11 @@ pub struct Shared {
     pub quality: Mutex<crate::quality::QualityState>,
     /// 当前已加载的子程序名（供质量公告展示）。
     pub loaded_plugins: Mutex<Vec<String>>,
+    /// 局域网发现统计：最近收到信标的节点 -> 时间、发送/接收计数、最近错误。
+    pub lan_peers: Mutex<HashMap<String, u64>>,
+    pub lan_sent: AtomicU64,
+    pub lan_recv: AtomicU64,
+    pub lan_error: Mutex<Option<String>>,
 }
 
 impl Shared {

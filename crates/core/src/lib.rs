@@ -18,6 +18,7 @@
 
 pub mod config;
 pub mod covenant;
+pub mod discovery;
 pub mod effects;
 pub mod gossip_hub;
 pub mod identity;

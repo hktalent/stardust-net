@@ -12,7 +12,7 @@ use crate::util::{fmt_ts, now_ms};
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointAddr, RelayMode};
+use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode};
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::BlobsProtocol;
 use iroh_gossip::Gossip;
@@ -236,6 +236,10 @@ impl RuntimeHandle {
                 uis.sort_by_key(|u| u.get("order").and_then(Value::as_i64).unwrap_or(0));
                 json!({"ok": true, "output": {"plugins": uis}})
             }
+            "net_doctor" => {
+                let cfg = NodeConfig::load(&self.shared.paths.config());
+                json!({"ok": true, "output": crate::discovery::doctor_view(&self.shared, &cfg)})
+            }
             "status" => {
                 let peers = self.shared.peers_snapshot();
                 let online = peers.iter().filter(|p| p["online"] == json!(true)).count();
@@ -251,6 +255,9 @@ impl RuntimeHandle {
                     "data_dir": self.shared.paths.root.to_string_lossy(),
                     "uptime_s": now_ms().saturating_sub(self.shared.started_ms) / 1000,
                     "use_relay": self.shared.use_relay,
+                    "relay_url": NodeConfig::load(&self.shared.paths.config()).relay_url,
+                    "site_seed": NodeConfig::load(&self.shared.paths.config()).site_seed,
+                    "lan_discovery": NodeConfig::load(&self.shared.paths.config()).lan_discovery,
                     "ticket": iroh_tickets::endpoint::EndpointTicket::new(self.shared.endpoint.addr()).to_string(),
                     "addr": self.shared.endpoint.addr(),
                     "peers_total": peers.len(),
@@ -305,7 +312,7 @@ impl RuntimeHandle {
                 let ticket = req.get("ticket").and_then(Value::as_str).unwrap_or("").trim();
                 match parse_node_ticket(ticket) {
                     Ok(addr) => {
-                        self.shared.memory_lookup.add_endpoint_info(addr.clone());
+                        self.shared.memory_lookup.set_endpoint_info(addr.clone());
                         let id = addr.id;
                         self.shared.touch_peer(&id.to_string(), Some(addr_to_ticket(&addr)));
                         self.hub.join_peer_everywhere(id).await;
@@ -493,6 +500,24 @@ impl RuntimeHandle {
                 if let Some(b) = req.get("use_relay").and_then(Value::as_bool) {
                     cfg.use_relay = b;
                 }
+                if let Some(b) = req.get("lan_discovery").and_then(Value::as_bool) {
+                    cfg.lan_discovery = b;
+                }
+                if let Some(s) = req.get("lan_multicast").and_then(Value::as_str) {
+                    if let Err(e) = crate::discovery::parse_multicast(s) {
+                        return json!({"ok": false, "error": e});
+                    }
+                    cfg.lan_multicast = s.trim().to_string();
+                }
+                if let Some(n) = req.get("lan_interval_s").and_then(Value::as_u64) {
+                    if !(1..=60).contains(&n) {
+                        return json!({"ok": false, "error": "lan_interval_s 需在 1~60 秒之间"});
+                    }
+                    cfg.lan_interval_s = n;
+                }
+                if let Some(b) = req.get("site_seed").and_then(Value::as_bool) {
+                    cfg.site_seed = b;
+                }
                 if let Some(arr) = req.get("enabled_plugins").and_then(Value::as_array) {
                     let names: Vec<String> = arr
                         .iter()
@@ -500,6 +525,9 @@ impl RuntimeHandle {
                         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
                         .collect();
                     cfg.enabled_plugins = names;
+                }
+                if let Some(v) = req.get("relay_url").and_then(Value::as_str) {
+                    cfg.relay_url = v.trim().to_string();
                 }
                 if let Some(arr) = req.get("bootstrap_peers").and_then(Value::as_array) {
                     cfg.bootstrap_peers = arr
@@ -516,8 +544,8 @@ impl RuntimeHandle {
                 }
                 match cfg.save(&cfg_path) {
                     Ok(()) => {
-                        let restart = before.use_relay != cfg.use_relay || before.alpn_prefix != cfg.alpn_prefix || before.ipc_port != cfg.ipc_port;
-                        json!({"ok": true, "output": {"config": cfg, "restart_required": restart, "note": if restart { "use_relay / alpn_prefix 的改动需重启守护进程后生效（stardust stop 后再执行任意命令）" } else { "已保存" }}})
+                        let restart = before.use_relay != cfg.use_relay || before.relay_url != cfg.relay_url || before.alpn_prefix != cfg.alpn_prefix || before.ipc_port != cfg.ipc_port || before.lan_discovery != cfg.lan_discovery || before.lan_multicast != cfg.lan_multicast || before.lan_interval_s != cfg.lan_interval_s;
+                        json!({"ok": true, "output": {"config": cfg, "restart_required": restart, "note": if restart { "use_relay / relay_url / alpn_prefix / lan_* 的改动需重启守护进程后生效（stardust stop 后再执行任意命令）" } else { "已保存" }}})
                     }
                     Err(e) => json!({"ok": false, "error": format!("保存配置失败: {e}")}),
                 }
@@ -791,10 +819,14 @@ pub async fn run_daemon(
 
     // 1. 端点
     let memory_lookup = MemoryLookup::new();
-    let builder = if cfg.use_relay {
-        Endpoint::builder(presets::N0)
-    } else {
+    let custom_relays: Vec<&str> = cfg.relay_url.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let builder = if !cfg.use_relay {
         Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+    } else if !custom_relays.is_empty() {
+        let map = RelayMap::try_from_iter(custom_relays).map_err(|e| anyhow::anyhow!("relay_url 无效: {e}"))?;
+        Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(map))
+    } else {
+        Endpoint::builder(presets::N0)
     };
     let endpoint = builder
         .secret_key(identity.secret.clone())
@@ -834,6 +866,10 @@ pub async fn run_daemon(
         bw_kbps: AtomicU64::new(0),
         quality: std::sync::Mutex::new(crate::quality::QualityState::default()),
         loaded_plugins: std::sync::Mutex::new(Vec::new()),
+        lan_peers: std::sync::Mutex::new(HashMap::new()),
+        lan_sent: AtomicU64::new(0),
+        lan_recv: AtomicU64::new(0),
+        lan_error: std::sync::Mutex::new(None),
     });
     // 优质节点状态（first_seen / 目录缓存 / 最新版本缓存）从 quality.json 恢复
     *shared.quality.lock().unwrap() = crate::quality::QualityState::load(&shared);
@@ -882,9 +918,13 @@ pub async fn run_daemon(
     }
 
     // 8. 已知节点（持久化 + 引导节点）
-    let mut tickets: Vec<String> = {
+    // 无 relay 模式下持久化的直连地址在进程重启后通常已失效（随机 UDP 端口变化）：
+    // 只信任配置里的 bootstrap_peers + 局域网发现/对端 hello 的实时票据，避免用陈旧地址建立 gossip mesh。
+    let mut tickets: Vec<String> = if cfg.use_relay {
         let saved: HashMap<String, PeerInfo> = crate::config::load_json(&shared.peers_file());
         saved.into_values().filter_map(|p| p.ticket).collect()
+    } else {
+        Vec::new()
     };
     tickets.extend(cfg.bootstrap_peers.clone());
     for t in tickets {
@@ -908,6 +948,9 @@ pub async fn run_daemon(
     if let Err(e) = hub.join("", &release_topic).await {
         crate::log_line("warn", &format!("加入子程序发布主题失败: {e}"));
     }
+
+    // 9.5 局域网多播发现（同网段零配置发现；跨网段依赖 bootstrap_peers 站点种子）
+    crate::discovery::spawn_lan_discovery(shared.clone(), hub.clone(), cfg.clone());
 
     // 10. gossip 事件循环
     {
@@ -1142,7 +1185,7 @@ async fn handle_discovery_hello(shared: &Arc<Shared>, hub: &Arc<GossipHub>, from
     if addr.id.to_string() != from {
         return;
     }
-    shared.memory_lookup.add_endpoint_info(addr.clone());
+    shared.memory_lookup.set_endpoint_info(addr.clone());
     let is_new = shared.touch_peer(from, Some(addr_to_ticket(&addr)));
     rt.peers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     if is_new {

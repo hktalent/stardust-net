@@ -592,6 +592,13 @@ SD.on({
       if (inView) loadMessages();
     } else if (topic.startsWith('social/upload_failed')) {
       toast(t('ev.uploadFailed',{error:P.error||''}), 'err');
+    } else if (topic.startsWith('social/history')) {
+      if (inView && P.channel === state.social.sel) loadMessages();
+      else if (!inView && P.added) toast(`[${P.channel}] +${P.added} 条历史消息`, 'ok');
+    } else if (topic.startsWith('social/ack')) {
+      // 消息已被对端确认（可靠消息层）
+    } else if (topic.startsWith('social/undelivered')) {
+      toast(`[${P.channel}] 消息未送达：${P.reason || ''}`, 'err');
     } else if (topic.startsWith('social/expired')) {
       if (state.social.sel) loadMessages();
     }

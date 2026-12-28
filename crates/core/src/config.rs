@@ -113,6 +113,9 @@ pub struct NodeConfig {
     /// 已知引导节点（node id 或 node ticket），用于在无发现服务时加入网络。
     #[serde(default)]
     pub bootstrap_peers: Vec<String>,
+    /// 自定义 relay 列表（逗号分隔的 https:// 地址）；留空且 use_relay=true 时使用 iroh 公共 N0 relay。
+    #[serde(default)]
+    pub relay_url: String,
     /// 发往对端的 ALPN 应用协议标识。
     #[serde(default = "default_alpn")]
     pub alpn_prefix: String,
@@ -131,6 +134,21 @@ pub struct NodeConfig {
     /// 优质节点 / 路由 / 目录推送 / 版本信息相关配置。
     #[serde(default)]
     pub quality: QualityConfig,
+    /// 局域网自动发现（UDP 组播信标，签名票据）；默认开启。关闭后不发送、不监听组播。
+    #[serde(default = "default_true")]
+    pub lan_discovery: bool,
+    /// 局域网发现组播地址（IPv4，端口固定包含在地址中）。
+    #[serde(default = "default_lan_group")]
+    pub lan_multicast: String,
+    /// 局域网信标广播间隔（秒）。
+    #[serde(default = "default_lan_interval")]
+    pub lan_interval_s: u64,
+    /// 站点种子 / 信标节点模式：常在线、承担站点内发现与桥接（`stardust beacon` 会置为 true）。
+    #[serde(default)]
+    pub site_seed: bool,
+    /// 通过 `stardust beacon` 启动时的额外提示（不参与传输）。
+    #[serde(default)]
+    pub site_seed_note: String,
 }
 
 /// 优质节点（Quality Node）与路由相关配置。
@@ -207,6 +225,12 @@ pub const CONFIG_VERSION: u32 = 1;
 fn default_true() -> bool {
     true
 }
+fn default_lan_group() -> String {
+    "239.255.42.99:47420".into()
+}
+fn default_lan_interval() -> u64 {
+    5
+}
 fn default_alpn() -> String {
     "/stardust/1".into()
 }
@@ -218,12 +242,18 @@ impl Default for NodeConfig {
             enabled_plugins: default_plugins(),
             use_relay: true,
             bootstrap_peers: Vec::new(),
+            relay_url: String::new(),
             alpn_prefix: default_alpn(),
             ipc_port: 0,
             plugin_update_on_load: true,
             plugin_update_sources: Vec::new(),
             extra: serde_json::Value::Null,
             quality: QualityConfig::default(),
+            lan_discovery: true,
+            lan_multicast: default_lan_group(),
+            lan_interval_s: default_lan_interval(),
+            site_seed: false,
+            site_seed_note: String::new(),
         }
     }
 }

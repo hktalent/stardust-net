@@ -30,6 +30,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 SYS = platform.system()
 LOCK = threading.Lock()
 LAST_FRAME = {"jpeg": b"", "w": 0, "h": 0, "ts": 0.0}
+# 精度/帧率可调：默认 8 FPS、原始分辨率；可通过环境变量或 URL 参数降低分辨率/帧率以节省带宽。
+CFG = {
+    "max_width": int(os.environ.get("STARDUST_ASSIST_MAX_WIDTH", "0") or "0"),
+    "fps": float(os.environ.get("STARDUST_ASSIST_FPS", "8") or "8"),
+    "quality": int(os.environ.get("STARDUST_ASSIST_QUALITY", "0") or "0"),
+}
 VIEWER_HTML = r"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>星尘之网 · 远程协助</title>
 <style>
@@ -74,7 +80,21 @@ def run(cmd, timeout=4, input_bytes=None):
         return -1, b""
 
 
-def grab_frame():
+def _shrink_mac(path, max_width):
+    """可选降采样/灰度化（仅 macOS 自带 sips）：max_width>0 时限制最大宽度，quality>0 时调 JPEG 质量。"""
+    if SYS != "Darwin" or not shutil.which("sips"):
+        return
+    args = ["sips"]
+    if max_width > 0:
+        args += ["-Z", str(int(max_width))]
+    if CFG.get("quality", 0) > 0:
+        args += ["-s", "formatOptions", str(max(10, min(100, int(CFG["quality"]))))]
+    if len(args) > 1:
+        args += [path]
+        run(args, timeout=4)
+
+
+def grab_frame(max_width=0):
     """抓取一帧屏幕 JPEG，返回 (bytes, w, h)。w/h 为 0 表示未知。"""
     if SYS == "Darwin":
         fd, path = tempfile.mkstemp(suffix=".jpg", prefix="star-assist-")
@@ -82,6 +102,7 @@ def grab_frame():
         try:
             rc, _ = run(["screencapture", "-x", "-t", "jpg", path], timeout=5)
             if rc == 0 and os.path.exists(path):
+                _shrink_mac(path, max_width)
                 with open(path, "rb") as f:
                     data = f.read()
                 if data:
@@ -297,20 +318,42 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", VIEWER_HTML.encode("utf-8"))
             return
         if path == "/stream":
+            # 可选参数：?max=1280 限制画面宽度（降低精度/带宽）；?fps=8 限制帧率。
+            qs = {}
+            if "?" in self.path:
+                for kv in self.path.split("?", 1)[1].split("&"):
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        qs[k] = v
+            try:
+                max_w = int(qs.get("max", CFG.get("max_width", 0)) or 0)
+            except Exception:
+                max_w = 0
+            try:
+                fps = float(qs.get("fps", CFG.get("fps", 8)) or 8)
+            except Exception:
+                fps = 8.0
+            max_w = max(0, min(3840, max_w))
+            fps = max(1.0, min(30.0, fps))
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=stardustframe")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
+            prev = b""
             try:
                 while True:
-                    data, _, _ = grab_frame()
+                    t0 = time.time()
+                    data, _, _ = grab_frame(max_w)
                     if data:
-                        self.wfile.write(b"--stardustframe\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(data)).encode() + b"\r\n\r\n")
-                        self.wfile.write(data)
-                        self.wfile.write(b"\r\n")
-                        self.wfile.flush()
-                        time.sleep(0.09)
+                        # 静态画面去重：与上一帧字节相同则不再写网络（浏览器保持上一帧），显著降低静默桌面带宽。
+                        if data != prev:
+                            prev = data
+                            self.wfile.write(b"--stardustframe\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(data)).encode() + b"\r\n\r\n")
+                            self.wfile.write(data)
+                            self.wfile.write(b"\r\n")
+                            self.wfile.flush()
+                        time.sleep(max(0.0, 1.0 / fps - (time.time() - t0)))
                     else:
                         time.sleep(0.4)
             except Exception:

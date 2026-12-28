@@ -1,6 +1,6 @@
 # 星尘之网（Stardust Net）中文版架构、竞品对比与内网多网段优化研究报告
 
-> 适用版本：`main` 分支提交 `3e448a9`（2026-12-28）。
+> 适用版本：`main` 分支（2026-12-28，v2 迭代稿：已落地局域网签名发现、可靠消息 MVP、tunnel 访问密钥与 assist 静态帧优化）。
 > 范围：主程序 `crates/core`、SDK `crates/sdk` 与全部内置子模块 `plugins/{social,tunnel,sync,dedup,rcm,mplay,assist}`；同时单独分析“内网多网段节点发现与消息发送”的现状、根因与演进方案。
 > 说明：本文是一份“现状分析 + 设计建议”文档，不包含未经真实验证的网络能力声明；文中的“已实现”“未实现”“部分实现”均以当前源码为准。
 
@@ -9,8 +9,8 @@
 ## 0. 结论摘要
 
 1. **架构方向成立**：主程序独占 iroh（QUIC / gossip / blobs）、tokio、加密与策略等重依赖，子模块以 `cdylib` 动态库按需加载，通过 C ABI + JSON 与宿主通信；这套“内核 + 插件”的形态在“零服务器、加密 P2P、多办公能力一体化、按需分发”上具备差异化，工程上已经跑通真实双节点 P2P、文件分块传输、远程协助和 7 个子模块的按需分发。
-2. **最大的短板在内网多网段**：当前节点发现依赖“已知节点票据 + gossip 发现主题 + 公共 relay/DNS 发现”，**没有局域网多播/mDNS 自动发现，也没有站点级种子节点/本地 relay 的内置模式**；`use_relay=false`（`--no-relay`）时只靠手工票据直连。不同 VLAN/网段之间广播不可达、且缺少种子节点时，节点互不可见，消息自然无法送达。
-3. **消息发送是“尽力而为的 gossip 广播”**：没有消息 ACK、重试、离线队列、频道日志游标与存储转发；接收方离线或 mesh 尚未收敛时会丢失消息。这适合聊天室式的即时广播，但还达不到 IM/办公消息的可靠性预期。
+2. **内网发现已补上“同网段零配置 + 跨网段种子”两块基石（v2）**：新增 `discovery.rs`，默认通过 UDP 组播 `239.255.42.99:47420` 发送 Ed25519 签名信标（`node_id/ticket/ts`），收到即写入 `MemoryLookup` 并触发 gossip 重连；新增 `stardust beacon` 站点种子模式（常在线、可带 `--no-relay` 与引导 peer）和 `stardust net doctor` 诊断；`config.json` 增加 `lan_discovery / lan_multicast / lan_interval_s / site_seed / relay_url`，支持自定义 relay 列表。仍然没有 mDNS/DNS-SD、自托管 relay 服务端与完整的本地存储转发。
+3. **消息层已从“纯尽力而为”升级为“可确认 + 可重试”（v2）**：social 新增消息 `id`、ACK、outbox 持久化、2 秒重试（30 秒/8 次上限）、未送达事件、`hist_req/hist` 频道历史补发（新成员上线即请求，20 秒内重试）与 `stardust social outbox` 命令。仍缺优质节点加密信箱、真正离线存储转发、跨频道日志游标与端到端应用层加密；默认 60 秒自动删除会限制可补发的历史范围。
 4. **与竞品相比**：单项能力上，social 不及 Signal/Matrix，sync 不及 Syncthing，assist 不及 RustDesk/ToDesk，tunnel 不及 frp/Cloudflare Tunnel；但“一个内核 + 按需插件 + 自带聊天触发远程协助/目录同步/服务映射 + 策略与信任账本”的整合度、零服务器部署和可自托管性，是竞品组合难以同时提供的。
 5. **优先级建议**：P0 做“站点信标/种子节点 + 多引导地址 + 自定义地址发现”，P1 做“可靠消息层（ACK/重试/outbox + 优质节点加密信箱/本地中继）”，P2 做“插件沙箱、sync 增量与 watcher、assist 性能、移动端”。详细路线与验收标准见第 5 节。
 
@@ -79,7 +79,17 @@
 | `runtime.rs` | 守护进程主流程、发现 `hello` 处理、心跳、IPC 命令分发（`status/add_peer/config_*/policy_set/plugin_*/blob_preview` 等） |
 | `web.rs` / `web_ui.html` | 回环 Web 控制台：令牌鉴权、`/api/rpc` 透传 IPC、`/api/events` SSE、`/api/blob` 流式预览（支持 Range 与类型白名单）、`/api/social/send-file` 流式上传；前端外壳 + 运行时注入子模块 UI 包（`ui_list`） |
 
-### 1.4 节点发现与路由（当前实现）
+### 1.4 节点发现与路由（基线实现 + v2 增量）
+
+**v2 已落地增量（以当前源码为准）**
+
+- `crates/core/src/discovery.rs`：UDP 组播信标收发；信标签名输入 `stardust/lan/v1\nnode_id\nticket\nts`；校验来源节点 ID、票据节点 ID、时间窗（300 秒）与 Ed25519 签名；统计 `lan_peers / lan_sent / lan_recv / lan_error`。
+- `runtime.rs`：daemon 启动即 `spawn_lan_discovery`；收到新节点信标后写入 `MemoryLookup`、`touch_peer` 并调用 `join_peer_everywhere`；无 relay 模式下启动不再信任 `peers.json` 里可能已过期的直连端口，避免陈旧票据卡死 gossip mesh。
+- `config.rs`：`lan_discovery`（默认 true）、`lan_multicast`（默认 `239.255.42.99:47420`）、`lan_interval_s`（默认 5）、`site_seed`、`site_seed_note`、`relay_url`（逗号分隔自定义 relay；留空 = N0）。
+- CLI：`stardust beacon [--no-relay] [--peer <ticket>]` 标记站点种子/信标；`stardust net doctor` 输出 LAN 发现计数、在线 peer 与 relay 模式。
+- 已验证：同机双节点默认组播发现成功，`net doctor` 显示 `lan_discovery.peers/recv/sent` 与 `online_peers=1`；清除旧 `peers.json` 或忽略过期直连票据后，后加入节点可收到频道历史同步。
+
+**基线实现（保留说明）**
 
 这是本次优化的核心区域，按代码事实拆开描述：
 
@@ -115,7 +125,7 @@
 | 大文件跨网段 | 理论可由 iroh-blobs 直连（或经 relay 加密转发）；是否能打洞成功依赖网络策略 | 依赖 QUIC/UDP；严格防火墙只放行 TCP 或禁用 UDP 时退化，无 TCP 443 中继兜底说明与自托管 relay 配置项 |
 | 多用户共用 Docker 实例 | 控制台多用户共享同一节点身份 | 单实例即一个 P2P 节点；不同用户是控制台的 `admin/user` 角色，不改变 P2P 身份与网段归属 |
 
-> 结论：当前实现是“**基于已知节点的 gossip 发现**”，而不是“**基于局域网的自动发现**”。这解释了为什么同机/同网段双节点测试一直能通过，而真实多网段内网会表现为“看不到、发不通”。
+> 结论：v2 之后，同网段已支持**基于 UDP 组播签名信标的自动发现**，跨网段仍依赖站点种子（`beacon` / `bootstrap_peers`）或自定义 relay；尚未覆盖 mDNS/DNS-SD、自托管 relay 与离线存储转发。
 
 ### 1.6 加密、身份与策略
 
@@ -175,13 +185,13 @@
 
 | 子模块 | 默认加载 | 核心功能 | 技术要点与边界 |
 | --- | --- | --- | --- |
-| `social` 高匿社交 | 否 | 随机昵称/性别/头像；公开/匿名频道；发现规则检索公开频道；频道成员心跳与频道自动删除；文本/图片/语音/视频/一般文件 P2P 收发；TTL 自动删除（图标设置，默认 60 秒可关）；一键清空；微信式左右气泡；在线/新消息提示音；`client_id` 区分同节点多浏览器 | gossip topic 广播 + 信封签名 + blob 传输；UI 自带且可卸载；公开频道由优质节点缓存并推送；消息无 ACK/离线队列/游标；链接新窗口打开；频道成员 45 秒过期 |
-| `tunnel` 本地服务转发 | 否 | 把内网 Web/SSH/RDP/数据库等 TCP 服务映射为 `自定义字符.唯一数字`（如 `xnxbbhsf.123`、`txxx://`），可设公开/不广播；任何对等节点可浏览/连接；打开即建立本地端口转发 | 服务表 gossip topic `stardust.tunnel.services.v1`；`stream_open` + `stream_connect_tcp` 做流量转发；支持 web 自动开浏览器与非 web bridge；访问控制依赖节点信任与策略，尚无按服务口令/ACL 的细粒度授权 |
-| `sync` 工作成果同步 | 否 | 多设备目录双向同步；同步密码派生加密 topic；4 秒周期扫描；索引分片 gossip 广播；BLAKE3 哈希比对；新者胜合并 + 冲突副本 `name.conflict-<ts>`；墓碑删除；忽略规则；右键“通过工作成果同步分享目录…”弹窗 | 仅同步变化文件全量 blob（无块级增量、无 inotify/FSEvents watcher、无历史版本/回收站、无限速/选择性同步/单向模式）；索引 20 秒无广播强制重播弥补离线期间变化，但离线期间的文件需对端重新广播或本地修改触发上传 |
+| `social` 高匿社交 | 否 | 随机昵称/性别/头像；公开/匿名频道；发现规则检索公开频道；频道成员心跳与频道自动删除；文本/图片/语音/视频/一般文件 P2P 收发；TTL 自动删除（图标设置，默认 60 秒可关）；一键清空；微信式左右气泡；在线/新消息提示音；`client_id` 区分同节点多浏览器 | gossip topic 广播 + 信封签名 + blob 传输；UI 自带且可卸载；公开频道由优质节点缓存并推送；消息 ID + ACK + outbox 持久化重试 + 历史补发（`hist_req/hist`）；链接新窗口打开；频道成员 45 秒过期；仍无加密信箱/离线存储转发/应用层端到端加密 |
+| `tunnel` 本地服务转发 | 否 | 把内网 Web/SSH/RDP/数据库等 TCP 服务映射为 `自定义字符.唯一数字`（如 `xnxbbhsf.123`、`txxx://`），可设公开/不广播；任何对等节点可浏览/连接；打开即建立本地端口转发 | 服务表 gossip topic `stardust.tunnel.services.v1`；`stream_open` + `stream_connect_tcp` 做流量转发；支持 web 自动开浏览器与非 web bridge；支持按服务访问密钥（`tunnel expose ... --require-key/--key`，通告只暴露 `auth` 标志）；仍无按 IP/角色的 ACL 与流量审计 |
+| `sync` 工作成果同步 | 否 | 多设备目录双向同步；同步密码派生加密 topic；4 秒周期扫描；索引分片 gossip 广播；BLAKE3 哈希比对；新者胜合并 + 冲突副本 `name.conflict-<ts>`；墓碑删除；忽略规则；右键“通过工作成果同步分享目录…”弹窗 | 4 秒轮询扫描充当轻量 watcher；仅同步变化文件全量 blob（无块级 rsync 增量、无 FSEvents/inotify 事件驱动、无历史版本/回收站、无限速/选择性同步/单向模式）；索引 20 秒无广播强制重播弥补离线期间变化，但离线期间的文件需对端重新广播或本地修改触发上传 |
 | `dedup` 重复文件清理 | 否 | 相同文件保留一个真身、其余硬链接；0 字节文件与临时文件移入回收站；支持扫描/配置/忽略规则；纯本地离线执行 | 本地模式不启动守护进程；硬链接要求同一文件系统；不覆盖跨设备/权限不足场景；无内容去重块存储 |
 | `rcm` 远程连接管理 | 否 | 内嵌 Remote Connect Manager 控制台：SSH/VNC/RDP/Telnet 连接卡片、截图历史、Web Netcat、在线工具；可配置 RCM 地址 | 需要外部 RCM 服务（`needs_external_service=true`），默认 http/https 地址校验；属于“入口封装型”子模块 |
 | `mplay` 媒体库 | 否 | 内嵌 mplay 自托管音视频媒体库：扫描、歌词/字幕、DLNA/OpenSubsonic、多用户、P2P 曲库共享入口；可配置地址 | 需要外部 mplay 服务；同为入口封装型子模块 |
-| `assist` 远程协助 | 否 | 任意位置/聊天头像右键发起邀请；对方接受即授权；本机回环远程桌面网关；结束自动清理一次性 token；支持 `--target host:port` 接本地 Web 远程桌面网关 | gossip 发邀请 + 一次性 token 校验；`bridge_listen` 把本机桌面网关映射到 P2P；内置 Python 助手做 MJPEG 抓屏与键鼠注入；macOS 注入键鼠需“辅助功能”授权；逐帧 MJPEG 帧率有限，非硬件编码/WebRTC |
+| `assist` 远程协助 | 否 | 任意位置/聊天头像右键发起邀请；对方接受即授权；本机回环远程桌面网关；结束自动清理一次性 token；支持 `--target host:port` 接本地 Web 远程桌面网关 | gossip 发邀请 + 一次性 token 校验；`bridge_listen` 把本机桌面网关映射到 P2P；内置 Python 助手做 MJPEG 抓屏与键鼠注入；macOS 注入键鼠需“辅助功能”授权；helper 支持 `STARDUST_ASSIST_MAX_WIDTH / FPS(默认 8) / QUALITY` 与静态帧去重；仍为 MJPEG，非硬件编码/WebRTC |
 
 ### 2.3 与开源、商业竞品的对比
 
@@ -545,3 +555,24 @@ docker network create --subnet 10.10.3.0/24 vlan30
 | 站点种子 / beacon | 本文建议新增的常在线节点角色，负责站点内发现、目录、跨站点桥接与可选中继 |
 | outbox | 发送方本地待确认消息队列，用于失败重试与离线补发 |
 | 离线信箱 | 由种子/优质节点暂存的端到端加密消息，接收方上线后取回，按 TTL 删除 |
+
+---
+
+## 6. v2 迭代状态（2026-12-28 本轮落地复核）
+
+| 计划项 | 状态 | 落地内容 / 仍缺 |
+| --- | --- | --- |
+| P0 局域网自动发现 | ✅ 已落地基础版 | UDP 组播签名信标、LAN peer 诊断、`beacon` / `net doctor`；缺 mDNS/DNS-SD、跨 VLAN IGMP/反射代理 |
+| P0 多引导地址与站点种子 | ✅ 部分落地 | `bootstrap_peers` + 组播 + `site_seed` 模式；种子节点尚未承担本地 relay / 存储转发服务端 |
+| P0 自定义 relay | ✅ 配置落地 | `relay_url` 逗号分隔，走 `RelayMode::Custom`；自托管 relay 服务端与一键部署脚本待做 |
+| P1 可靠消息 | ✅ MVP | 消息 ID、ACK、outbox 持久化、2s 重试/30s/8 次、未送达事件、`social outbox`、频道历史 `hist_req/hist` 重试；缺离线信箱/中继、日志游标分页、端到端应用层加密 |
+| P1 陈旧票据修复 | ✅ 已修复 | 无 relay 模式启动不再信任 `peers.json` 直连票据，改由配置引导 + LAN 信标获取实时票据 |
+| P1 服务访问控制 | ✅ 基础版 | tunnel 按服务访问密钥（通告不含密钥）；缺 ACL/审计/限速 |
+| P2 插件沙箱 | ❌ 未做 | 插件仍是宿主进程内 cdylib，仅白名单/信任分/ABI/manifest 校验；需要独立进程 + 能力白名单 + 资源限额 |
+| P2 sync 增量与 watcher | ⚠️ 部分 | 4 秒轮询扫描可发现改动；块级增量、事件驱动 watcher、历史版本未做 |
+| P2 assist 性能 | ⚠️ 部分 | 可选缩放/帧率/JPEG 质量、静态帧去重；WebRTC/H.264、硬件编码未做 |
+| 协议可插拔（QUIC/UDP/TCP/ICMP/KCP） | ❌ 未做 | 当前仅 iroh QUIC；需要抽 Transport trait、端口探测回退与 KCP/ICMP 实现，工作量与风险最大 |
+| 竞品超越（frp / RustDesk / Syncthing） | ⚠️ 进行中 | tunnel 已补齐服务密钥；sync/assist 仍是可用原型，距离全面超越尚有差距 |
+| 移动端 | ❌ 未做 | 第二阶段 |
+
+**下一轮优先顺序**：① 插件独立进程沙箱与崩溃隔离；② 自托管 relay 与站点种子存储转发（信箱）；③ sync 块级增量 + 事件 watcher；④ assist 切 WebRTC/H.264 编码；⑤ 传输协议抽象与 TCP/KCP 回退；⑥ mDNS/DNS-SD 与跨 VLAN 发现。

@@ -220,6 +220,9 @@ pub struct Attachment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    /// 全局唯一消息 ID（用于 ACK / 重试 / 去重 / 历史同步）；旧数据为空时按 legacy 规则生成。
+    #[serde(default)]
+    pub id: String,
     pub ts_ms: u64,
     pub from: String,
     pub nickname: String,
@@ -236,6 +239,36 @@ pub struct Message {
     /// 界面据此区分"本浏览器发出的"与"同一节点其他浏览器发出的"，从而正确左右分列。
     #[serde(default)]
     pub client_id: String,
+}
+
+/// 待确认消息（可靠消息层 outbox）：持久化保存，收到任一成员 ACK 后移除；超时/超过重试次数标记未送达。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxEntry {
+    pub id: String,
+    pub channel: String,
+    pub topic: String,
+    pub body: Value,
+    pub created_ms: u64,
+    pub last_send_ms: u64,
+    pub attempts: u32,
+}
+
+/// 历史同步单条消息（gossip JSON）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryItem {
+    #[serde(default)]
+    pub id: String,
+    pub ts: u64,
+    pub from: String,
+    #[serde(default)]
+    pub nick: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub att: Vec<Attachment>,
+    /// 是否为历史补发（避免界面重复播放新消息提示音）。
+    #[serde(default)]
+    pub history: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,10 +386,22 @@ pub fn is_duplicate_message(list: &[Message], from: &str, ts_ms: u64, text: &str
     list.iter().any(|m| m.from == from && m.ts_ms == ts_ms && m.text == text)
 }
 
+/// 可靠去重：优先按消息 ID 判断；旧消息没有 ID 时退回 (from, ts, text) 三元组。
+pub fn has_message(list: &[Message], id: &str, from: &str, ts_ms: u64, text: &str) -> bool {
+    if !id.is_empty() && list.iter().any(|m| m.id == id) {
+        return true;
+    }
+    is_duplicate_message(list, from, ts_ms, text)
+}
+
 /// 去重消息列表（保留首次出现的顺序），用于加载历史数据时清理旧的重复条目。
 pub fn dedup_messages(list: &mut Vec<Message>) {
     let mut seen: std::collections::HashSet<(String, u64, String)> = std::collections::HashSet::new();
-    list.retain(|m| seen.insert((m.from.clone(), m.ts_ms, m.text.clone())));
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    list.retain(|m| {
+        let id_ok = m.id.is_empty() || seen_ids.insert(m.id.clone());
+        id_ok && seen.insert((m.from.clone(), m.ts_ms, m.text.clone()))
+    });
 }
 
 /// 把消息列表裁剪到上限（保留最新）。
@@ -393,6 +438,12 @@ pub struct SocialPlugin {
     cache_req_ms: u64,
     /// 已回复过的 cache 交换 nonce（防环，最多保留 256 条）
     cache_reply_nonces: Vec<String>,
+    /// 可靠消息层：待 ACK 的消息队列（持久化在 kv `outbox`）。
+    outbox: BTreeMap<String, OutboxEntry>,
+    /// 历史同步回复节流：node_id -> 上次回复时间（ms）。
+    hist_reply_ms: BTreeMap<String, u64>,
+    /// 频道历史同步重试截止时间：channel name -> ms（新加入/重启后 20 秒内周期重发 hist_req，直到收到历史或见到成员）。
+    hist_req_until: BTreeMap<String, u64>,
 }
 
 impl SocialPlugin {
@@ -461,8 +512,8 @@ impl SocialPlugin {
         if msg.received_ms == 0 {
             msg.received_ms = self.host.now_ms();
         }
-        // 幂等：同一 (from, ts_ms, text) 只保留一条（本机回显、gossip 重传、双击发送等都不会重复入列）
-        if is_duplicate_message(self.messages.get(channel).map(|v| v.as_slice()).unwrap_or(&[]), &msg.from, msg.ts_ms, &msg.text) {
+        // 幂等：消息 ID 相同，或同一 (from, ts_ms, text) 只保留一条（本机回显、gossip 重传、历史补发等都不会重复入列）
+        if has_message(self.messages.get(channel).map(|v| v.as_slice()).unwrap_or(&[]), &msg.id, &msg.from, msg.ts_ms, &msg.text) {
             return;
         }
         let list = self.messages.entry(channel.to_string()).or_default();
@@ -900,6 +951,7 @@ impl SocialPlugin {
             self.add_channel(ch, cx);
             let c = self.find_channel(&l).unwrap().clone();
             self.send_hi(cx, &c, false);
+            self.send_history_request(cx, &c);
             cx.effect(eff_notify("social/channels", json!({"joined": l, "anon": true})));
             return Ok(json!({"joined": l, "anon": true}));
         }
@@ -926,6 +978,7 @@ impl SocialPlugin {
         self.add_channel(ch, cx);
         let c = self.find_channel(&name).unwrap().clone();
         self.send_hi(cx, &c, false);
+        self.send_history_request(cx, &c);
         cx.effect(eff_notify("social/channels", json!({"joined": name})));
         Ok(json!({"joined": name, "public": true, "topic": c.topic, "note": "已加入频道并广播自我介绍；等待其他成员响应。"}))
     }
@@ -973,6 +1026,202 @@ impl SocialPlugin {
         }))
     }
 
+    // -----------------------------------------------------------------------
+    // 可靠消息层：outbox / ACK / 重试 / 历史同步
+    // -----------------------------------------------------------------------
+
+    fn new_msg_id(&self) -> String {
+        format!("m{}", self.host.random_hex(12))
+    }
+
+    fn save_outbox(&self) {
+        self.host.kv_set("outbox", &json!(self.outbox));
+    }
+
+    fn wire_ch(ch: &Channel) -> &str {
+        if ch.anon { "" } else { ch.name.as_str() }
+    }
+
+    fn queue_outbox(&mut self, id: &str, ch: &Channel, body: Value) {
+        let now = self.host.now_ms();
+        self.outbox.insert(
+            id.to_string(),
+            OutboxEntry {
+                id: id.to_string(),
+                channel: ch.name.clone(),
+                topic: ch.topic.clone(),
+                body,
+                created_ms: now,
+                last_send_ms: now,
+                attempts: 1,
+            },
+        );
+        self.save_outbox();
+    }
+
+    /// 收到 ACK：移出 outbox；返回是否确实移除了（用于去重通知）。
+    fn handle_ack(&mut self, id: &str, from: &str, cx: &mut Ctx) -> bool {
+        let Some(e) = self.outbox.remove(id) else { return false };
+        self.save_outbox();
+        cx.effect(eff_notify("social/ack", json!({"channel": e.channel, "id": id, "by": from, "attempts": e.attempts})));
+        true
+    }
+
+    /// 历史消息负载：只取当前仍保留且未超过自动删除 TTL 的消息（自动删除开启时不会补发已过期消息）。
+    fn history_items(&self, ch: &Channel, limit: usize) -> Vec<Value> {
+        let now = self.host.now_ms();
+        let ttl_ms = self.profile.auto_delete_secs.saturating_mul(1000);
+        let mut list: Vec<&Message> = self.messages.get(&ch.name).map(|v| v.iter().collect()).unwrap_or_default();
+        if ttl_ms > 0 {
+            list.retain(|m| {
+                let seen = if m.received_ms > 0 { m.received_ms } else { m.ts_ms };
+                now.saturating_sub(seen) < ttl_ms
+            });
+        }
+        list.sort_by_key(|m| m.ts_ms);
+        let start = list.len().saturating_sub(limit.clamp(1, 200));
+        list[start..]
+            .iter()
+            .map(|m| {
+                json!(HistoryItem {
+                    id: if m.id.is_empty() { format!("legacy-{}-{}", m.from, m.ts_ms) } else { m.id.clone() },
+                    ts: m.ts_ms,
+                    from: m.from.clone(),
+                    nick: m.nickname.clone(),
+                    text: m.text.clone(),
+                    att: m.attachments.clone(),
+                    history: true,
+                })
+            })
+            .collect()
+    }
+
+    fn send_history_request(&mut self, cx: &mut Ctx, ch: &Channel) {
+        self.hist_req_until.insert(ch.name.clone(), self.host.now_ms() + 20_000);
+        cx.effect(eff_gossip_send(
+            &ch.topic,
+            json!({"t": "hist_req", "ch": Self::wire_ch(ch), "limit": 80, "ts": self.host.now_ms()}),
+        ));
+    }
+
+    /// 处理历史请求：按频道名/匿名规则校验后，把最近消息定向回发给请求者。
+    fn handle_hist_req(&mut self, from: &str, ch: &Channel, data: &Value, cx: &mut Ctx) {
+        if from.is_empty() || from == self.node_id() {
+            return;
+        }
+        let wire = data.get("ch").and_then(Value::as_str).unwrap_or("");
+        if !ch.anon && wire != ch.name {
+            return;
+        }
+        if ch.anon && !wire.is_empty() {
+            return;
+        }
+        let now = self.host.now_ms();
+        if let Some(last) = self.hist_reply_ms.get(from) {
+            if now.saturating_sub(*last) < 3000 {
+                return;
+            }
+        }
+        self.hist_reply_ms.insert(from.to_string(), now);
+        if self.hist_reply_ms.len() > 512 {
+            let keep: Vec<String> = self.hist_reply_ms.keys().rev().take(256).cloned().collect();
+            self.hist_reply_ms.retain(|k, _| keep.contains(k));
+        }
+        let limit = data.get("limit").and_then(Value::as_u64).unwrap_or(80) as usize;
+        let items = self.history_items(ch, limit);
+        self.host.log("info", &format!("[social] 收到历史请求 {}（{} 条可回复）", ch.name, items.len()));
+        if items.is_empty() {
+            return;
+        }
+        // gossip 上限 1 MiB：单条文本已限制 64K 字符；这里再限制总条数，避免超大历史包被内核丢弃。
+        let items: Vec<Value> = items.into_iter().take(120).collect();
+        cx.effect(eff_gossip_send(
+            &ch.topic,
+            json!({"t": "hist", "ch": Self::wire_ch(ch), "to": from, "msgs": items, "ts": now}),
+        ));
+    }
+
+    /// 处理历史消息包：只接受发给自己的包，按 ID/三元组去重后合并、持久化并通知界面刷新。
+    fn handle_history(&mut self, from: &str, ch: &Channel, data: &Value, cx: &mut Ctx) {
+        let me = self.node_id();
+        let to = data.get("to").and_then(Value::as_str).unwrap_or("");
+        if to != me || from == me {
+            return;
+        }
+        let wire = data.get("ch").and_then(Value::as_str).unwrap_or("");
+        if !ch.anon && wire != ch.name {
+            return;
+        }
+        if ch.anon && !wire.is_empty() {
+            return;
+        }
+        let raw = data.get("msgs").and_then(Value::as_array).cloned().unwrap_or_default();
+        let now = self.host.now_ms();
+        let mut added = 0usize;
+        for v in raw.into_iter().take(200) {
+            let Ok(it) = serde_json::from_value::<HistoryItem>(v) else { continue };
+            if it.from.is_empty() || it.from == me {
+                continue;
+            }
+            let mut text: String = it.text.chars().take(64 * 1024).collect();
+            let msg_id = if it.id.is_empty() { format!("legacy-{}-{}", it.from, it.ts) } else { it.id };
+            let existing = self.messages.get(&ch.name).map(|l| l.as_slice()).unwrap_or(&[]);
+            if has_message(existing, &msg_id, &it.from, it.ts, &text) {
+                continue;
+            }
+            let nick = if ch.anon {
+                if it.nick.is_empty() { pseudonym(&self.host, &ch.topic, &it.from) } else { it.nick }
+            } else if it.nick.is_empty() {
+                format!("节点 {}", &it.from.chars().take(8).collect::<String>())
+            } else {
+                it.nick
+            };
+            let mut atts: Vec<Attachment> = it
+                .att
+                .into_iter()
+                .take(16)
+                .filter_map(|mut a| {
+                    if a.hash.len() != 64 || !a.hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    a.name = sanitize_file_name(&a.name);
+                    if !["image", "video", "audio", "file"].contains(&a.kind.as_str()) {
+                        a.kind = kind_from_name(&a.name).to_string();
+                    }
+                    if !ch.receive.allows(&a.kind) {
+                        return None;
+                    }
+                    a.path = None;
+                    Some(a)
+                })
+                .collect();
+            if text.is_empty() && atts.is_empty() {
+                continue;
+            }
+            let _ = &mut text;
+            let _ = &mut atts;
+            let msg = Message {
+                id: msg_id,
+                ts_ms: it.ts,
+                from: it.from.clone(),
+                nickname: nick,
+                mine: false,
+                text,
+                attachments: atts,
+                received_ms: now,
+                client_id: String::new(),
+            };
+            self.push_message(&ch.name, msg);
+            added += 1;
+        }
+        self.host.log("info", &format!("[social] 历史同步 {}：新增 {} 条（来自 {}）", ch.name, added, from));
+        if added > 0 {
+            self.save_messages();
+            cx.effect(eff_notify("social/history", json!({"channel": ch.name, "added": added, "from": from})));
+        }
+        self.hist_req_until.remove(&ch.name);
+    }
+
     fn cmd_send(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         let ch_name = args.first().ok_or("用法: social send <频道> <文本...> [--client <会话id>]")?;
         let mut client_id = String::new();
@@ -992,8 +1241,11 @@ impl SocialPlugin {
             return Err("消息内容不能为空".into());
         }
         let ch = self.find_channel(ch_name).cloned().ok_or_else(|| format!("未加入频道 {ch_name}（先 social channel join {ch_name}）"))?;
+        let id = self.new_msg_id();
+        let ts = self.host.now_ms();
         let msg = Message {
-            ts_ms: self.host.now_ms(),
+            id: id.clone(),
+            ts_ms: ts,
             from: self.node_id(),
             nickname: self.display_nick(&ch),
             mine: true,
@@ -1002,20 +1254,20 @@ impl SocialPlugin {
             received_ms: 0,
             client_id: client_id.clone(),
         };
-        cx.effect(eff_gossip_send(
-            &ch.topic,
-            json!({
-                "t": "msg",
-                "ch": if ch.anon { "" } else { ch.name.as_str() },
-                "text": text,
-                "nick": msg.nickname,
-                "gender": if ch.anon { "n" } else { self.profile.gender.as_str() },
-                "ts": msg.ts_ms,
-            }),
-        ));
+        let body = json!({
+            "t": "msg",
+            "id": id,
+            "ch": if ch.anon { "" } else { ch.name.as_str() },
+            "text": text,
+            "nick": msg.nickname,
+            "gender": if ch.anon { "n" } else { self.profile.gender.as_str() },
+            "ts": msg.ts_ms,
+        });
+        self.queue_outbox(&id, &ch, body.clone());
+        cx.effect(eff_gossip_send(&ch.topic, body));
         self.push_message(&ch.name, msg.clone());
-        cx.effect(eff_notify("social/message", json!({"channel": ch.name, "from": msg.from, "nickname": msg.nickname, "text": text, "mine": true, "client": client_id, "ts_ms": msg.ts_ms})));
-        Ok(json!({"sent": true, "channel": ch.name, "ts_ms": msg.ts_ms}))
+        cx.effect(eff_notify("social/message", json!({"channel": ch.name, "from": msg.from, "nickname": msg.nickname, "text": text, "mine": true, "client": client_id, "ts_ms": msg.ts_ms, "id": id})));
+        Ok(json!({"sent": true, "channel": ch.name, "ts_ms": msg.ts_ms, "id": id, "reliable": true}))
     }
 
     fn cmd_send_file(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
@@ -1310,6 +1562,12 @@ impl SocialPlugin {
                     c.members.insert(from.to_string(), m.clone());
                     c.alone_since_ms = 0;
                 }
+                // 新成员/重新上线：向对方拉取最近历史消息（后来者不会错过旧消息）
+                if is_new {
+                    if let Some(c) = self.find_channel_by_topic(topic).cloned() {
+                        self.send_history_request(cx, &c);
+                    }
+                }
                 let reply = data.get("re").and_then(Value::as_u64).unwrap_or(0) == 0;
                 if reply {
                     let last = self.hi_replied.get(from).copied().unwrap_or(0);
@@ -1340,6 +1598,23 @@ impl SocialPlugin {
                 }
                 cx.effect(eff_notify("social/members", json!({"channel": ch.name, "left": from})));
             }
+            Some("ack") => {
+                let id = data.get("id").and_then(Value::as_str).unwrap_or("");
+                if id.is_empty() {
+                    return;
+                }
+                let to = data.get("to").and_then(Value::as_str).unwrap_or("");
+                if !to.is_empty() && to != self.node_id() {
+                    return;
+                }
+                // 只接受当前频道 / 同节点发来的 ACK，避免跨频道伪造
+                if to.is_empty() && from == self.node_id() {
+                    return;
+                }
+                self.handle_ack(id, from, cx);
+            }
+            Some("hist_req") => self.handle_hist_req(from, &ch, data, cx),
+            Some("hist") => self.handle_history(from, &ch, data, cx),
             Some("msg") => {
                 // 自己发出的广播被 gossip 回环/重传回来时直接忽略：本地已在 cmd_send 记账
                 if from.is_empty() || from == self.node_id() {
@@ -1371,40 +1646,51 @@ impl SocialPlugin {
                     }
                     c.alone_since_ms = 0;
                 }
+                let msg_ts = data.get("ts").and_then(Value::as_u64).unwrap_or(now);
+                let msg_id = data
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("legacy-{from}-{msg_ts}"));
                 let mut atts: Vec<Attachment> = Vec::new();
                 let raw_atts: Vec<Attachment> = data
                     .get("att")
                     .and_then(|v| serde_json::from_value::<Vec<Attachment>>(v.clone()).ok())
                     .unwrap_or_default();
                 let reply_dir = format!("{}/{}", self.set_download_dir(), sanitize_file_name(&ch.name));
-                for mut a in raw_atts.into_iter().take(16) {
-                    if a.hash.len() != 64 || !a.hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                        continue;
+                let existing = self.messages.get(&ch.name).map(|v| v.as_slice()).unwrap_or(&[]);
+                let duplicate = has_message(existing, &msg_id, from, msg_ts, &text);
+                if !duplicate {
+                    for mut a in raw_atts.into_iter().take(16) {
+                        if a.hash.len() != 64 || !a.hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                            continue;
+                        }
+                        a.name = sanitize_file_name(&a.name);
+                        if !["image", "video", "audio", "file"].contains(&a.kind.as_str()) {
+                            a.kind = kind_from_name(&a.name).to_string();
+                        }
+                        if !ch.receive.allows(&a.kind) {
+                            self.host.log("info", &format!("[social] 频道 {} 已设置不接收 {} 类型附件，跳过 {}", ch.name, a.kind, a.name));
+                            continue;
+                        }
+                        let dest = format!("{}/{}", reply_dir, format!("{}-{}", &from.chars().take(6).collect::<String>(), a.name));
+                        let req_id = format!("dl-{}", self.host.random_hex(8));
+                        self.pending_downloads.insert(req_id.clone(), (ch.name.clone(), a.clone(), from.to_string()));
+                        cx.effect(eff_blob_download(&req_id, &a.hash, &dest));
+                        atts.push(a);
                     }
-                    a.name = sanitize_file_name(&a.name);
-                    if !["image", "video", "audio", "file"].contains(&a.kind.as_str()) {
-                        a.kind = kind_from_name(&a.name).to_string();
-                    }
-                    if !ch.receive.allows(&a.kind) {
-                        self.host.log("info", &format!("[social] 频道 {} 已设置不接收 {} 类型附件，跳过 {}", ch.name, a.kind, a.name));
-                        continue;
-                    }
-                    let dest = format!("{}/{}", reply_dir, format!("{}-{}", &from.chars().take(6).collect::<String>(), a.name));
-                    let req_id = format!("dl-{}", self.host.random_hex(8));
-                    self.pending_downloads.insert(req_id.clone(), (ch.name.clone(), a.clone(), from.to_string()));
-                    cx.effect(eff_blob_download(&req_id, &a.hash, &dest));
-                    atts.push(a);
+                    let msg = Message { id: msg_id.clone(), ts_ms: msg_ts, from: from.to_string(), nickname: nick.clone(), mine: false, text: text.clone(), attachments: atts.clone(), received_ms: 0, client_id: String::new() };
+                    self.push_message(&ch.name, msg);
+                    cx.effect(eff_notify(
+                        "social/message",
+                        json!({"channel": ch.name, "from": from, "nickname": nick, "text": text, "ts_ms": msg_ts, "id": msg_id, "attachments": atts.iter().map(|a| json!({"name": a.name, "kind": a.kind, "size": a.size, "hash": a.hash})).collect::<Vec<_>>()}),
+                    ));
                 }
-                let msg_ts = data.get("ts").and_then(Value::as_u64).unwrap_or(now);
-                // gossip 可能经多条路径重复投递同一条消息：已存在则不再下载附件、不再入列、不再通知
-                if is_duplicate_message(self.messages.get(&ch.name).map(|v| v.as_slice()).unwrap_or(&[]), from, msg_ts, &text) {
-                    return;
-                }
-                let msg = Message { ts_ms: msg_ts, from: from.to_string(), nickname: nick.clone(), mine: false, text: text.clone(), attachments: atts.clone(), received_ms: 0, client_id: String::new() };
-                self.push_message(&ch.name, msg);
-                cx.effect(eff_notify(
-                    "social/message",
-                    json!({"channel": ch.name, "from": from, "nickname": nick, "text": text, "ts_ms": msg_ts, "attachments": atts.iter().map(|a| json!({"name": a.name, "kind": a.kind, "size": a.size, "hash": a.hash})).collect::<Vec<_>>()}),
+                // 无论是否重复投递都回 ACK（重复包也要让发送方停止重试）
+                cx.effect(eff_gossip_send(
+                    &ch.topic,
+                    json!({"t": "ack", "id": msg_id, "ch": Self::wire_ch(&ch), "to": from, "ts": now}),
                 ));
             }
             _ => {}
@@ -1445,19 +1731,20 @@ impl SocialPlugin {
             return;
         };
         let now = self.host.now_ms();
-        let msg = Message { ts_ms: now, from: self.node_id(), nickname: self.display_nick(&ch), mine: true, text: caption.clone(), attachments: vec![att.clone()], received_ms: 0, client_id: client_id.clone() };
-        cx.effect(eff_gossip_send(
-            &ch.topic,
-            json!({
-                "t": "msg",
-                "ch": if ch.anon { "" } else { ch.name.as_str() },
-                "text": caption,
-                "nick": msg.nickname,
-                "gender": if ch.anon { "n" } else { self.profile.gender.as_str() },
-                "ts": now,
-                "att": [{"hash": att.hash, "name": att.name, "mime": att.mime, "size": att.size, "kind": att.kind}],
-            }),
-        ));
+        let id = self.new_msg_id();
+        let msg = Message { id: id.clone(), ts_ms: now, from: self.node_id(), nickname: self.display_nick(&ch), mine: true, text: caption.clone(), attachments: vec![att.clone()], received_ms: 0, client_id: client_id.clone() };
+        let body = json!({
+            "t": "msg",
+            "id": id,
+            "ch": if ch.anon { "" } else { ch.name.as_str() },
+            "text": caption,
+            "nick": msg.nickname,
+            "gender": if ch.anon { "n" } else { self.profile.gender.as_str() },
+            "ts": now,
+            "att": [{"hash": att.hash, "name": att.name, "mime": att.mime, "size": att.size, "kind": att.kind}],
+        });
+        self.queue_outbox(&id, &ch, body.clone());
+        cx.effect(eff_gossip_send(&ch.topic, body));
         self.push_message(&ch.name, msg);
         cx.effect(eff_notify("social/message", json!({"channel": ch.name, "mine": true, "client": client_id, "text": caption, "ts_ms": now, "attachments": [{"name": att.name, "kind": att.kind, "size": att.size, "hash": att.hash}]})));
     }
@@ -1555,6 +1842,60 @@ impl SocialPlugin {
                 }
             }
         }
+        // 2.6) 历史同步请求重试：新加入/刚重启的频道在 20 秒内每 2 秒请求一次历史，直到收到历史或见到在线成员
+        if self.tick % 2 == 0 && !self.hist_req_until.is_empty() {
+            let pending: Vec<Channel> = self
+                .channels
+                .iter()
+                .filter(|c| {
+                    let until = self.hist_req_until.get(&c.name).copied().unwrap_or(0);
+                    until > now && c.members.is_empty()
+                })
+                .cloned()
+                .collect();
+            for c in pending {
+                cx.effect(eff_gossip_send(
+                    &c.topic,
+                    json!({"t": "hist_req", "ch": Self::wire_ch(&c), "limit": 80, "ts": now}),
+                ));
+            }
+            let names: Vec<String> = self.hist_req_until.keys().cloned().collect();
+            for n in names {
+                let until = self.hist_req_until.get(&n).copied().unwrap_or(0);
+                let has_members = self.find_channel(&n).map(|c| !c.members.is_empty()).unwrap_or(false);
+                if until <= now || has_members {
+                    self.hist_req_until.remove(&n);
+                }
+            }
+        }
+        // 2.8) 可靠消息层：每 2 秒重发未被 ACK 的消息；超过 30 秒或重试 8 次仍未确认则标记未送达
+        if self.tick % 2 == 0 && !self.outbox.is_empty() {
+            let mut expired: Vec<(String, String, u32)> = Vec::new();
+            let mut to_send: Vec<(String, Value)> = Vec::new();
+            for e in self.outbox.values_mut() {
+                if now.saturating_sub(e.created_ms) > 30_000 || e.attempts >= 8 {
+                    expired.push((e.id.clone(), e.channel.clone(), e.attempts));
+                    continue;
+                }
+                if now.saturating_sub(e.last_send_ms) >= 2000 {
+                    e.last_send_ms = now;
+                    e.attempts += 1;
+                    to_send.push((e.topic.clone(), e.body.clone()));
+                }
+            }
+            for (topic, body) in to_send {
+                cx.effect(eff_gossip_send(&topic, body));
+            }
+            if !expired.is_empty() {
+                for (id, ch_name, attempts) in &expired {
+                    self.outbox.remove(id);
+                    cx.effect(eff_notify("social/undelivered", json!({"channel": ch_name, "id": id, "attempts": attempts, "reason": "30 秒内未收到接收方 ACK（对方可能离线/网络不可达）"})));
+                }
+                self.save_outbox();
+            } else {
+                self.save_outbox();
+            }
+        }
         // 3) 周期性：公开频道发现公告 + 频道内 hi 心跳 + 发现表过期清理
         if self.tick % HI_INTERVAL_TICKS == 0 {
             for c in self.channels.clone() {
@@ -1612,6 +1953,7 @@ impl Plugin for SocialPlugin {
                 }
             }
         }
+        let outbox: BTreeMap<String, OutboxEntry> = serde_json::from_value(host.kv_get("outbox")).unwrap_or_default();
         SocialPlugin {
             host,
             profile,
@@ -1627,6 +1969,9 @@ impl Plugin for SocialPlugin {
             cache_pushed_ms: BTreeMap::new(),
             cache_req_ms: 0,
             cache_reply_nonces: Vec::new(),
+            outbox,
+            hist_reply_ms: BTreeMap::new(),
+            hist_req_until: BTreeMap::new(),
         }
     }
 
@@ -1659,6 +2004,7 @@ impl Plugin for SocialPlugin {
             "send-file" | "sendfile" => self.cmd_send_file(args, cx),
             "recv" | "messages" | "history" => self.cmd_recv(args),
             "clear" | "purge" => self.cmd_clear(args),
+            "outbox" | "pending" => Ok(json!({"count": self.outbox.len(), "outbox": self.outbox.values().cloned().collect::<Vec<_>>()})),
             other => Err(format!("未知命令: {other}（可用: whoami, profile, channel, channels, discover, send, send-file, recv, clear）")),
         }
     }
@@ -1671,6 +2017,7 @@ impl Plugin for SocialPlugin {
                 self.announce_channel_discovery(cx, &c);
             }
             self.send_hi(cx, &c, false);
+            self.send_history_request(cx, &c);
         }
         // 新上线：向优质节点请求公开频道缓存（缓存由优质节点保存并推送）
         self.request_channel_cache(cx, true);
@@ -1823,7 +2170,7 @@ mod tests {
 
     #[test]
     fn dedups_duplicate_messages() {
-        let mk = |from: &str, ts: u64, text: &str| Message { ts_ms: ts, from: from.into(), nickname: "n".into(), mine: false, text: text.into(), attachments: vec![], received_ms: 0, client_id: String::new() };
+        let mk = |from: &str, ts: u64, text: &str| Message { id: format!("t-{from}-{ts}-{text}"), ts_ms: ts, from: from.into(), nickname: "n".into(), mine: false, text: text.into(), attachments: vec![], received_ms: 0, client_id: String::new() };
         let mut v = vec![mk("a", 1000, "hi"), mk("b", 1000, "hi"), mk("a", 1000, "hi"), mk("a", 1001, "hi"), mk("a", 1000, "yo")];
         dedup_messages(&mut v);
         assert_eq!(v.len(), 4);
@@ -1834,7 +2181,7 @@ mod tests {
     #[test]
     fn trims_messages() {
         let mut v: Vec<Message> = (0..MAX_MESSAGES_PER_CHANNEL + 10)
-            .map(|i| Message { ts_ms: i as u64, from: "n".into(), nickname: "x".into(), mine: false, text: format!("{i}"), attachments: vec![], received_ms: 0, client_id: String::new() })
+            .map(|i| Message { id: format!("t-{i}"), ts_ms: i as u64, from: "n".into(), nickname: "x".into(), mine: false, text: format!("{i}"), attachments: vec![], received_ms: 0, client_id: String::new() })
             .collect();
         trim_messages(&mut v);
         assert_eq!(v.len(), MAX_MESSAGES_PER_CHANNEL);

@@ -59,6 +59,20 @@ enum Cmd {
         #[arg(long, value_name = "PID")]
         takeover: Option<u32>,
     },
+    /// 以站点种子/信标模式运行（常在线；默认开启局域网发现；可配合 --peer 指定其它站点种子）
+    Beacon {
+        /// 不连接公共 relay / 地址发现（纯内网部署）
+        #[arg(long)]
+        no_relay: bool,
+        /// 其它站点种子或引导节点票据，可重复
+        #[arg(long = "peer")]
+        peers: Vec<String>,
+    },
+    /// 网络诊断（局域网发现、引导节点、在线节点、修复建议）
+    Net {
+        #[command(subcommand)]
+        sub: NetCmd,
+    },
     /// 停止守护进程
     Stop,
     /// 优质节点：查看综合评分、路由表与活跃节点目录；可修改优质节点配置
@@ -138,6 +152,12 @@ enum Cmd {
     /// 启动本地 Web 控制台（桌面界面：策略/参数/子模块加载与运行；默认自动打开系统浏览器）
     #[command(external_subcommand)]
     Ext(Vec<String>),
+}
+
+#[derive(Subcommand, Debug)]
+enum NetCmd {
+    /// 输出网络诊断与建议
+    Doctor,
 }
 
 #[derive(Subcommand, Debug)]
@@ -313,6 +333,34 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
             runtime::run_daemon(paths, cfg, lib_dir, plugins_override).await?;
             Ok(0)
         }
+        Cmd::Beacon { no_relay, peers } => {
+            let mut cfg = NodeConfig::load(&paths.config());
+            cfg.site_seed = true;
+            cfg.site_seed_note = "站点种子/信标：常在线，承担站点内发现、目录与桥接".into();
+            cfg.lan_discovery = true;
+            if no_relay {
+                cfg.use_relay = false;
+            }
+            for p in peers {
+                if !cfg.bootstrap_peers.contains(&p) {
+                    cfg.bootstrap_peers.push(p);
+                }
+            }
+            let _ = cfg.save(&paths.config());
+            runtime::run_daemon(paths, cfg, lib_dir, None).await?;
+            Ok(0)
+        }
+        Cmd::Net { sub } => match sub {
+            NetCmd::Doctor => {
+                if !ipc::daemon_alive(&paths).await {
+                    eprintln!("守护进程未运行（先启动 stardust daemon / beacon 或任意子模块命令）");
+                    return Ok(1);
+                }
+                let resp = ipc::request(&paths, json!({"id": 1, "cmd": "net_doctor"})).await?;
+                print_output(resp.get("output").unwrap_or(&Value::Null));
+                Ok(0)
+            }
+        },
         Cmd::Stop => {
             if !ipc::daemon_alive(&paths).await {
                 println!("守护进程未运行");
@@ -661,7 +709,11 @@ fn print_status(out: &Value) {
     println!("主程序版本: {}   优质节点: {}（评分 {} / 门槛 {}）", s("version"), if out["quality"]["is_quality"].as_bool() == Some(true) { "是" } else { "否" }, out["quality"]["score"], out["quality"]["min_score"]);
     println!("数据目录  : {}", s("data_dir"));
     println!("运行时长  : {} 秒", out.get("uptime_s").and_then(Value::as_u64).unwrap_or(0));
-    println!("网络模式  : {}", if out.get("use_relay").and_then(Value::as_bool) == Some(true) { "公共 relay + 地址发现 (N0)" } else { "无 relay / 仅直连" });
+    let relay_url = out.get("relay_url").and_then(Value::as_str).unwrap_or("");
+    println!("网络模式  : {}", if out.get("use_relay").and_then(Value::as_bool) == Some(true) {
+        if relay_url.trim().is_empty() { "公共 relay + 地址发现 (N0)" } else { "自定义 relay + 直连" }
+    } else { "无 relay / 仅直连" });
+    if !relay_url.trim().is_empty() { println!("Relay     : {relay_url}"); }
     println!("在线节点  : {} / 已知 {}", out.get("peers_online").and_then(Value::as_u64).unwrap_or(0), out.get("peers_total").and_then(Value::as_u64).unwrap_or(0));
     println!("转发监听  : {} 个   打开的应用流: {}", out.get("bridges").and_then(Value::as_u64).unwrap_or(0), out.get("open_streams").and_then(Value::as_u64).unwrap_or(0));
     if let Some(ps) = out.get("plugins").and_then(Value::as_array) {

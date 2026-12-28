@@ -110,6 +110,9 @@ pub struct Service {
     pub kind: String,
     pub target: String,
     pub private: bool,
+    /// 可选访问密钥：为空表示任何对等节点可访问；非空时访问方必须在 tunnel open --key 提供。
+    #[serde(default)]
+    pub access_key: String,
     pub created_ms: u64,
 }
 
@@ -120,6 +123,8 @@ pub struct RemoteService {
     pub kind: String,
     pub node_id: String,
     pub ts_ms: u64,
+    #[serde(default)]
+    pub auth: bool,
     #[serde(skip)]
     pub last_seen_ms: u64,
 }
@@ -156,6 +161,7 @@ impl TunnelPlugin {
                 "title": svc.title,
                 "kind": svc.kind,
                 "node": self.node_id(),
+                "auth": !svc.access_key.is_empty(),
                 "ts": self.host.now_ms(),
             }),
         ));
@@ -182,6 +188,7 @@ impl TunnelPlugin {
         let mut kind: Option<String> = None;
         let mut private = false;
         let mut avatar: Option<String> = None;
+        let mut access_key = String::new();
         let mut i = 0;
         while i < args.len() {
             let next = |i: &mut usize| -> Result<String, String> {
@@ -194,6 +201,8 @@ impl TunnelPlugin {
                 "--kind" => kind = Some(next(&mut i)?),
                 "--private" => private = true,
                 "--icon" => avatar = Some(next(&mut i)?),
+                "--key" => access_key = next(&mut i)?,
+                "--require-key" => access_key = self.host.random_hex(8),
                 a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
                 a => target = Some(a.to_string()),
             }
@@ -205,7 +214,10 @@ impl TunnelPlugin {
         let name = self.make_name(&custom)?;
         let title = title.unwrap_or_else(|| format!("{} ({})", name, target));
         let kind = guess_kind(&target, kind.as_deref());
-        let svc = Service { name: name.clone(), title, kind: kind.clone(), target, private, created_ms: self.host.now_ms() };
+        if !access_key.is_empty() && (access_key.len() < 6 || access_key.len() > 128) {
+            return Err("访问密钥长度需在 6~128 字符之间".into());
+        }
+        let svc = Service { name: name.clone(), title, kind: kind.clone(), target, private, access_key, created_ms: self.host.now_ms() };
         self.add_service(svc.clone());
         if !private {
             cx.effect(eff_gossip_join(&self.topic));
@@ -217,6 +229,8 @@ impl TunnelPlugin {
             "kind": svc.kind,
             "target": svc.target,
             "private": svc.private,
+            "auth_required": !svc.access_key.is_empty(),
+            "access_key": if svc.access_key.is_empty() { Value::Null } else { json!(svc.access_key) },
             "public_url": format!("txxx://{}", svc.name),
             "broadcast": !svc.private,
         }))
@@ -243,6 +257,7 @@ impl TunnelPlugin {
         let mut service: Option<String> = None;
         let mut peer: Option<String> = None;
         let mut listen = "127.0.0.1:0".to_string();
+        let mut access_key = String::new();
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
@@ -255,6 +270,10 @@ impl TunnelPlugin {
                     listen = args.get(i).cloned().ok_or("--listen 需要地址，例如 127.0.0.1:18080")?;
                 }
                 "--open" => {}
+                "--key" => {
+                    i += 1;
+                    access_key = args.get(i).cloned().ok_or("--key 需要访问密钥")?;
+                }
                 a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
                 a => service = Some(parse_service_arg(a)),
             }
@@ -268,6 +287,9 @@ impl TunnelPlugin {
                 let r = self.registry.get(&service).ok_or_else(|| {
                     format!("未发现公开服务 {service}（可能已下线/过期；私有服务请用 --peer <节点ID>）")
                 })?;
+                if r.auth && access_key.is_empty() {
+                    return Err(format!("服务 {service} 需要访问密钥，请追加 --key <密钥>"));
+                }
                 (r.node_id.clone(), r.title.clone(), r.kind.clone())
             }
         };
@@ -279,7 +301,7 @@ impl TunnelPlugin {
             "peer": peer_id,
             "plugin": "tunnel",
             "proto": "tunnel",
-            "meta": {"service": service},
+            "meta": {"service": service, "key": access_key},
         }));
         if resp.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(format!("无法建立本地转发: {}", resp.get("error").cloned().unwrap_or(Value::Null)));
@@ -332,6 +354,7 @@ impl TunnelPlugin {
                         kind: data.get("kind").and_then(Value::as_str).unwrap_or("tcp").to_string(),
                         node_id: node.to_string(),
                         ts_ms: data.get("ts").and_then(Value::as_u64).unwrap_or(now),
+                        auth: data.get("auth").and_then(Value::as_bool).unwrap_or(false),
                         last_seen_ms: now,
                     },
                 );
@@ -444,7 +467,13 @@ impl Plugin for TunnelPlugin {
                     cx.effect(stardust_sdk::eff_stream_close(handle));
                     return;
                 }
+                let provided_key = ev.pointer("/meta/key").and_then(Value::as_str).unwrap_or("");
                 match self.services.iter().find(|s| s.name == service) {
+                    Some(svc) if !svc.access_key.is_empty() && svc.access_key != provided_key => {
+                        self.host.log("warn", &format!("拒绝服务 {} 的未授权访问（来自 {peer}）", svc.name));
+                        cx.effect(eff_notify("tunnel/denied", json!({"service": svc.name, "from": peer})));
+                        cx.effect(stardust_sdk::eff_stream_close(handle));
+                    }
                     Some(svc) => {
                         self.host.log("info", &format!("转发 P2P 流 {handle} 来自 {peer} -> {} ({})", svc.name, svc.target));
                         cx.effect(json!({"effect": "stream_connect_tcp", "handle": handle, "target": svc.target}));

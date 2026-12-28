@@ -31,6 +31,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # 更新防伪：GitHub 发布校验清单的 SHA-256 校验 + 可选 Ed25519 发布签名
 sha2 = "0.11"
+socket2 = "0.6"
 ed25519-dalek = "3"
 serde = { workspace = true }
 serde_json = { workspace = true }
