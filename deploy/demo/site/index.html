@@ -114,7 +114,7 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
   <section class="hero">
     <span class="kicker" data-i18n="kicker">Live demo · decentralized · no server</span>
     <h1><span data-i18n="heroA">Stardust Net</span> <span class="muted" style="-webkit-text-fill-color:var(--muted);color:var(--muted)" data-i18n="heroB">星尘之网</span></h1>
-    <p class="sub" data-i18n="heroSub">A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat &amp; file transfer, LAN service tunneling, Syncthing-style folder sync and duplicate cleanup, all as pluggable submodules.</p>
+    <p class="sub" data-i18n="heroSub">A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat &amp; file transfer, LAN service tunneling, folder sync with version history and duplicate cleanup, all as pluggable submodules.</p>
     <div class="cta">
       <a class="btn primary" id="consoleLink" href="/console?token=sd-demo-7f3a9c1e5b2d4a60" target="_blank" rel="noopener">▶ <span data-i18n="openConsole">Open the live console demo</span></a>
       <a class="btn" href="#distribution" data-i18n="viewDist">Submodule distribution index</a>
@@ -166,7 +166,7 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       </div>
       <div class="card">
         <h3>⟳ <span data-i18n="m3t">Work Sync</span></h3>
-        <p data-i18n="m3d">Syncthing-class folder sync between home and office machines. Password-derived topic (never stored), ignore rules, tombstones, conflict copies, pause/resume, large files over iroh blobs, event stream.</p>
+        <p data-i18n="m3d">Folder sync between home and office machines with block-level delta transfer, per-file version history and one-click rollback, trusted-device allowlist, send-only / receive-only modes, .stardustignore rules, conflict copies, pause/resume and live stats.</p>
         <span class="tag">sync</span>
       </div>
       <div class="card">
@@ -223,7 +223,7 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
   var I18N = {
     en: {
       brandSub:'Stardust Net', kicker:'Live demo · decentralized · no server', heroA:'Stardust Net', heroB:'星尘之网',
-      heroSub:'A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat & file transfer, LAN service tunneling, Syncthing-style folder sync and duplicate cleanup, all as pluggable submodules.',
+      heroSub:'A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat & file transfer, LAN service tunneling, folder sync with version history and duplicate cleanup, all as pluggable submodules.',
       openConsole:'Open the live console demo', viewDist:'Submodule distribution index', viewSource:'Source code',
       tokenNote:'The console token is already in the link above (demo node only, isolated in Docker). Endpoint:',
       modTitle:'Six submodules, one core — none loaded by default',
@@ -245,7 +245,7 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
       copyBtn:'Copy', copied:'Copied', copyFail:'Copy failed',
       m1t:'Anonymous Social', m1d:'Random nickname and gender, public or anonymous channels, discovery rules, inline images/voice/video, drag-and-drop & paste file sending, per-message auto-delete countdown, one-click clear. Channel self-destructs when every member is offline.',
       m2t:'Local Service Tunnel', m2d:'Expose a LAN web, SSH, RDP or database service as a name.number (txxx://) address. Public or private broadcast; any peer can discover and open it, traffic is relayed end-to-end encrypted over P2P.',
-      m3t:'Work Sync', m3d:'Syncthing-class folder sync between home and office machines. Password-derived topic (never stored), ignore rules, tombstones, conflict copies, pause/resume, large files over iroh blobs, event stream.',
+      m3t:'Work Sync', m3d:'Folder sync between home and office machines with block-level delta transfer, per-file version history and one-click rollback, trusted-device allowlist, send-only / receive-only modes, .stardustignore rules, conflict copies, pause/resume and live stats.',
       m4t:'Duplicate Cleanup', m4d:'Dry-run by default. Identical files keep one real copy and the rest become hard links; zero-byte, temp/backup files and broken symlinks go to trash. Hashes only size-colliding groups; re-runs are idempotent.',
       distTitle:'Submodule distribution (SDN)',
       distLead:'The core checks this index when a submodule is loaded: https://sdn.51pwn.com/stardust/plugins/{name}/{platform}.json, in parallel with GitHub Releases and P2P peers. Highest version wins; the download is verified by BLAKE3 before install.',
@@ -256,7 +256,7 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
     },
     zh: {
       brandSub:'星尘之网', kicker:'在线演示 · 去中心化 · 无服务器', heroA:'星尘之网', heroB:'Stardust Net',
-      heroSub:'用 Rust + iroh（QUIC）打造的去中心化、高匿名、端到端加密 P2P 工作台。无需注册、没有中心服务器——高匿名聊天与文件传输、本地服务映射转发、类 Syncthing 的工作目录同步、重复文件清理，全部以可插拔子程序提供。',
+      heroSub:'用 Rust + iroh（QUIC）打造的去中心化、高匿名、端到端加密 P2P 工作台。无需注册、没有中心服务器——高匿名聊天与文件传输、本地服务映射转发、带版本历史与回滚的工作目录同步、重复文件清理，全部以可插拔子程序提供。',
       openConsole:'打开在线控制台 Demo', viewDist:'子程序分发索引', viewSource:'源代码',
       tokenNote:'令牌已包含在上方链接中（仅演示节点，隔离运行于 Docker）。地址：',
       modTitle:'一个主程序，六个子程序 —— 默认全部不加载',
@@ -278,7 +278,7 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
       copyBtn:'复制', copied:'已复制', copyFail:'复制失败',
       m1t:'高匿名社交', m1d:'随机昵称与性别、公开或匿名频道、发现规则、图片/语音/视频内联播放、拖放与粘贴发送文件、按条自动删除倒计时、一键清空；所有其他成员下线后频道自动销毁。',
       m2t:'本地服务转发', m2d:'把内网 Web、SSH、远程桌面、数据库映射为 名称.数字（txxx://）地址，公开或私有广播；任意节点可发现并打开，流量经加密 P2P 端到端转发。',
-      m3t:'工作成果同步', m3d:'家庭与公司电脑之间类 Syncthing 的目录同步：密码派生 topic（不落盘）、忽略规则、删除墓碑、冲突副本、暂停恢复、大文件分块传输、事件订阅。',
+      m3t:'工作成果同步', m3d:'家庭与公司电脑之间的工作目录同步：块级增量传输、文件版本历史与一键回滚、设备信任名单、只发不收/只收不发模式、.stardustignore 忽略规则、冲突副本、暂停恢复与实时统计。',
       m4t:'重复文件清理', m4d:'默认演练不改文件。相同内容保留一份真身，其余变硬链接；0 字节、临时/备份文件与失效符号链接进回收站；仅对大小重复组按需哈希；重复执行幂等。',
       distTitle:'子程序分发（SDN）',
       distLead:'主程序在加载子程序时并发查询本索引：https://sdn.51pwn.com/stardust/plugins/{name}/{platform}.json、GitHub Releases 与 P2P 节点；版本高者胜出，下载后校验 BLAKE3 再安装。',

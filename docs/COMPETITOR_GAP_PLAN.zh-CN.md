@@ -365,3 +365,26 @@ QUIC 直连/relay 均失败时按顺序尝试，全部失败返回聚合错误�
 - 审批、撤回、角色广播依赖 gossip 最终可达：离线期间的决定在对方上线后不会自动补发（`roster` 仅在变更时广播一次，下一次心跳握手时管理者收到 `hi` 不会重发名册；可后续加定时 `roster` 刷新）。
 - 审计日志为单机本地文件：仅追加不防篡改（无签名/哈希链），无集中收集与远程导出；`actor` 仅区分 `core` 与插件名，不区分同一插件内不同操作者。
 - 界面仅做 JS 语法检查、i18n 键对齐与接口级自动化验证，未在真实浏览器做逐页视觉回归。
+
+
+## 17. v14（2026-12-28）工作成果同步演进：版本管理、信任名单、单向模式、.stardustignore、统计与审计 + 去第三方宣传
+
+> 详细对比与演进路线见 `docs/SYNC_VS_SYNCTHING.zh-CN.md`（内部工程文档）。产品介绍（README、官网首页、插件描述、控制台文案、Cargo 描述）已全部去掉第三方产品名称，改为自有的能力描述。
+
+### 17.1 新增能力（`plugins/sync/src/lib.rs`、`plugins/sync/ui/*`）
+- **版本历史与一键回滚**：`sync versions <目录> [路径]`、`sync restore <目录> <路径> [--version <id>]`；每份被索引的内容（本地新内容 `local`、远端落盘 `remote`、远端覆盖前 `remote-overwrite`、冲突另存前 `conflict-local`、同步删除前 `deleted-local`）自动归档到 `<storage>/versions/<目录>/<BLAKE3(rel)[:16]>/<ts>-<hash8>.bin`，同路径同哈希去重，每路径保留 `max_versions`（`--max-versions`，默认 10、上限 200）；回滚写 mtime 为当前时间并以新版本同步给对端；界面目录行 📜 按钮打开「版本历史」浮动图层按文件分组逐版本回滚（二次确认）。
+- **设备信任名单**：`sync trust <目录> <设备号>` / `untrust` / `trusted`；名单非空时 `handle_gossip` 直接忽略名单外设备的 `hi/idx/man_req/man/blk_req/blk`。
+- **单向/双向模式**：`--mode both|send-only|receive-only`、`sync mode <目录> <模式>`、界面下拉切换；`send-only` 不应用任何远端变更（含删除）；`receive-only` 不广播本地索引，合并时远端优先（覆盖前归档旧版本）。
+- **`.stardustignore`**：目录根部每行一条规则（`#` 注释），与 `--ignore` 合并生效，文件自身不同步。
+- **块级增量流水线加深**：请求端每轮缺失块 8 个（原 4），服务端单请求最多回 16 块（原 8）。
+- **统计与审计**：`sync stats [目录]`（files/blocks/bytes/conflicts/deletes/restores/versions、活跃块下载、等待下载、watcher 数，随 tick 持久化到 kv `stats`）；`sync_list`/`sync status` 增加 `mode/trusted/max_versions/versions`；审计写入 `sync_folder_add/remove`、`sync_restore`、`sync_trust/untrust`、`sync_mode`。
+- **去第三方宣传**：删除 `crates/core/src/runtime.rs`、`crates/core/src/web_ui.html`、`plugins/sync/Cargo.toml`、`deploy/demo/site/index.html`、`README.md`、`README.zh-CN.md` 中「类 Syncthing / Syncthing-style / Syncthing-like / Syncthing-class」字样，替换为自有功能描述（块级增量、版本历史与回滚、信任名单、单向/双向模式、统计）。
+
+### 17.2 验证
+- `cargo test --workspace` 全过（sync 新增 `ignore_file_trust_mode_and_prune` 单测：`.stardustignore` 解析、`trusted_ok`、`norm_mode`、`prune_plan`）。
+- 两节点回环 e2e（`/tmp/sd_sync_e2e.py`，独立数据目录 + 本地 sync 插件，38 项断言全 PASS）：双向同步 v1→v2→v3、版本列表（≥3 版、来源 local/remote、当前标记、内容文件存在）、回滚到上一版本并同步对端、按版本 ID 回滚、删除墓碑同步 + 对端删除前内容可恢复且恢复后回传、`.stardustignore` 排除 `*.log` 与 `secret/` 且正常文件继续同步、send-only↔receive-only（只发→只收送达、只收端本地新增不外发、只收端本地篡改被远端覆盖且旧内容可回滚、只发端忽略对端删除）、设备信任名单（名单不含对端时双向全部忽略，互加信任后恢复，untrust 生效）、`sync stats` 统计、审计包含 sync_folder_add/restore/trust/untrust、restore 拒绝 `../etc/passwd`、mode 未知值回退 both。
+
+### 17.3 诚实边界
+- 版本库不做压缩/加密（依赖本机磁盘），仅按数量裁剪（不按时间/空间）；权限位、属主、xattr 不随文件同步；从未被任何设备索引过的内容无法恢复。
+- 信任名单是应用层过滤（知道目录 ID 与同步密码的设备仍可订阅同一 gossip 主题收到密文流量），索引与文件名在频道内可见；审计为本地未签名 JSONL。
+- 未做与 Syncthing 的同机实测对拍；无移动端/原生桌面 GUI；无带宽限速/选择性同步/全局发现与中继生态。

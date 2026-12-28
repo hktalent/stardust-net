@@ -1,6 +1,7 @@
 //! 星尘之网子程序：工作成果同步（一期）。
 //!
-//! 目标：对标 syncthing —— 多台设备（公司 / 家里）把若干工作目录互相同步，P2P 直传、端到端加密、无中心服务器。
+//! 目标：多台设备（公司 / 家里）把若干工作目录互相同步，P2P 直传、端到端加密、无中心服务器；
+//! 内置版本历史与一键回滚、设备信任名单、单向模式、内容定义式忽略规则与块级增量传输。
 //!
 //! 设计：
 //! - 一个「同步目录」由 `id + 同步密码` 标识；topic = BLAKE3("stardust.sync.folder.v1", id, 密码)，
@@ -9,6 +10,10 @@
 //! - 文件内容经 iroh-blobs 传输：变更文件先 `blob_add` 入本地 blob 存储，对端按需 `blob_download` 到目标路径；
 //! - 删除同步：本地删除记录为墓碑（deleted），广播给对端；本地晚于远端的新修改优先（会重新广播）；
 //! - 两端同时修改同一文件：本地副本改名保留为 `<文件名>.conflict-<时间戳>` 后落盘远端版本，冲突文件随后也会被同步；
+//! - 版本历史：每个文件被索引过的每一份内容都归档到 `<storage>/versions/<目录>/<rel哈希>/`，默认每个路径保留最近 10 版；
+//!   `sync versions` 查看、`sync restore` 一键回滚（回滚结果会作为新版本同步给对端）；远端覆盖/删除前先归档旧版本；
+//! - 企业级控制：`--mode both|send-only|receive-only` 单向/双向模式；`sync trust` 设备信任名单（非空时只接受名单内设备的同步消息）；
+//!   根目录 `.stardustignore`（每行一条规则，`#` 注释）本地忽略且不同步；关键操作写核心审计日志；
 //! - 路径安全：拒绝绝对路径、`..`、反斜杠与控制字符，落盘路径必须位于同步目录内。
 //!
 //! 本子程序不链接任何网络库：网络/存储/哈希全部通过主程序宿主的 effect 与回调完成。
@@ -62,6 +67,52 @@ pub struct Folder {
     pub last_broadcast_ms: u64,
     #[serde(skip)]
     pub peers: BTreeMap<String, u64>,
+    /// 同步模式：both（默认双向）/ send-only（只发不收）/ receive-only（只收不发，本地改动会被远端覆盖）
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    /// 设备信任名单（设备号列表）。为空 = 知道目录 id + 同步密码即可同步；非空 = 只接受名单内设备。
+    #[serde(default)]
+    pub trusted: Vec<String>,
+    /// 每个路径保留的历史版本数量上限（默认 10）
+    #[serde(default = "default_max_versions")]
+    pub max_versions: usize,
+}
+
+pub fn default_mode() -> String {
+    "both".to_string()
+}
+pub fn default_max_versions() -> usize {
+    10
+}
+
+/// 一条文件历史版本（内容存放在 `<storage>/versions/<folder>/<rel哈希>/<id>.bin`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VersionEntry {
+    pub id: String,
+    pub rel: String,
+    pub ts_ms: u64,
+    pub size: u64,
+    pub hash: String,
+    /// local（本地新内容）/ remote（远端同步落盘）/ remote-overwrite（远端覆盖前的本地内容）/
+    /// deleted-local（同步删除前的本地内容）/ conflict-local（冲突另存前的本地内容）/ restored（回滚产生）
+    pub by: String,
+}
+
+/// 每个同步目录的运行统计（用于 `sync stats` 与界面展示）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SyncStats {
+    pub files_uploaded: u64,
+    pub files_downloaded: u64,
+    pub bytes_uploaded: u64,
+    pub bytes_downloaded: u64,
+    pub blocks_sent: u64,
+    pub blocks_received: u64,
+    pub conflicts: u64,
+    pub deletes: u64,
+    pub versions_archived: u64,
+    pub restores: u64,
+    #[serde(default)]
+    pub last_event_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -240,6 +291,44 @@ pub fn to_rel(root: &std::path::Path, path: &std::path::Path) -> Option<String> 
 }
 
 /// 冲突副本名：`a.txt` -> `a.conflict-<ts>.txt`。
+/// 读取同步目录根部的 `.stardustignore`（每行一条规则，`#` 开头为注释，支持 `!` 取反前的简单子集：与 `--ignore` 同语法）。
+pub fn load_ignore_file(root: &std::path::Path) -> Vec<String> {
+    let p = root.join(".stardustignore");
+    let Ok(text) = std::fs::read_to_string(&p) else { return Vec::new() };
+    text.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.to_string())
+        .take(500)
+        .collect()
+}
+
+/// 设备信任判断：名单为空表示开放（知道密码即可同步），否则只接受名单内设备号。
+pub fn trusted_ok(trusted: &[String], from: &str) -> bool {
+    trusted.is_empty() || trusted.iter().any(|t| t == from)
+}
+
+/// 归一化同步模式；未知值回退 both。
+pub fn norm_mode(mode: &str) -> String {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "send-only" | "sendonly" | "send_only" | "send" | "up" => "send-only".into(),
+        "receive-only" | "receiveonly" | "receive_only" | "recv" | "down" => "receive-only".into(),
+        _ => "both".into(),
+    }
+}
+
+/// 版本裁剪计划：返回某路径超出 `keep` 条时需要删除的最旧版本（按 ts_ms 升序）。
+pub fn prune_plan(entries: &[VersionEntry], rel: &str, keep: usize) -> Vec<VersionEntry> {
+    let keep = keep.max(1);
+    let mut mine: Vec<&VersionEntry> = entries.iter().filter(|e| e.rel == rel).collect();
+    if mine.len() <= keep {
+        return Vec::new();
+    }
+    mine.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then(a.id.cmp(&b.id)));
+    let drop_n = mine.len() - keep;
+    mine.into_iter().take(drop_n).cloned().collect()
+}
+
 pub fn conflict_name(rel: &str, ts: u64) -> String {
     let (dir, name) = match rel.rfind('/') {
         Some(i) => (&rel[..=i], &rel[i + 1..]),
@@ -491,6 +580,11 @@ pub struct SyncPlugin {
     watchers: BTreeMap<String, notify::RecommendedWatcher>,
     /// 被原生 watcher 标记为有变化的目录
     dirty: std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// 版本历史索引（folder_id -> 版本条目列表）
+    versions: BTreeMap<String, Vec<VersionEntry>>,
+    /// 每个目录的运行统计
+    stats: BTreeMap<String, SyncStats>,
+    stats_dirty: bool,
 }
 
 fn fnv1a(s: &str) -> u64 {
@@ -572,12 +666,241 @@ impl SyncPlugin {
         self.host.log("info", &format!("[sync] 已启用原生文件系统事件监听: {} ({})", f.id, f.path));
     }
 
+    // -----------------------------------------------------------------------
+    // 版本历史 / 信任名单 / 模式 / 审计 / 统计
+    // -----------------------------------------------------------------------
+
+    fn audit(&self, action: &str, target: &str, ok: bool, detail: Value) {
+        let _ = self.host.call(json!({"op": "audit_log", "action": action, "target": target, "ok": ok, "detail": detail}));
+    }
+
+    fn bump<F: FnOnce(&mut SyncStats)>(&mut self, id: &str, f: F) {
+        let now = self.host.now_ms();
+        let st = self.stats.entry(id.to_string()).or_default();
+        f(st);
+        st.last_event_ms = now;
+        self.stats_dirty = true;
+    }
+
+    fn save_versions(&self, id: &str) {
+        self.host.kv_set(&format!("versions/{id}"), &json!(self.versions.get(id).cloned().unwrap_or_default()));
+    }
+
+    fn save_all_stats(&self) {
+        self.host.kv_set("stats", &json!(self.stats));
+    }
+
+    fn version_path(&self, folder_id: &str, rel: &str, vid: &str) -> std::path::PathBuf {
+        let rh = blake3_hex(rel.as_bytes());
+        std::path::PathBuf::from(self.host.storage_dir())
+            .join("versions")
+            .join(folder_id)
+            .join(&rh[..16])
+            .join(format!("{vid}.bin"))
+    }
+
+    /// 归档一份文件内容为历史版本（同一路径同一内容哈希只存一份；超出 max_versions 删除最旧版本）。
+    fn archive_version(&mut self, folder: &Folder, rel: &str, src: &std::path::Path, hash: &str, size: u64, by: &str) {
+        if hash.len() != 64 || !src.is_file() {
+            return;
+        }
+        let mut list = self.versions.get(&folder.id).cloned().unwrap_or_default();
+        if list.iter().any(|v| v.rel == rel && v.hash == hash) {
+            return;
+        }
+        let now = self.host.now_ms();
+        let base = format!("{now}-{}", &hash[..8]);
+        let mut vid = base.clone();
+        let mut n = 1u32;
+        while list.iter().any(|v| v.id == vid) {
+            vid = format!("{base}-{n}");
+            n += 1;
+        }
+        let dest = self.version_path(&folder.id, rel, &vid);
+        if let Some(parent) = dest.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        let tmp = dest.with_extension("part");
+        if std::fs::copy(src, &tmp).is_err() || std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        list.push(VersionEntry { id: vid, rel: rel.to_string(), ts_ms: now, size, hash: hash.to_string(), by: by.to_string() });
+        let keep = folder.max_versions.max(1);
+        let plan = prune_plan(&list, rel, keep);
+        for v in &plan {
+            let _ = std::fs::remove_file(self.version_path(&folder.id, rel, &v.id));
+        }
+        if !plan.is_empty() {
+            list.retain(|v| !(v.rel == rel && plan.iter().any(|p| p.id == v.id)));
+        }
+        self.versions.insert(folder.id.clone(), list);
+        self.save_versions(&folder.id);
+        let fid = folder.id.clone();
+        self.bump(&fid, |s| s.versions_archived += 1);
+    }
+
+    fn cmd_versions(&self, args: &[String]) -> Result<Value, String> {
+        let id = args.first().ok_or("用法: sync versions <目录ID> [文件路径]")?;
+        if self.folder(id).is_none() {
+            return Err(format!("未找到同步目录 {id}"));
+        }
+        let rel_filter: Option<String> = args.get(1).filter(|a| !a.starts_with("--")).cloned();
+        let cur = self.indexes.get(id).cloned().unwrap_or_default();
+        let mut list: Vec<Value> = self
+            .versions
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|v| rel_filter.as_ref().map(|r| r == &v.rel).unwrap_or(true))
+            .map(|v| {
+                let current = cur.files.get(&v.rel).map(|e| !e.deleted && e.hash == v.hash).unwrap_or(false);
+                json!({
+                    "id": v.id, "rel": v.rel, "ts_ms": v.ts_ms, "size": v.size, "hash": v.hash, "by": v.by,
+                    "current": current, "exists": self.version_path(id, &v.rel, &v.id).is_file(),
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| b["ts_ms"].as_u64().cmp(&a["ts_ms"].as_u64()).then(b["rel"].as_str().cmp(&a["rel"].as_str())));
+        Ok(json!({"folder": id, "count": list.len(), "versions": list, "hint": "sync restore <目录ID> <文件路径> [--version <版本ID>]"}))
+    }
+
+    fn cmd_restore(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        if args.len() < 2 {
+            return Err("用法: sync restore <目录ID> <文件路径> [--version <版本ID>]".into());
+        }
+        let id = args[0].clone();
+        let rel = safe_rel(&args[1])?;
+        let mut vid: Option<String> = None;
+        let mut i = 2;
+        while i < args.len() {
+            if args[i] == "--version" {
+                i += 1;
+                vid = args.get(i).cloned();
+            } else {
+                return Err(format!("未知参数: {}", args[i]));
+            }
+            i += 1;
+        }
+        let folder = self.folder(&id).cloned().ok_or_else(|| format!("未找到同步目录 {id}"))?;
+        let cur = self.indexes.get(&id).and_then(|ix| ix.files.get(&rel)).cloned();
+        let list: Vec<VersionEntry> = self.versions.get(&id).cloned().unwrap_or_default().into_iter().filter(|v| v.rel == rel).collect();
+        let target = match &vid {
+            Some(v) => list.iter().find(|x| &x.id == v).cloned().ok_or_else(|| format!("未找到版本 {v}"))?,
+            None => {
+                let mut sorted = list.clone();
+                sorted.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then(b.id.cmp(&a.id)));
+                sorted
+                    .into_iter()
+                    .find(|v| cur.as_ref().map(|c| c.deleted || c.hash != v.hash).unwrap_or(true))
+                    .ok_or("没有可回滚的旧版本（当前已是唯一版本）")?
+            }
+        };
+        let src = self.version_path(&id, &rel, &target.id);
+        if !src.is_file() {
+            return Err(format!("版本内容文件缺失: {}", src.display()));
+        }
+        let root = std::path::PathBuf::from(&folder.path);
+        let abs = root.join(&rel);
+        if let Some(parent) = abs.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = abs.with_extension(format!("stardust-restore-{}", self.host.random_hex(4)));
+        std::fs::copy(&src, &tmp).map_err(|e| format!("复制版本失败: {e}"))?;
+        std::fs::rename(&tmp, &abs).map_err(|e| format!("替换目标文件失败: {e}"))?;
+        // mtime 设为当前时间：恢复后的内容作为新版本（新者胜）同步给对端
+        let _ = set_mtime(&abs, std::time::SystemTime::now());
+        let uploaded = self.scan_and_broadcast(&id, cx, true)?;
+        self.bump(&id, |s| s.restores += 1);
+        self.audit("sync_restore", &format!("{id}/{rel}"), true, json!({"version": target.id, "hash": target.hash}));
+        let _ = uploaded;
+        Ok(json!({"restored": rel, "folder": id, "version": target.id, "hash": target.hash, "size": target.size, "by": target.by}))
+    }
+
+    fn cmd_trust(&mut self, args: &[String], add: bool) -> Result<Value, String> {
+        let usage = if add { "用法: sync trust <目录ID> <设备号>" } else { "用法: sync untrust <目录ID> <设备号>" };
+        let (Some(id), Some(dev)) = (args.first(), args.get(1)) else { return Err(usage.into()) };
+        if dev.len() < 8 || dev.len() > 128 || !dev.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err("设备号格式不正确（应为 8~128 位字母数字）".into());
+        }
+        let Some(f) = self.folders.iter_mut().find(|f| f.id == *id) else {
+            return Err(format!("未找到同步目录 {id}"));
+        };
+        if add {
+            if !f.trusted.contains(dev) {
+                f.trusted.push(dev.clone());
+            }
+        } else {
+            f.trusted.retain(|d| d != dev);
+        }
+        let trusted = f.trusted.clone();
+        self.save_folders();
+        self.audit(if add { "sync_trust" } else { "sync_untrust" }, &format!("{id}/{dev}"), true, json!({"trusted": trusted}));
+        Ok(json!({
+            "folder": id, "device": dev, "trusted": trusted,
+            "note": if trusted.is_empty() { "信任名单为空：知道目录 ID + 同步密码的设备都可同步" } else { "仅名单内设备可同步此目录（其他设备的索引/块请求会被忽略）" },
+        }))
+    }
+
+    fn cmd_mode(&mut self, args: &[String]) -> Result<Value, String> {
+        let id = args.first().ok_or("用法: sync mode <目录ID> both|send-only|receive-only")?;
+        let raw = args.get(1).ok_or("用法: sync mode <目录ID> both|send-only|receive-only")?;
+        let mode = norm_mode(raw);
+        let Some(f) = self.folders.iter_mut().find(|f| f.id == *id) else {
+            return Err(format!("未找到同步目录 {id}"));
+        };
+        f.mode = mode.clone();
+        self.save_folders();
+        self.audit("sync_mode", id, true, json!({"mode": mode}));
+        Ok(json!({
+            "folder": id, "mode": mode,
+            "note": match mode.as_str() {
+                "send-only" => "只发不收：本机内容同步给对端，但不接受对端的文件/删除",
+                "receive-only" => "只收不发：只接收对端内容，本地改动会被对端版本覆盖（覆盖前会归档旧版本）",
+                _ => "双向同步：两端取新者胜，冲突保留副本",
+            },
+        }))
+    }
+
+    fn cmd_stats(&self, args: &[String]) -> Value {
+        let only: Option<String> = args.first().filter(|a| !a.starts_with("--")).cloned();
+        let folders: Vec<Value> = self
+            .folders
+            .iter()
+            .filter(|f| only.as_ref().map(|o| *o == f.id).unwrap_or(true))
+            .map(|f| {
+                let st = self.stats.get(&f.id).cloned().unwrap_or_default();
+                let vers = self.versions.get(&f.id).map(|v| v.len()).unwrap_or(0);
+                json!({
+                    "id": f.id, "mode": f.mode, "trusted": f.trusted,
+                    "files_uploaded": st.files_uploaded, "files_downloaded": st.files_downloaded,
+                    "bytes_uploaded": st.bytes_uploaded, "bytes_downloaded": st.bytes_downloaded,
+                    "blocks_sent": st.blocks_sent, "blocks_received": st.blocks_received,
+                    "conflicts": st.conflicts, "deletes": st.deletes, "restores": st.restores,
+                    "versions_archived": st.versions_archived, "versions_stored": vers,
+                    "last_event_ms": st.last_event_ms,
+                })
+            })
+            .collect();
+        json!({
+            "folders": folders,
+            "active_block_downloads": self.block_downloads.len(),
+            "waiting_downloads": self.pending_downloads.len(),
+            "active_watchers": self.watchers.len(),
+        })
+    }
+
     fn cmd_add(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
         let mut path: Option<String> = None;
         let mut id: Option<String> = None;
         let mut secret: Option<String> = None;
         let mut disabled = false;
         let mut ignore: Vec<String> = Vec::new();
+        let mut mode = default_mode();
+        let mut max_versions = default_max_versions();
         let mut i = 0;
         while i < args.len() {
             let next = |i: &mut usize| -> Result<String, String> {
@@ -588,13 +911,15 @@ impl SyncPlugin {
                 "--id" => id = Some(next(&mut i)?),
                 "--secret" => secret = Some(next(&mut i)?),
                 "--ignore" => ignore.extend(next(&mut i)?.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
+                "--mode" => mode = norm_mode(&next(&mut i)?),
+                "--max-versions" => max_versions = next(&mut i)?.parse::<usize>().map_err(|_| "--max-versions 需要正整数")?.clamp(1, 200),
                 "--disabled" | "--paused" => disabled = true,
                 a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
                 a => path = Some(a.to_string()),
             }
             i += 1;
         }
-        let path = path.ok_or("用法: sync add <目录路径> [--id 目录ID] --secret <同步密码> [--ignore 规则,规则] [--disabled]")?;
+        let path = path.ok_or("用法: sync add <目录路径> [--id 目录ID] --secret <同步密码> [--ignore 规则,规则] [--mode both|send-only|receive-only] [--max-versions 10] [--disabled]")?;
         let abs = std::fs::canonicalize(&path).map_err(|e| format!("目录不存在或不可访问 {path}: {e}"))?;
         if !abs.is_dir() {
             return Err(format!("不是目录: {}", abs.display()));
@@ -627,11 +952,16 @@ impl SyncPlugin {
             return Err("同步密码长度至少 6 位".into());
         }
         let topic = self.derive_topic(&id, &secret);
-        let f = Folder { id: id.clone(), path: path_str.clone(), topic: topic.clone(), enabled: !disabled, ignore, added_ms: self.host.now_ms(), last_scan_ms: 0, last_broadcast_ms: 0, peers: BTreeMap::new() };
+        let f = Folder {
+            id: id.clone(), path: path_str.clone(), topic: topic.clone(), enabled: !disabled, ignore,
+            added_ms: self.host.now_ms(), last_scan_ms: 0, last_broadcast_ms: 0, peers: BTreeMap::new(),
+            mode, trusted: Vec::new(), max_versions,
+        };
         self.folders.push(f.clone());
         self.save_folders();
         self.ensure_watcher(&f);
         self.indexes.entry(id.clone()).or_default();
+        self.audit("sync_folder_add", &id, true, json!({"path": path_str, "mode": f.mode, "ignored": f.ignore.len()}));
         if !disabled {
             cx.effect(eff_gossip_join(&topic));
             let _ = self.scan_and_broadcast(&id, cx, true);
@@ -642,7 +972,9 @@ impl SyncPlugin {
             "topic": topic,
             "enabled": !disabled,
             "password_source": source,
-            "note": "其他设备执行：sync add <目录> --id <同一 id> --secret <同一密码>；密码不会落盘，仅用于派生 gossip topic。",
+            "mode": f.mode,
+            "max_versions": f.max_versions,
+            "note": "其他设备执行：sync add <目录> --id <同一 id> --secret <同一密码>；密码不会落盘，仅用于派生 gossip topic。支持 .stardustignore、sync versions / restore 版本回滚。",
         }))
     }
 
@@ -657,7 +989,8 @@ impl SyncPlugin {
         self.save_folders();
         self.indexes.remove(id);
         self.host.call(json!({"op": "kv_set", "key": Self::index_key(id), "value": Value::Null}));
-        Ok(json!({"removed": id, "path": f.path, "note": "本地文件保留，仅停止同步。"}))
+        self.audit("sync_folder_remove", id, true, json!({"path": f.path}));
+        Ok(json!({"removed": id, "path": f.path, "note": "本地文件与历史版本保留，仅停止同步。"}))
     }
 
     fn cmd_list(&self) -> Value {
@@ -666,6 +999,8 @@ impl SyncPlugin {
                 "id": f.id, "path": f.path, "enabled": f.enabled, "ignore": f.ignore,
                 "topic": f.topic, "files_indexed": self.indexes.get(&f.id).map(|i| i.files.len()).unwrap_or(0),
                 "peers_online": f.peers.len(),
+                "mode": f.mode, "trusted": f.trusted, "max_versions": f.max_versions,
+                "versions": self.versions.get(&f.id).map(|v| v.len()).unwrap_or(0),
             })).collect::<Vec<_>>(),
         })
     }
@@ -735,6 +1070,8 @@ impl SyncPlugin {
                     "files": files, "tombstones": tombstones, "bytes": bytes,
                     "peers_online": f.peers.iter().filter(|(_, t)| now.saturating_sub(**t) < PEER_TTL_MS).map(|(k, _)| k.clone()).collect::<Vec<_>>(),
                     "last_scan_ms": f.last_scan_ms,
+                    "mode": f.mode, "trusted": f.trusted, "max_versions": f.max_versions,
+                    "versions_stored": self.versions.get(&f.id).map(|v| v.len()).unwrap_or(0),
                     "waiting_downloads": self.pending_downloads.values().filter(|p| p.folder_id == f.id).count(),
                     "conflicts": self.conflicts_of(f),
                 })
@@ -783,6 +1120,9 @@ impl SyncPlugin {
                 }
                 self.walk(root, &p, ignore, out);
             } else if ft.is_file() || ft.is_symlink() {
+                if name == ".stardustignore" {
+                    continue;
+                }
                 let Some(rel) = to_rel(root, &p) else { continue };
                 if is_ignored(&rel, &name, ignore) {
                     continue;
@@ -827,8 +1167,11 @@ impl SyncPlugin {
             return Err(format!("同步目录不可访问: {}", folder.path));
         }
         let now = self.host.now_ms();
+        let receive_only = folder.mode == "receive-only";
         let mut found: Vec<(String, std::path::PathBuf, u64, u64)> = Vec::new();
-        self.walk(&root, &root, &folder.ignore, &mut found);
+        let mut ignore = folder.ignore.clone();
+        ignore.extend(load_ignore_file(&root));
+        self.walk(&root, &root, &ignore, &mut found);
         let mut idx = self.indexes.get(id).cloned().unwrap_or_default();
         let mut changed = false;
         let mut to_upload: Vec<(String, String)> = Vec::new(); // (rel, hash)
@@ -847,6 +1190,8 @@ impl SyncPlugin {
                     let Some(hash) = self.hash_of(&rel, &abs, size, mtime_ms) else { continue };
                     let same_as_old = idx.files.get(&rel).map(|e| !e.deleted && e.hash == hash).unwrap_or(false);
                     if !same_as_old {
+                        // 新内容先归档为历史版本（旧内容此前已被索引时归档），再排队上传
+                        self.archive_version(&folder, &rel, &abs, &hash, size, "local");
                         to_upload.push((rel.clone(), hash.clone()));
                     }
                     idx.files.insert(rel, Entry { size, mtime_ms, hash, deleted: false });
@@ -877,7 +1222,7 @@ impl SyncPlugin {
         // 让暂停后恢复/曾短暂离线而错过索引更新的对端自动追平。
         let stale = now.saturating_sub(folder.last_broadcast_ms) >= INDEX_REBROADCAST_MS;
         let need_broadcast = changed || force || stale || self.last_sent_sig.get(id).copied() != Some(sig);
-        if !folder.enabled {
+        if !folder.enabled || receive_only {
             return Ok(0);
         }
         if need_broadcast {
@@ -896,6 +1241,14 @@ impl SyncPlugin {
                 f.last_broadcast_ms = now;
             }
             self.last_sent_sig.insert(id.to_string(), sig);
+        }
+        if !to_upload.is_empty() {
+            let n = to_upload.len() as u64;
+            let bytes: u64 = to_upload.iter().filter_map(|(r, _)| idx.files.get(r).map(|e| e.size)).sum();
+            self.bump(id, |s| {
+                s.files_uploaded += n;
+                s.bytes_uploaded += bytes;
+            });
         }
         Ok(to_upload.len())
     }
@@ -981,6 +1334,14 @@ impl SyncPlugin {
 
     fn merge_remote(&mut self, folder_id: &str, _from: &str, entries: Vec<(String, Entry)>, cx: &mut Ctx) {
         let Some(folder) = self.folder(folder_id).cloned() else { return };
+        if !folder.enabled {
+            return;
+        }
+        // 只发不收：不应用任何远端变更（文件/删除都忽略）
+        if folder.mode == "send-only" {
+            return;
+        }
+        let receive_only = folder.mode == "receive-only";
         let root = std::path::PathBuf::from(&folder.path);
         let mut idx = self.indexes.get(folder_id).cloned().unwrap_or_default();
         let mut local_changed = false;
@@ -989,7 +1350,17 @@ impl SyncPlugin {
         for (rel, remote) in entries {
             let abs = root.join(&rel);
             let local = idx.files.get(&rel).cloned();
-            let decision = decide(local.as_ref(), &remote);
+            // 只收不发：远端永远优先（本地改动被覆盖，覆盖前归档旧版本）
+            let decision = if receive_only {
+                match &local {
+                    Some(l) if !l.deleted && remote.deleted => MergeDecision::Delete,
+                    Some(l) if !l.deleted && l.hash == remote.hash => MergeDecision::Keep,
+                    _ if remote.deleted => MergeDecision::Keep,
+                    _ => MergeDecision::Download,
+                }
+            } else {
+                decide(local.as_ref(), &remote)
+            };
             match decision {
                 MergeDecision::Keep => {
                     // 远端墓碑 vs 本地删除：保留墓碑即可
@@ -1013,10 +1384,18 @@ impl SyncPlugin {
                     }
                 }
                 MergeDecision::Delete => {
+                    // 删除前归档本地内容，可随时 restore
+                    if let Some(l) = local.as_ref() {
+                        if !l.deleted {
+                            self.archive_version(&folder, &rel, &abs, &l.hash, l.size, "deleted-local");
+                        }
+                    }
                     match std::fs::remove_file(&abs) {
                         Ok(()) => {
                             idx.files.insert(rel.clone(), remote.clone());
                             local_changed = true;
+                            let fid = folder_id.to_string();
+                            self.bump(&fid, |s| s.deletes += 1);
                             cx.effect(eff_notify("sync/event", json!({"action": "deleted", "folder": folder_id, "path": rel})));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1029,11 +1408,20 @@ impl SyncPlugin {
                     }
                 }
                 MergeDecision::ConflictThenDownload | MergeDecision::Download => {
+                    // 覆盖前归档本地旧内容（远端覆盖 / 冲突另存）
+                    if let Some(l) = local.as_ref() {
+                        if !l.deleted && l.hash != remote.hash {
+                            let by = if decision == MergeDecision::ConflictThenDownload { "conflict-local" } else { "remote-overwrite" };
+                            self.archive_version(&folder, &rel, &abs, &l.hash, l.size, by);
+                        }
+                    }
                     // 下载前先确保父目录存在由宿主导出时创建；冲突则重命名本地副本
                     if decision == MergeDecision::ConflictThenDownload {
                         let cname = conflict_name(&rel, now / 1000);
                         let cabs = root.join(&cname);
                         if std::fs::rename(&abs, &cabs).is_ok() {
+                            let fid = folder_id.to_string();
+                            self.bump(&fid, |s| s.conflicts += 1);
                             self.host.log("info", &format!("[sync] 冲突：本地 {rel} 已另存为 {cname}，采用远端版本"));
                             // 冲突副本作为新的本地文件，下一轮扫描会上传
                         }
@@ -1117,6 +1505,13 @@ impl SyncPlugin {
                 let _ = set_mtime(std::path::Path::new(&p.dest), t);
             }
         }
+        if let Some(f) = self.folder(&p.folder_id).cloned() {
+            self.archive_version(&f, &p.rel, std::path::Path::new(&p.dest), &p.hash, p.size, "remote");
+        }
+        self.bump(&p.folder_id, |s| {
+            s.files_downloaded += 1;
+            s.bytes_downloaded += p.size;
+        });
         let mut idx = self.indexes.get(&p.folder_id).cloned().unwrap_or_default();
         idx.files.insert(p.rel.clone(), Entry { size: p.size, mtime_ms: p.mtime_ms, hash: p.hash.clone(), deleted: false });
         idx.clock += 1;
@@ -1134,7 +1529,7 @@ impl SyncPlugin {
 
     fn send_blk_req(&mut self, folder: &Folder, key: &str, now: u64, cx: &mut Ctx) {
         let Some(d) = self.block_downloads.get(key).cloned() else { return };
-        let miss: Vec<usize> = d.have.iter().enumerate().filter(|(_, h)| !**h).map(|(i, _)| i).take(4).collect();
+        let miss: Vec<usize> = d.have.iter().enumerate().filter(|(_, h)| !**h).map(|(i, _)| i).take(8).collect();
         if miss.is_empty() { return; }
         if let Some(dd) = self.block_downloads.get_mut(key) { dd.last_req_ms = now; dd.attempts = dd.attempts.saturating_add(1); }
         cx.effect(eff_gossip_send(&folder.topic, json!({"t": "blk_req", "folder": d.folder_id, "rel": d.rel, "hash": d.hash, "blocks": miss, "to": self.node_id(), "device": self.node_id()})));
@@ -1198,16 +1593,22 @@ impl SyncPlugin {
         let Ok(mf) = manifest_of_file(&abs, BLOCK_SIZE) else { return };
         if mf.hash != hash { return; }
         let Some(req) = data.get("blocks").and_then(Value::as_array) else { return };
+        let mut sent = 0u64;
         for (n, idx) in req.iter().filter_map(Value::as_u64).enumerate() {
-            if n >= 8 { break; }
+            if n >= 16 { break; }
             let i = idx as usize;
             if i >= mf.blocks.len() { continue; }
             let Some((bytes, bh)) = read_block(&abs, BLOCK_SIZE, i) else { continue };
             if bh != mf.blocks[i] { continue; }
+            sent += 1;
             cx.effect(eff_gossip_send(&folder.topic, json!({
                 "t": "blk", "folder": folder.id, "rel": rel, "hash": hash, "index": i,
                 "data": b64_encode(&bytes), "to": to, "device": self.node_id(),
             })));
+        }
+        if sent > 0 {
+            let fid = folder.id.clone();
+            self.bump(&fid, |s| s.blocks_sent += sent);
         }
     }
 
@@ -1269,6 +1670,13 @@ impl SyncPlugin {
         if let Some(t) = std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(mtime_ms)) {
             let _ = set_mtime(std::path::Path::new(dest), t);
         }
+        if let Some(f) = self.folder(folder_id).cloned() {
+            self.archive_version(&f, rel, std::path::Path::new(dest), hash, size, "remote");
+        }
+        self.bump(folder_id, |s| {
+            s.files_downloaded += 1;
+            s.bytes_downloaded += size;
+        });
         let mut idx = self.indexes.get(folder_id).cloned().unwrap_or_default();
         idx.files.insert(rel.to_string(), Entry { size, mtime_ms, hash: hash.to_string(), deleted: false });
         idx.clock += 1;
@@ -1282,6 +1690,10 @@ impl SyncPlugin {
     fn tick(&mut self, cx: &mut Ctx) {
         self.tick += 1;
         let now = self.host.now_ms();
+        if self.stats_dirty && self.tick % 5 == 0 {
+            self.save_all_stats();
+            self.stats_dirty = false;
+        }
         // 原生事件驱动：FSEvents/inotify/ReadDirectoryChangesW 标记的目录立即扫描（不再等轮询周期）
         let dirty_ids: Vec<String> = {
             let mut d = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
@@ -1380,6 +1792,10 @@ impl SyncPlugin {
         if data.get("folder").and_then(Value::as_str) != Some(folder.id.as_str()) {
             return;
         }
+        // 设备信任名单：名单非空时，只接受名单内设备的同步消息（索引/清单/块请求全部忽略）
+        if !trusted_ok(&folder.trusted, from) {
+            return;
+        }
         // 防伪造：device 字段必须等于 gossip 信封验签后的来源节点
         if let Some(dev) = data.get("device").and_then(Value::as_str) {
             if dev != from {
@@ -1440,6 +1856,14 @@ impl Plugin for SyncPlugin {
             indexes.insert(f.id.clone(), idx);
         }
         let hash_cache: BTreeMap<String, String> = serde_json::from_value(host.kv_get("hash_cache")).unwrap_or_default();
+        let mut versions: BTreeMap<String, Vec<VersionEntry>> = BTreeMap::new();
+        for f in &folders {
+            let v: Vec<VersionEntry> = serde_json::from_value(host.kv_get(&format!("versions/{}", f.id))).unwrap_or_default();
+            if !v.is_empty() {
+                versions.insert(f.id.clone(), v);
+            }
+        }
+        let stats: BTreeMap<String, SyncStats> = serde_json::from_value(host.kv_get("stats")).unwrap_or_default();
         SyncPlugin {
             host,
             folders,
@@ -1456,6 +1880,9 @@ impl Plugin for SyncPlugin {
             chunks: BTreeMap::new(),
             tick: 0,
             last_sent_sig: BTreeMap::new(),
+            versions,
+            stats,
+            stats_dirty: false,
         }
     }
 
@@ -1465,8 +1892,8 @@ impl Plugin for SyncPlugin {
                 "name": "sync",
                 "title": {"zh": "工作成果同步", "en": "Work Sync"},
                 "description": {
-                    "zh": "类 Syncthing 的多设备目录同步：公司/家里工作目录自动双向同步，口令派生加密频道，冲突保留副本。",
-                    "en": "Syncthing-style multi-device folder sync: bidirectional work-directory sync between office and home, password-derived encrypted topic, conflicts kept as copies."
+                    "zh": "多设备工作目录同步：公司/家里自动双向同步，口令派生加密频道，块级增量传输，文件版本历史与一键回滚，设备信任名单，单向/双向模式，冲突保留副本。",
+                    "en": "Multi-device work-folder sync: automatic two-way sync between office and home, password-derived encrypted topic, block-level delta transfer, per-file version history with one-click rollback, trusted-device allowlist, one-way/two-way modes, conflict copies."
                 },
                 "icon": "⟳", "category": "sync",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1481,6 +1908,17 @@ impl Plugin for SyncPlugin {
             "conflicts" => Ok(self.cmd_conflicts(args)),
             "pause" => self.cmd_pause(args, cx, true),
             "resume" => self.cmd_pause(args, cx, false),
+            "versions" | "history" => self.cmd_versions(args),
+            "restore" | "rollback" => self.cmd_restore(args, cx),
+            "trust" => self.cmd_trust(args, true),
+            "untrust" => self.cmd_trust(args, false),
+            "trusted" => {
+                let id = args.first().ok_or("用法: sync trusted <目录ID>")?;
+                let f = self.folder(id).ok_or_else(|| format!("未找到同步目录 {id}"))?;
+                Ok(json!({"folder": id, "trusted": f.trusted, "open": f.trusted.is_empty()}))
+            }
+            "mode" => self.cmd_mode(args),
+            "stats" => Ok(self.cmd_stats(args)),
             "now" | "sync" => {
                 let only: Option<String> = args.first().filter(|a| !a.starts_with("--")).cloned();
                 let ids: Vec<String> = self.folders.iter().filter(|f| only.as_ref().map(|o| *o == f.id).unwrap_or(true)).filter(|f| f.enabled).map(|f| f.id.clone()).collect();
@@ -1496,7 +1934,7 @@ impl Plugin for SyncPlugin {
                 }
                 Ok(json!({"results": results}))
             }
-            other => Err(format!("未知命令: {other}（可用: add, remove, list, status, conflicts, pause, resume, now）")),
+            other => Err(format!("未知命令: {other}（可用: add, remove, list, status, conflicts, pause, resume, now, versions, restore, trust, untrust, trusted, mode, stats）")),
         }
     }
 
@@ -1536,6 +1974,7 @@ impl Plugin for SyncPlugin {
         }
         self.save_folders();
         self.save_hash_cache();
+        self.save_all_stats();
     }
 }
 
@@ -1652,6 +2091,37 @@ mod tests {
         std::fs::write(&bad, b"corrupted").unwrap();
         assert!(assemble_from_cache(&root, &dest, &mf).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignore_file_trust_mode_and_prune() {
+        let root = std::env::temp_dir().join(format!("sd-sync-ign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".stardustignore"), "# 注释\n*.log\n\n  build/  \nsecret.tmp\n").unwrap();
+        let rules = load_ignore_file(&root);
+        assert_eq!(rules, vec!["*.log".to_string(), "build/".to_string(), "secret.tmp".to_string()]);
+        assert!(is_ignored("a/x.log", "x.log", &rules));
+        assert!(is_ignored("build/out.bin", "out.bin", &rules));
+        assert!(!is_ignored("src/main.rs", "main.rs", &rules));
+        assert!(load_ignore_file(&root.join("nope")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(trusted_ok(&[], "anyone"));
+        assert!(trusted_ok(&["dev-a".into(), "dev-b".into()], "dev-b"));
+        assert!(!trusted_ok(&["dev-a".into()], "dev-x"));
+        assert_eq!(norm_mode("send-only"), "send-only");
+        assert_eq!(norm_mode("RECEIVE_ONLY"), "receive-only");
+        assert_eq!(norm_mode("weird"), "both");
+
+        let mk = |i: u64, rel: &str| VersionEntry { id: format!("{i}-h"), rel: rel.to_string(), ts_ms: i, size: 1, hash: "a".repeat(64), by: "local".into() };
+        let list = vec![mk(1, "a.txt"), mk(2, "a.txt"), mk(3, "a.txt"), mk(4, "b.txt")];
+        let plan = prune_plan(&list, "a.txt", 2);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].ts_ms, 1);
+        assert!(prune_plan(&list, "b.txt", 2).is_empty());
+        // keep 至少保留 1 版
+        assert_eq!(prune_plan(&list, "a.txt", 0).len(), 2);
     }
 
     #[test]

@@ -21,6 +21,15 @@
           <div id="sync-list"></div>
         </div>
 
+<!-- 浮动图层：文件版本历史与一键回滚 -->
+<div class="sy-modal" id="sy-ver-dlg" hidden onclick="if(event.target===this)closeVersions()">
+  <div class="sy-dialog" role="dialog" aria-modal="true" style="max-width:760px">
+    <div class="sy-dialog-head"><b id="sy-ver-title">版本历史</b><button class="sy-x" onclick="closeVersions()">×</button></div>
+    <div class="sy-hint" id="sy-ver-hint"></div>
+    <div id="sy-ver-list" style="max-height:52vh;overflow:auto"></div>
+  </div>
+</div>
+
 <!-- 右键快速分享目录（由社交聊天/任意上下文右键菜单打开；全部逻辑在本应用内） -->
 <div class="sy-modal" id="sy-share-dlg" hidden onclick="if(event.target===this)closeSyncShare()">
   <div class="sy-dialog" role="dialog" aria-modal="true">

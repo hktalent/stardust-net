@@ -83,8 +83,8 @@ pub fn builtin_meta(name: &str) -> Option<Value> {
             "name": "sync",
             "title": {"zh": "工作成果同步", "en": "Work Sync"},
             "description": {
-                "zh": "类 Syncthing 的多设备目录同步：公司/家里工作目录自动双向同步，口令派生加密频道，冲突保留副本。",
-                "en": "Syncthing-style multi-device folder sync: bidirectional work-directory sync between office and home, password-derived encrypted topic, conflicts kept as copies."
+                "zh": "多设备工作目录同步：公司/家里自动双向同步，口令派生加密频道，块级增量传输，文件版本历史与一键回滚，设备信任名单，单向/双向模式，冲突保留副本。",
+                "en": "Multi-device work-folder sync: automatic two-way sync between office and home, password-derived encrypted topic, block-level delta transfer, per-file version history with one-click rollback, trusted-device allowlist, one-way/two-way modes, conflict copies."
             },
             "icon": "⟳", "category": "sync", "version": env!("CARGO_PKG_VERSION"),
             "upstream": "https://github.com/hktalent/stardust-net",

@@ -47,7 +47,22 @@
   "sync.shareGo": "创建并复制邀请",
   "sync.shareDone": "已创建同步目录 {id}；邀请已复制并填入聊天输入框（点发送即可）",
   "sync.shareCopied": "已创建同步目录 {id}，邀请已复制到剪贴板",
-  "sync.shareMissing": "请填写目录路径、目录 ID 和同步密码"
+  "sync.shareMissing": "请填写目录路径、目录 ID 和同步密码",
+  "sync.versions": "版本历史",
+  "sync.versionsTip": "查看历史版本并一键回滚",
+  "sync.versionsTitle": "版本历史 · {id}",
+  "sync.versionsHint": "每个文件被索引过的每份内容都自动归档（默认保留最近 10 版，含被远端覆盖/删除前的版本）；点击「回滚」可恢复，恢复结果会作为新版本同步给对端。",
+  "sync.noVersions": "暂无历史版本（添加目录并扫描后自动生成基线版本）",
+  "sync.verCurrent": "当前",
+  "sync.restore": "回滚到此版本",
+  "sync.restoreConfirm": "确定把 {rel} 回滚到该版本？当前内容已归档，可再次回滚。",
+  "sync.restored": "已回滚 {rel} 并同步",
+  "sync.modeTip": "同步模式：双向 / 只发不收 / 只收不发",
+  "sync.modeBoth": "双向",
+  "sync.modeSend": "只发不收",
+  "sync.modeRecv": "只收不发",
+  "sync.modeSet": "同步模式已设为 {mode}",
+  "sync.trustedN": "信任设备 {n}"
  },
  "en": {
   "sync.add": "Add a sync folder",
@@ -97,6 +112,21 @@
   "sync.shareGo": "Create & copy invite",
   "sync.shareDone": "Sync folder {id} created; invite copied and inserted into the chat input (press Send)",
   "sync.shareCopied": "Sync folder {id} created; invite copied to clipboard",
-  "sync.shareMissing": "Folder path, folder ID and sync password are required"
+  "sync.shareMissing": "Folder path, folder ID and sync password are required",
+  "sync.versions": "Versions",
+  "sync.versionsTip": "Browse history and roll back",
+  "sync.versionsTitle": "Version history · {id}",
+  "sync.versionsHint": "Every indexed content state is archived automatically (last 10 versions per path, including content overwritten/deleted by peers). Roll back to restore it; the restored content is synced to peers as a new version.",
+  "sync.noVersions": "No versions yet (a baseline is archived after adding a folder and scanning)",
+  "sync.verCurrent": "Current",
+  "sync.restore": "Restore",
+  "sync.restoreConfirm": "Restore {rel} to this version? Current content stays archived and can be restored again.",
+  "sync.restored": "Restored {rel} and synced",
+  "sync.modeTip": "Sync mode: two-way / send-only / receive-only",
+  "sync.modeBoth": "Two-way",
+  "sync.modeSend": "Send only",
+  "sync.modeRecv": "Receive only",
+  "sync.modeSet": "Sync mode set to {mode}",
+  "sync.trustedN": "{n} trusted devices"
  }
 }

@@ -664,3 +664,12 @@ docker network create --subnet 10.10.3.0/24 vlan30
 - 界面：社交应用新增「需审批 / 公告只读」开关与「成员与审批」浮动图层（批准/拒绝/移出/设管理员/解除拉黑）；控制台「安全与权限」新增审计日志卡片（筛选/刷新/导出 JSONL）。
 - 验证：workspace 测试全过（core 59 / social 9 等），两节点 e2e 50+ 项断言全过（审批通过/拒绝、待审批隔离、只读公告、管理员、撤回、移出拉黑、解除拉黑、导出、审计）。
 - 边界：gossip 无传输层 ACL，审批频道未通过者在网络层仍可见广播密文（应用层忽略）；名册并发以最后写入为准；`roster` 仅在变更时广播、离线对端不自动补发；审计未签名、无集中收集。
+
+
+## v14（2026-12-28）工作成果同步演进与描述去第三方化
+- `plugins/sync/src/lib.rs`：`Folder` 增 `mode/trusted/max_versions`；`VersionEntry` + 版本库（自动归档/去重/按路径裁剪）、`SyncStats` 统计；新命令 `versions/restore/trust/untrust/trusted/mode/stats`；`scan_and_broadcast` 接 `.stardustignore` 与归档、`receive-only` 不广播；`merge_remote` 支持 `send-only` 直接忽略、`receive-only` 远端优先、覆盖/删除/冲突前归档；块请求流水线 8/16；`handle_gossip` 信任名单闸门；目录增删/回滚/信任/模式写核心审计。
+- `plugins/sync/ui/*`：目录行模式下拉、信任徽标、📜 版本历史浮动图层（逐版本回滚）；i18n zh/en 各 63 键。
+- 描述去第三方化：runtime.rs 插件 meta、web_ui.html 两处 i18n、sync Cargo.toml、deploy/demo/site/index.html 中英各 3 处、README/README.zh-CN 标题。
+- 文档：新增 `docs/SYNC_VS_SYNCTHING.zh-CN.md`（架构/功能/性能/安全/版本管理逐项对比 + 差距与原因 + P0–P2 路线）；`docs/COMPETITOR_GAP_PLAN.zh-CN.md` 第 17 节。
+- 验证：workspace 单测全过（sync 8 项）；两节点 e2e 38 项全 PASS（同步/版本/回滚/删除恢复/忽略文件/单向模式/信任名单/统计/审计/路径校验）。
+- 边界：版本库明文、仅按数量裁剪；不保留权限位与 xattr；信任名单为应用层过滤；未与 Syncthing 同机基准对拍。

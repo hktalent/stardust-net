@@ -248,7 +248,7 @@ stardust tunnel unexpose xnxbbhsf.482913
 - Remote desktop (phase-2 mini service): planned integration with [dchapyshev/aspia](https://github.com/dchapyshev/aspia) for RDP/VNC; phase 1 already forwards `--kind rdp` (port 3389).
 - `txxx://` scheme: CLI entry points `stardust tunnel open txxx://...` / `stardust tunnel browse txxx://...`; OS-level scheme registration (clicking `txxx://` links in a browser) is shown in `scripts/register-txxx-macos.sh` (example script, adapt as needed).
 
-### 5.3 `sync` — Work sync (Syncthing-like)
+### 5.3 `sync` — Work sync (with version history & rollback)
 
 ```bash
 # Office computer
@@ -259,8 +259,18 @@ stardust sync status            # file count / tombstones / online devices / pen
 stardust sync now               # scan and broadcast immediately
 stardust sync pause work / stardust sync resume work
 stardust sync list / stardust sync remove work
+
+# Modes, device trust, versions and rollback
+stardust sync add ~/work/project --id work --secret 'my-sync-password' --mode send-only   # both | send-only | receive-only
+stardust sync mode work receive-only
+stardust sync trust work <device-id> / stardust sync untrust work <device-id> / stardust sync trusted work
+stardust sync versions work [path]                 # per-file version history (last 10 by default, --max-versions N)
+stardust sync restore work path/to/file [--version <id>]   # roll back; restored content syncs to peers as a new version
+stardust sync stats [work]                         # uploads/downloads/bytes/blocks/conflicts/restores/versions
 ```
 
+- Each synced content state is archived under `<storage>/versions/<folder>/` (also the local content overwritten or deleted by a peer), so `restore` works as an undo for sync; `.stardustignore` in the folder root (one rule per line, `#` comments, ignored itself) is local-only and not synced.
+- Per-folder device allowlist (`trust`): when non-empty, index/manifest/block messages from any other device are ignored; folder add/remove, trust changes, mode changes and restores are written to the core audit log.
 - The sync password is never stored: only the gossip topic derived from it (BLAKE3, domain `stardust.sync.folder.v1`) is persisted; you can also pass it via `STARDUST_SYNC_SECRET`.
 - The index (relative path / size / mtime / BLAKE3 / tombstone) is broadcast in gossip chunks and merged with a "newest wins" rule; file contents travel through iroh-blobs.
 - Local deletions create tombstones and sync to peers; when both sides modify the same file, the local copy is saved as `<name>.conflict-<timestamp>` and keeps syncing.

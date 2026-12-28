@@ -248,7 +248,7 @@ stardust tunnel unexpose xnxbbhsf.482913
 - 远程桌面（二期小服务）：规划集成 [dchapyshev/aspia](https://github.com/dchapyshev/aspia) 的 RDP/VNC 能力，一期已支持 `--kind rdp` 的 3389 端口转发。
 - `txxx://` 协议：命令行入口 `stardust tunnel open txxx://...` / `stardust tunnel browse txxx://...`；操作系统级协议注册（浏览器点击 `txxx://` 链接唤起）见 `scripts/register-txxx-macos.sh`（示例脚本，按需修改）。
 
-### 3. `sync` —— 工作成果同步（类 Syncthing）
+### 3. `sync` —— 工作成果同步（带版本历史与一键回滚）
 
 ```bash
 # 公司电脑
@@ -259,8 +259,18 @@ stardust sync status            # 文件数/墓碑数/在线设备/等待下载
 stardust sync now               # 立即扫描并广播
 stardust sync pause work / stardust sync resume work
 stardust sync list / stardust sync remove work
+
+# 模式、设备信任、版本历史与回滚
+stardust sync add ~/work/project --id work --secret '我的同步密码' --mode send-only   # both | send-only | receive-only
+stardust sync mode work receive-only
+stardust sync trust work <设备号> / stardust sync untrust work <设备号> / stardust sync trusted work
+stardust sync versions work [文件路径]                 # 文件版本历史（默认每路径保留最近 10 版，--max-versions N 可调）
+stardust sync restore work 路径/文件 [--version <版本ID>]   # 一键回滚；恢复后的内容作为新版本同步给对端
+stardust sync stats [work]                         # 上传/下载文件数、字节、块数、冲突、回滚、版本数
 ```
 
+- 每份被索引过的内容都会归档到 `<storage>/versions/<目录>/`（含被对端覆盖或删除前的本地内容），`restore` 相当于同步的「撤销」；目录根部 `.stardustignore`（每行一条，`#` 注释，自身不同步）只在本地生效。
+- 每目录设备信任名单（`trust`）：名单非空时忽略名单外设备的一切同步消息；目录增删、信任名单与模式变更、回滚都会写入核心审计日志。
 - 同步密码不落盘：只保存用它派生出的 gossip topic（BLAKE3，`stardust.sync.folder.v1` 域）；也可用环境变量 `STARDUST_SYNC_SECRET` 提供。
 - 索引（相对路径 / 大小 / mtime / BLAKE3 / 墓碑）gossip 分片广播，按「新者胜」合并；文件内容经 iroh-blobs 传输。
 - 本地删除生成墓碑并同步到对端；两端同时改同一文件时，本地副本另存为 `<文件名>.conflict-<时间戳>`，冲突文件继续参与同步。

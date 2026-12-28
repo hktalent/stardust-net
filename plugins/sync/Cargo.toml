@@ -1,6 +1,6 @@
 [package]
 name = "stardust-plugin-sync"
-description = "星尘之网子程序：工作成果同步（类 Syncthing 的多设备文件夹同步，端到端加密、P2P 直传）"
+description = "星尘之网子程序：工作成果同步（多设备工作目录双向同步，端到端加密、P2P 直传、块级增量、版本历史与回滚）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

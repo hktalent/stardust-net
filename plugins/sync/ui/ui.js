@@ -11,9 +11,10 @@ async function refreshSync(){
         const s = stMap[f.id] || {};
         const peers = (s.peers_online||[]).map(p => `<span class="badge g" title="${esc(p)}">${esc(short(p))}</span>`).join(' ') || `<span class="dim">${t('sync.noPeers')}</span>`;
         return `<tr><td><b>${esc(f.id)}</b><div class="mono dim">${esc(f.topic.slice(0,16))}…</div></td><td class="mono">${esc(f.path)}</td>
-        <td>${f.enabled?`<span class="badge g">${t('sync.syncing')}</span>`:`<span class="badge a">${t('sync.paused')}</span>`}${s.waiting_downloads?`<span class="badge a">${t('sync.downloading',{n:s.waiting_downloads})}</span>`:''}</td>
+        <td>${f.enabled?`<span class="badge g">${t('sync.syncing')}</span>`:`<span class="badge a">${t('sync.paused')}</span>`} <select style="width:auto;padding:2px 4px;font-size:12px" onchange="setMode(decodeURIComponent('${q(f.id)}'), this.value)" title="${esc(t('sync.modeTip'))}"><option value="both" ${f.mode==='both'?'selected':''}>${t('sync.modeBoth')}</option><option value="send-only" ${f.mode==='send-only'?'selected':''}>${t('sync.modeSend')}</option><option value="receive-only" ${f.mode==='receive-only'?'selected':''}>${t('sync.modeRecv')}</option></select>${(f.trusted&&f.trusted.length)?`<span class="badge" title="${esc(f.trusted.join(', '))}">${t('sync.trustedN',{n:f.trusted.length})}</span>`:''}${s.waiting_downloads?`<span class="badge a">${t('sync.downloading',{n:s.waiting_downloads})}</span>`:''}</td>
         <td>${t('sync.filesN',{n: s.files??'–'})} / ${fmtSize(s.bytes||0)}${s.tombstones?`<div class="sm dim">${t('sync.deletedN',{n:s.tombstones})}</div>`:''}${(s.conflicts&&s.conflicts.length)?`<div class="sm" style="margin-top:4px"><span class="badge a" title="${esc(s.conflicts.map(c=>c.rel).join('\n'))}">⚠ 冲突副本 ${s.conflicts.length}</span>${s.conflicts.slice(0,3).map(c=>`<div class="mono dim" title="${esc(c.rel)}" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.rel)}</div>`).join('')}${s.conflicts.length>3?`<div class="dim">… +${s.conflicts.length-3}</div>`:''}</div>`:''}</td><td>${peers}</td>
         <td><div class="row"><button class="sm" onclick="syncNow(decodeURIComponent('${q(f.id)}'))">${t('sync.now')}</button>
+        <button class="sm ghost" onclick="openVersions(decodeURIComponent('${q(f.id)}'))" title="${esc(t('sync.versionsTip'))}">📜 ${(f.versions||0) ? f.versions : ''}</button>
         <button class="sm" onclick="toggleFolder(decodeURIComponent('${q(f.id)}'), ${f.enabled?'false':'true'})">${f.enabled?t('sync.pause'):t('sync.resume')}</button>
         <button class="sm danger" onclick="removeFolder(decodeURIComponent('${q(f.id)}'))">${t('sync.remove')}</button></div></td></tr>`;
       }).join('')
@@ -35,6 +36,45 @@ window.addFolder = async () => {
 window.removeFolder = async (id) => { if(!confirm(t('sync.removeConfirm',{id}))) return; try{ await call('sync','remove', id); toast(t('sync.removed',{id}),'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
 window.toggleFolder = async (id, enable) => { try{ await call('sync', enable?'resume':'pause', id); toast(enable?t('sync.resumed',{id}):t('sync.pausedToast',{id}),'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
 window.syncNow = async (id) => { try{ await call('sync','now', id || ''); toast(t('sync.triggered'),'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
+window.setMode = async (id, mode) => { try{ const r = await call('sync','mode', id, mode); toast(t('sync.modeSet',{mode:r.mode}),'ok'); await refreshSync(); }catch(e){ toast(e.message,'err'); } };
+/* ---- 版本历史与一键回滚 ---- */
+let __syVerFolder = '';
+window.closeVersions = () => { const m = $('sy-ver-dlg'); if(m) m.hidden = true; };
+window.openVersions = async (id) => {
+  __syVerFolder = id;
+  const m = $('sy-ver-dlg'); if(m.parentNode !== document.body) document.body.appendChild(m);
+  $('sy-ver-title').textContent = t('sync.versionsTitle',{id});
+  $('sy-ver-hint').textContent = t('sync.versionsHint');
+  m.hidden = false;
+  await renderVersions();
+};
+window.renderVersions = async () => {
+  try{
+    const out = await call('sync','versions', __syVerFolder);
+    const byRel = {};
+    (out.versions || []).forEach(v => { (byRel[v.rel] = byRel[v.rel] || []).push(v); });
+    const rels = Object.keys(byRel).sort();
+    $('sy-ver-list').innerHTML = rels.length ? rels.map(rel => {
+      const vs = byRel[rel];
+      return `<div style="padding:8px 0;border-bottom:1px solid var(--line)"><div class="mono" style="font-weight:600;word-break:break-all">${esc(rel)}</div>${
+        vs.map(v => `<div class="row" style="gap:8px;align-items:center;padding:3px 0;font-size:12px">
+          <span class="badge ${v.current?'g':''}">${v.current?t('sync.verCurrent'):esc(v.by)}</span>
+          <span class="dim">${esc(fmtTs(v.ts_ms))}</span><span class="dim">${fmtSize(v.size)}</span><span class="mono dim" title="${esc(v.hash)}">${esc(String(v.hash).slice(0,10))}…</span>
+          <span class="spacer" style="flex:1"></span>
+          <button class="sm" onclick="restoreVersion(decodeURIComponent('${q(rel)}'), decodeURIComponent('${q(v.id)}'))">${t('sync.restore')}</button>
+        </div>`).join('')
+      }</div>`;
+    }).join('') : `<div class="empty">${t('sync.noVersions')}</div>`;
+  }catch(e){ toast(e.message,'err'); }
+};
+window.restoreVersion = async (rel, vid) => {
+  if(!confirm(t('sync.restoreConfirm',{rel}))) return;
+  try{
+    const r = await call('sync','restore', __syVerFolder, rel, '--version', vid);
+    toast(t('sync.restored',{rel:r.restored}),'ok');
+    await renderVersions(); await refreshSync();
+  }catch(e){ toast(e.message,'err'); }
+};
 
 /* ================= 子模块界面生命周期 ================= */
 let __sdAlive = true;
