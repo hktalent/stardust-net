@@ -103,5 +103,12 @@
 | assist 剪贴板 | ✅ 已实现 | helper 新增 `GET/POST /clipboard`（macOS pbpaste/pbcopy、Linux wl/xclip/xsel、Windows powershell）；查看器新增“读取对方/发送到对方” |
 | assist WebRTC/H.264、文件传输 | ❌ 未实现 | 仍为 MJPEG 查看器 + 键鼠/剪贴板 |
 | TCP/KCP/ICMP/WSS 数据承载 | ❌ 未实现 | 仍只有探测；传输数据面继续走 iroh QUIC |
-| 优质节点加密信箱与频道日志游标 | ❌ 未实现 | 当前为 ACK + outbox 重试 + 历史补发 |
+| 频道日志游标 | ✅ 已实现基础版 | `Channel.cursor_ts/cursor_id` 持久化；`hist_req` 携带游标，仅回发游标之后的新消息，`hist` 回包含游标；优质节点加密信箱仍 ❌ 未实现 |
 | sync 块级增量 + FSEvents/inotify + 冲突可视化 | ❌ 未实现 | 当前为 4 秒轮询 + 全文件 blob 同步 + 冲突副本 |
+
+
+## 8. v6 增量（2026-12-28）
+
+- **频道日志游标**：`Channel` 新增持久化 `cursor_ts` / `cursor_id`；`hist_req` 携带 `since_ts/since_id`，服务端 `history_items` 只返回游标之后的新消息（按 ts_ms + id 字典序）；收到 `hist` 后推进本地游标并落盘。空历史也回包，便于请求方推进。
+- **assist 剪贴板**、**tunnel 流量统计** 与字段扩展已在 v5 落地。
+- 仍需后续：优质节点加密信箱（离线存储转发）、TCP/KCP/ICMP/WSS 数据承载、assist WebRTC/H.264 与文件传输、sync 块级增量/FSEvents/inotify/冲突可视化。

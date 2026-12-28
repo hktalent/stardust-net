@@ -191,6 +191,11 @@ pub struct Channel {
     /// 观察到"其他成员全部下线"的起始时刻
     #[serde(skip)]
     pub alone_since_ms: u64,
+    /// 频道日志游标（已同步到的最新消息 ts_ms / id）；用于增量历史同步，避免每次重复拉取旧消息。
+    #[serde(default)]
+    pub cursor_ts: u64,
+    #[serde(default)]
+    pub cursor_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -864,6 +869,8 @@ impl SocialPlugin {
                 joined_ms: self.host.now_ms(),
                 members: BTreeMap::new(),
                 alone_since_ms: self.host.now_ms(),
+                cursor_ts: 0,
+                cursor_id: String::new(),
             };
             self.add_channel(ch, cx);
             cx.effect(eff_notify("social/channels", json!({"created": label, "anon": true})));
@@ -893,6 +900,8 @@ impl SocialPlugin {
             joined_ms: self.host.now_ms(),
             members: BTreeMap::new(),
             alone_since_ms: self.host.now_ms(),
+            cursor_ts: 0,
+            cursor_id: String::new(),
         };
         self.add_channel(ch, cx);
         let c = self.find_channel(&name).unwrap().clone();
@@ -947,6 +956,8 @@ impl SocialPlugin {
                 joined_ms: self.host.now_ms(),
                 members: BTreeMap::new(),
                 alone_since_ms: self.host.now_ms(),
+                cursor_ts: 0,
+                cursor_id: String::new(),
             };
             self.add_channel(ch, cx);
             let c = self.find_channel(&l).unwrap().clone();
@@ -974,6 +985,8 @@ impl SocialPlugin {
             joined_ms: self.host.now_ms(),
             members: BTreeMap::new(),
             alone_since_ms: self.host.now_ms(),
+            cursor_ts: 0,
+            cursor_id: String::new(),
         };
         self.add_channel(ch, cx);
         let c = self.find_channel(&name).unwrap().clone();
@@ -1068,7 +1081,7 @@ impl SocialPlugin {
     }
 
     /// 历史消息负载：只取当前仍保留且未超过自动删除 TTL 的消息（自动删除开启时不会补发已过期消息）。
-    fn history_items(&self, ch: &Channel, limit: usize) -> Vec<Value> {
+    fn history_items(&self, ch: &Channel, limit: usize, since_ts: u64, since_id: &str) -> Vec<Value> {
         let now = self.host.now_ms();
         let ttl_ms = self.profile.auto_delete_secs.saturating_mul(1000);
         let mut list: Vec<&Message> = self.messages.get(&ch.name).map(|v| v.iter().collect()).unwrap_or_default();
@@ -1078,7 +1091,9 @@ impl SocialPlugin {
                 now.saturating_sub(seen) < ttl_ms
             });
         }
-        list.sort_by_key(|m| m.ts_ms);
+        // 日志游标过滤：只返回游标之后的新消息（按 ts_ms + id 字典序）
+        list.retain(|m| m.ts_ms > since_ts || (m.ts_ms == since_ts && m.id.as_str() > since_id));
+        list.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then_with(|| a.id.cmp(&b.id)));
         let start = list.len().saturating_sub(limit.clamp(1, 200));
         list[start..]
             .iter()
@@ -1100,7 +1115,7 @@ impl SocialPlugin {
         self.hist_req_until.insert(ch.name.clone(), self.host.now_ms() + 20_000);
         cx.effect(eff_gossip_send(
             &ch.topic,
-            json!({"t": "hist_req", "ch": Self::wire_ch(ch), "limit": 80, "ts": self.host.now_ms()}),
+            json!({"t": "hist_req", "ch": Self::wire_ch(ch), "limit": 80, "since_ts": ch.cursor_ts, "since_id": ch.cursor_id, "ts": self.host.now_ms()}),
         ));
     }
 
@@ -1128,16 +1143,22 @@ impl SocialPlugin {
             self.hist_reply_ms.retain(|k, _| keep.contains(k));
         }
         let limit = data.get("limit").and_then(Value::as_u64).unwrap_or(80) as usize;
-        let items = self.history_items(ch, limit);
-        self.host.log("info", &format!("[social] 收到历史请求 {}（{} 条可回复）", ch.name, items.len()));
+        let since_ts = data.get("since_ts").and_then(Value::as_u64).unwrap_or(0);
+        let since_id = data.get("since_id").and_then(Value::as_str).unwrap_or("");
+        let items = self.history_items(ch, limit, since_ts, since_id);
+        self.host.log("info", &format!("[social] 收到历史请求 {}（游标 {since_ts}，{} 条可回复）", ch.name, items.len()));
         if items.is_empty() {
+            cx.effect(eff_gossip_send(
+                &ch.topic,
+                json!({"t": "hist", "ch": Self::wire_ch(ch), "to": from, "msgs": [], "cursor_ts": since_ts, "cursor_id": since_id, "ts": now}),
+            ));
             return;
         }
         // gossip 上限 1 MiB：单条文本已限制 64K 字符；这里再限制总条数，避免超大历史包被内核丢弃。
         let items: Vec<Value> = items.into_iter().take(120).collect();
         cx.effect(eff_gossip_send(
             &ch.topic,
-            json!({"t": "hist", "ch": Self::wire_ch(ch), "to": from, "msgs": items, "ts": now}),
+            json!({"t": "hist", "ch": Self::wire_ch(ch), "to": from, "msgs": items, "cursor_ts": since_ts, "cursor_id": since_id, "ts": now}),
         ));
     }
 
@@ -1213,6 +1234,23 @@ impl SocialPlugin {
             };
             self.push_message(&ch.name, msg);
             added += 1;
+        }
+        // 推进频道日志游标到本批/本地已有的最大 (ts, id)
+        let mut cursor_now: Option<(u64, String)> = None;
+        for m in self.messages.get(&ch.name).map(|v| v.as_slice()).unwrap_or(&[]) {
+            let mid = if m.id.is_empty() { format!("legacy-{}-{}", m.from, m.ts_ms) } else { m.id.clone() };
+            if cursor_now.as_ref().map(|(t, i)| m.ts_ms > *t || (m.ts_ms == *t && mid > *i)).unwrap_or(true) {
+                cursor_now = Some((m.ts_ms, mid));
+            }
+        }
+        if let Some((ts, id)) = cursor_now {
+            if let Some(c) = self.channels.iter_mut().find(|c| c.name == ch.name) {
+                if ts > c.cursor_ts || (ts == c.cursor_ts && id > c.cursor_id) {
+                    c.cursor_ts = ts;
+                    c.cursor_id = id;
+                    self.save_channels();
+                }
+            }
         }
         self.host.log("info", &format!("[social] 历史同步 {}：新增 {} 条（来自 {}）", ch.name, added, from));
         if added > 0 {

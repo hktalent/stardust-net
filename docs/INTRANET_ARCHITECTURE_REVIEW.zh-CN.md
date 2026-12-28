@@ -607,3 +607,11 @@ docker network create --subnet 10.10.3.0/24 vlan30
 - assist helper：`GET/POST /clipboard` 双向剪贴板（系统工具适配 macOS/Linux/Windows），查看器新增读取/发送按钮。
 - 字段扩展完成 peer/channel/session/service 覆盖。
 - 未实现：TCP/KCP/ICMP/WSS 数据承载、优质节点加密信箱与频道日志游标、WebRTC/H.264 与协助文件传输、sync 块级增量/FSEvents/inotify/冲突可视化。
+
+
+---
+
+## 10. v6 增量（2026-12-28）
+
+- 频道历史同步升级为日志游标模式：持久化 `cursor_ts/cursor_id`，增量请求/回包，避免重复传输旧消息。
+- 未实现项保持标注：优质节点加密信箱、TCP/KCP/ICMP/WSS 数据承载、assist WebRTC/H.264 与文件传输、sync 块级增量/事件 watcher/冲突可视化。
