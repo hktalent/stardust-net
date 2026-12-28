@@ -922,6 +922,11 @@ pub async fn run_daemon(
         bridge_bytes_up: AtomicU64::new(0),
         bridge_bytes_down: AtomicU64::new(0),
         bridge_conns: AtomicU64::new(0),
+        carrier_addr: std::sync::Mutex::new(None),
+        carrier_addrs: std::sync::Mutex::new(HashMap::new()),
+        mailbox_relay: std::sync::Mutex::new(crate::mailbox::MailboxStore::load(&paths.root.join("mailbox_relay.json"))),
+        mailbox_inbox: std::sync::Mutex::new(crate::mailbox::MailboxStore::load(&paths.root.join("mailbox_inbox.json"))),
+        mailbox_outgoing: std::sync::Mutex::new(Vec::new()),
     });
     // 优质节点状态（first_seen / 目录缓存 / 最新版本缓存）从 quality.json 恢复
     *shared.quality.lock().unwrap() = crate::quality::QualityState::load(&shared);
@@ -957,6 +962,16 @@ pub async fn run_daemon(
         lib_dir,
         peers_dirty: std::sync::atomic::AtomicBool::new(false),
     });
+
+    // 6b. TCP carrier 监听（tunnel 回退链路 + 地址通过 discovery hello 交换）
+    if let Some(listen) = cfg.transport.carrier_tcp_listen.clone() {
+        if let Err(e) = crate::carrier_bridge::start_carrier_listener(shared.clone(), plugin_host.clone(), &listen) {
+            crate::log_line("warn", &format!("{e}；回退到 127.0.0.1:0 临时端口"));
+            if let Err(e2) = crate::carrier_bridge::start_carrier_listener(shared.clone(), plugin_host.clone(), "127.0.0.1:0") {
+                crate::log_line("warn", &format!("TCP carrier 未启动（tunnel 将只走 QUIC）: {e2}"));
+            }
+        }
+    }
 
     // 7. effect 执行器
     {
@@ -1000,6 +1015,9 @@ pub async fn run_daemon(
     if let Err(e) = hub.join("", &release_topic).await {
         crate::log_line("warn", &format!("加入子程序发布主题失败: {e}"));
     }
+    if let Err(e) = hub.join("", crate::mailbox::MAILBOX_TOPIC).await {
+        crate::log_line("warn", &format!("加入加密信箱 Gossip 主题失败: {e}"));
+    }
 
     // 9.5 局域网多播发现（同网段零配置发现；跨网段依赖 bootstrap_peers 站点种子）
     crate::discovery::spawn_lan_discovery(shared.clone(), hub.clone(), cfg.clone());
@@ -1027,6 +1045,10 @@ pub async fn run_daemon(
                             }
                             continue;
                         }
+                        if topic == crate::mailbox::MAILBOX_TOPIC {
+                            crate::mailbox::handle_gossip(&shared, &hub, &from, &body).await;
+                            continue;
+                        }
                         if topic == crate::plugin_update::release_topic() {
                             crate::plugin_update::handle_release_gossip(&shared, &hub, &from, &body).await;
                             continue;
@@ -1040,7 +1062,9 @@ pub async fn run_daemon(
                         shared.touch_peer(&peer, None);
                         if topic == discovery {
                             let addr = shared.endpoint.addr();
-                            let _ = hub.send(&discovery, &json!({"t": "hello", "addr": addr})).await;
+                            let mut hello = json!({"t": "hello", "addr": addr});
+                if let Some(c) = shared.carrier_addr() { hello["carrier"] = json!(c); }
+                let _ = hub.send(&discovery, &hello).await;
                             if let Ok(id) = peer.parse::<iroh::EndpointId>() {
                                 hub.join_peer_everywhere(id).await;
                             }
@@ -1111,10 +1135,16 @@ pub async fn run_daemon(
                 }
                 if tick % 5 == 0 {
                     let addr = shared.endpoint.addr();
-                    let _ = hub.send(&discovery, &json!({"t": "hello", "addr": addr})).await;
+                    let mut hello = json!({"t": "hello", "addr": addr});
+                if let Some(c) = shared.carrier_addr() { hello["carrier"] = json!(c); }
+                let _ = hub.send(&discovery, &hello).await;
                     if tick % 15 == 0 {
                         hub.rejoin_all().await;
                     }
+                }
+                // 加密信箱：每 10 秒推送发件箱、拉取寄给本节点的信封
+                if tick % 10 == 0 {
+                    crate::mailbox::tick(&shared, &hub, tick % 30 == 0).await;
                 }
                 // 优质节点：周期广播自身质量公告 + 给未知 RTT 的节点测速；每 30 秒持久化目录
                 {
@@ -1245,6 +1275,12 @@ async fn handle_discovery_hello(shared: &Arc<Shared>, hub: &Arc<GossipHub>, from
         return;
     }
     shared.memory_lookup.set_endpoint_info(addr.clone());
+    if let Some(c) = body.get("carrier").and_then(Value::as_str) {
+        // 仅接受 host:port 形式，防止把任意字符串当连接地址
+        if c.len() <= 128 && c.rsplit_once(':').map(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok()).unwrap_or(false) {
+            shared.set_peer_carrier_addr(from, c);
+        }
+    }
     let is_new = shared.touch_peer(from, Some(addr_to_ticket(&addr)));
     rt.peers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
     if is_new {

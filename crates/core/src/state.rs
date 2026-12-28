@@ -69,6 +69,16 @@ pub struct Shared {
     pub bridge_bytes_down: AtomicU64,
     /// 累计建立的 P2P 应用流连接数。
     pub bridge_conns: AtomicU64,
+    /// 本节点 TCP carrier 对外通告地址（`ip:port`），启动监听后写入。
+    pub carrier_addr: Mutex<Option<String>>,
+    /// 通过 discovery hello 交换得到的对端 carrier 地址：节点 ID -> `ip:port`。
+    pub carrier_addrs: Mutex<HashMap<String, String>>,
+    /// 优质节点角色：缓存转发给其他节点的加密信箱信封（密文，无法读取内容）。
+    pub mailbox_relay: Mutex<crate::mailbox::MailboxStore>,
+    /// 本节点收件箱（密文，只有本节点私钥可解密）。
+    pub mailbox_inbox: Mutex<crate::mailbox::MailboxStore>,
+    /// 待推送/已推送待 ACK 的本节点发件箱信封。
+    pub mailbox_outgoing: Mutex<Vec<crate::mailbox::MailboxEnvelope>>,
 }
 
 impl Shared {
@@ -100,6 +110,20 @@ impl Shared {
         let mut a = [0u8; 32];
         a.copy_from_slice(&v);
         Some(a)
+    }
+
+    /// 设置本节点 carrier 通告地址。
+    pub fn set_carrier_addr(&self, addr: Option<String>) {
+        *self.carrier_addr.lock().unwrap() = addr;
+    }
+    pub fn carrier_addr(&self) -> Option<String> {
+        self.carrier_addr.lock().unwrap().clone()
+    }
+    pub fn set_peer_carrier_addr(&self, node_id: &str, addr: &str) {
+        self.carrier_addrs.lock().unwrap().insert(node_id.to_string(), addr.to_string());
+    }
+    pub fn peer_carrier_addr(&self, node_id: &str) -> Option<String> {
+        self.carrier_addrs.lock().unwrap().get(node_id).cloned()
     }
 
     pub fn peers_snapshot(&self) -> Vec<Value> {

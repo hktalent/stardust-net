@@ -271,7 +271,20 @@ pub fn start_bridge(
 }
 
 async fn bridge_one(shared: Arc<Shared>, tcp: TcpStream, peer: EndpointId, plugin: &str, proto: &str, meta: &Value) -> Result<(), String> {
-    let (conn, path_kind) = crate::transport::connect_best(&shared, &peer.to_string(), std::time::Duration::from_secs(20)).await?;
+    let peer_s = peer.to_string();
+    let (conn, path_kind) = match crate::transport::connect_best(&shared, &peer_s, std::time::Duration::from_secs(20)).await {
+        Ok(v) => v,
+        Err(e) => {
+            // 自动回退：QUIC 直连/relay 均失败时，若已通过 Gossip 地址交换得到对端 TCP carrier 地址，
+            // 改走 SDC2 身份认证 + 帧混淆的 TCP carrier 链路（tunnel 入站由 carrier_bridge 接管）。
+            if shared.peer_carrier_addr(&peer_s).is_some() {
+                crate::log_line("warn", &format!("QUIC 链路失败（{e}），自动回退 TCP carrier -> {peer_s} ({plugin}/{proto})"));
+                crate::carrier_bridge::open_carrier_tunnel(shared.clone(), tcp, &peer_s, plugin, proto, meta).await?;
+                return Ok(());
+            }
+            return Err(e);
+        }
+    };
     crate::log_line("info", &format!("P2P 链路选中 {path_kind} -> {peer} ({plugin}/{proto})"));
     let (mut send, recv) = conn.open_bi().await.map_err(|e| format!("打开双向流失败: {e}"))?;
     send.write_all(&header_bytes(plugin, proto, meta)).await.map_err(|e| format!("写流头部失败: {e}"))?;

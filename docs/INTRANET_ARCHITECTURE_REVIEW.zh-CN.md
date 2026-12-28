@@ -633,3 +633,8 @@ docker network create --subnet 10.10.3.0/24 vlan30
 - 文件大小默认上限改为磁盘空闲空间 2/3（可改百分比或固定值）。
 - 新增 carrier 原语：TCP/WSS/KCP 真实字节承载与 ICMP 小载荷；新增加密信箱加解密与本地存储；sync 接入 FSEvents/inotify；assist 增加 H.264 流。
 - 下一轮优先：carrier 接入 tunnel 自动回退、信箱 gossip 复制、WebRTC 信令/MSE 播放。
+
+## v9（2026-12-28）集成落地
+- TCP carrier（SDC2 身份握手）接入 tunnel 自动回退，并通过 discovery hello 交换 carrier 地址；WS/WSS/KCP/ICMP 仍未接入 tunnel 业务面。
+- 加密信箱接入 `stardust.mailbox.v1` Gossip 复制（优质节点缓存/ACK、收件人拉取、本地解密）。
+- assist 接入真实 WebRTC（aiortc 视频轨 + `/rtc/offer`、`/rtc/candidates`、ICE STUN/TURN 配置）与浏览器 MSE 播放器；实测 WebRTC 视频帧到达、`/h264` fMP4 可输出。

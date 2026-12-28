@@ -92,7 +92,7 @@ a{color:#8ea8ff}
 </style></head><body>
 <header><b>星尘之网 · 远程协助</b><span class="dot" id="dot"></span><span class="hint" id="state">正在连接画面…</span><span style="margin-left:auto" class="hint">左键点击 / 双击 / 右键；下方输入框发送键盘文字</span></header>
 <div id="stage"><img id="screen" alt="" draggable="false"><video id="screen-v" autoplay muted playsinline style="display:none;max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;user-select:none"></video><div id="msg">等待对方画面…</div></div>
-<div id="kb"><span class="hint">画面：</span><button onclick="useMjpeg()">MJPEG（兼容）</button><button onclick="useH264()">H.264（低带宽）</button><span class="hint" id="codec">MJPEG</span></div>
+<div id="kb"><span class="hint">画面：</span><button onclick="useMjpeg()">MJPEG（兼容）</button><button onclick="useH264()">H.264（低带宽）</button><button onclick="useMSE()">H.264·MSE</button><button onclick="useRTC()">WebRTC（低延迟）</button><span class="hint" id="codec">MJPEG</span></div>
 <div id="kb"><span class="hint">键盘输入：</span><input id="text" placeholder="输入文字后回车发送到对方系统"><button onclick="sendText()">发送</button><button onclick="sendSpecial('enter')">回车</button><button onclick="sendSpecial('esc')">Esc</button></div>
 <div id="kb" style="border-top:none"><span class="hint">剪贴板：</span><input id="clip" placeholder="读取/发送文本到对方剪贴板"><button onclick="getClip()">读取对方</button><button onclick="setClip()">发送到对方</button></div>
 <div id="kb" style="border-top:none"><span class="hint">文件传输：</span><input id="file" type="file" style="flex:0 1 260px"><button onclick="sendFile()">发送到对方</button><select id="remoteFiles" style="flex:1;min-width:80px"><option value="">对方文件（点击刷新）</option></select><button onclick="listFiles()">刷新</button><button onclick="getFile()">下载所选</button></div>
@@ -103,8 +103,56 @@ img.onload=()=>{ msg.style.display='none'; dot.classList.add('ok'); st.textConte
 img.onerror=()=>{ st.textContent='画面流重连中…'; };
 const vid=document.getElementById('screen-v'), codecEl=document.getElementById('codec');
 img.src='/stream?ts='+Date.now();
-function useH264(){ img.style.display='none'; vid.style.display=''; vid.dataset.on='1'; codecEl.textContent='H.264'; vid.src='/h264?ts='+Date.now(); vid.onloadeddata=()=>{ msg.style.display='none'; dot.classList.add('ok'); st.textContent='H.264 实时画面已连接'; }; }
-function useMjpeg(){ vid.dataset.on=''; vid.style.display='none'; img.style.display=''; codecEl.textContent='MJPEG'; img.src='/stream?ts='+Date.now(); }
+function useH264(){ stopMse(); stopRtc(); img.style.display='none'; vid.style.display=''; vid.dataset.on='1'; codecEl.textContent='H.264'; vid.src='/h264?ts='+Date.now(); vid.onloadeddata=()=>{ msg.style.display='none'; dot.classList.add('ok'); st.textContent='H.264 实时画面已连接'; }; }
+function useMjpeg(){ stopMse(); stopRtc(); vid.dataset.on=''; vid.style.display='none'; img.style.display=''; codecEl.textContent='MJPEG'; img.src='/stream?ts='+Date.now(); }
+let mseAbort=null, mseTimer=null, rtcPc=null, rtcSid=null;
+function stopMse(){ if(mseAbort){ mseAbort.abort(); mseAbort=null; } if(mseTimer){ clearTimeout(mseTimer); mseTimer=null; } }
+function stopRtc(){ if(rtcPc){ try{ rtcPc.close(); }catch(e){} rtcPc=null; } if(rtcSid){ fetch('/rtc/close',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:rtcSid})}).catch(()=>{}); rtcSid=null; } }
+// MSE 播放器：把 /h264 的 fMP4 分片送入 MediaSource，浏览器硬件解码播放（无插件）。
+function useMSE(){
+  if(!window.MediaSource){ st.textContent='当前浏览器不支持 MSE'; return; }
+  stopRtc(); stopMse(); img.style.display='none'; vid.dataset.on='1'; vid.style.display=''; codecEl.textContent='H.264·MSE';
+  const ms=new MediaSource(), url=URL.createObjectURL(ms);
+  vid.src=url; vid.muted=true; vid.play().catch(()=>{});
+  ms.addEventListener('sourceopen',()=>{
+    let sb; try{ sb=ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"'); }catch(e){ st.textContent='MSE 不支持 H.264: '+e; return; }
+    const queue=[]; let busy=false;
+    function pump(){ if(busy||!queue.length||sb.updating) return; busy=true; try{ sb.appendBuffer(queue.shift()); }catch(e){ busy=false; st.textContent='MSE 追加失败，重连中'; return; } }
+    sb.addEventListener('updateend',()=>{ busy=false; if(!sb.buffered.length || vid.currentTime < sb.buffered.end(sb.buffered.length-1)-2){ vid.currentTime=Math.max(0,sb.buffered.end(sb.buffered.length-1)-1.2); } pump(); });
+    (async function loop(){
+      mseAbort=new AbortController();
+      try{
+        const r=await fetch('/h264?ts='+Date.now(),{signal:mseAbort.signal});
+        if(!r.ok||!r.body) throw new Error('HTTP '+r.status);
+        msg.style.display='none'; dot.classList.add('ok'); st.textContent='H.264·MSE 已连接（MediaSource 分片播放）';
+        const rd=r.body.getReader();
+        while(true){ const {done,value}=await rd.read(); if(done) break; queue.push(value); if(queue.length>16) queue.shift(); pump(); }
+      }catch(e){ if(e.name!=='AbortError'){ st.textContent='MSE 流中断，3 秒后重连…'; } }
+      if(mseAbort){ mseTimer=setTimeout(()=>{ try{ms.endOfStream();}catch(e){} useMSE(); },3000); }
+    })();
+  });
+}
+// WebRTC：通过 /rtc/offer 完成 SDP 信令交换 + Trickle ICE，远端屏幕作为真实视频轨道到达 <video>。
+async function useRTC(){
+  stopMse(); stopRtc(); img.style.display='none'; vid.dataset.on='1'; vid.style.display=''; codecEl.textContent='WebRTC';
+  try{
+    const pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]}); rtcPc=pc;
+    pc.addTransceiver('video',{direction:'recvonly'});
+    pc.ontrack=e=>{ vid.srcObject=e.streams[0]||new MediaStream([e.track]); vid.play().catch(()=>{}); msg.style.display='none'; dot.classList.add('ok'); st.textContent='WebRTC 实时画面已连接（ICE 直连/中继）'; };
+    pc.onconnectionstatechange=()=>{ st.textContent='WebRTC 状态: '+pc.connectionState; if(pc.connectionState==='failed'){ st.textContent='WebRTC 失败（ICE 未打通，尝试配置 TURN）'; } };
+    const cands=[];
+    pc.onicecandidate=e=>{ if(e.candidate){ cands.push({candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex}); if(rtcSid){ fetch('/rtc/candidates',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:rtcSid,candidates:[cands[cands.length-1]]})}).catch(()=>{}); } } };
+    const offer=await pc.createOffer(); await pc.setLocalDescription(offer);
+    // 等本地 ICE 收集（最多 3 秒），随后做 SDP Offer/Answer 信令交换
+    await new Promise(res=>{ let n=0; const t=setInterval(()=>{ if(pc.iceGatheringState==='complete'||++n>30){ clearInterval(t); res(); } },100); });
+    const r=await fetch('/rtc/offer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sdp:pc.localDescription.sdp,type:pc.localDescription.type})}).then(x=>x.json());
+    if(!r.ok) throw new Error(r.error||'信令失败');
+    rtcSid=r.sid;
+    await pc.setRemoteDescription({type:r.type,sdp:r.sdp});
+    if(cands.length) await fetch('/rtc/candidates',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:r.sid,candidates:cands})}).catch(()=>{});
+    st.textContent='WebRTC 信令完成，等待 ICE 连通…';
+  }catch(e){ st.textContent='WebRTC 失败: '+(e.message||e); }
+}
 function send(ev){ return fetch('/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(ev)}).catch(()=>{}); }
 function norm(e){ const el=(vid.dataset.on==='1')?vid:img; const r=el.getBoundingClientRect(); return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}; }
 for(const el of [img,vid]){
@@ -392,9 +440,9 @@ def h264_stream(handler, max_w, fps):
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("Connection", "close")
     handler.end_headers()
-    cmd = [ff, "-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-probesize", "32", "-analyzeduration", "0", "-fflags", "nobuffer", "-i", "-",
-           "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
-           "-g", str(max(1, int(fps * 2))), "-b:v", "1200k", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", "-f", "mp4", "pipe:1"]
+    cmd = [ff, "-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-fflags", "nobuffer", "-flags", "low_delay", "-i", "-",
+           "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
+           "-g", str(max(1, int(fps * 2))), "-b:v", "1200k", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "200000", "-flush_packets", "1", "-f", "mp4", "pipe:1"]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     stop = threading.Event()
 
@@ -445,6 +493,141 @@ def h264_stream(handler, max_w, fps):
     return True
 
 
+
+# ---------------------------------------------------------------------------
+# WebRTC：信令（Offer/Answer + Trickle ICE）与真实视频轨道（aiortc）
+# ---------------------------------------------------------------------------
+try:
+    import asyncio as _asyncio
+    from aiortc import RTCPeerConnection as _RTCPeerConnection, RTCSessionDescription as _RTCSessionDescription, RTCIceCandidate as _RTCIceCandidate, VideoStreamTrack as _VideoStreamTrack, RTCConfiguration as _RTCConfiguration, RTCIceServer as _RTCIceServer
+    import av as _av
+    HAS_WEBRTC = True
+except Exception as _rtc_err:  # aiortc 是可选的：未安装时退化为仅信令/ICE 交换
+    HAS_WEBRTC = False
+    _RTC_IMPORT_ERR = repr(_rtc_err)
+
+
+def ice_servers_cfg():
+    """ICE 服务器来自环境变量 STARDUST_ASSIST_ICE_SERVERS（逗号分隔的 stun:/turn: URL）；
+    TURN 凭据来自 STARDUST_ASSIST_TURN_USER / STARDUST_ASSIST_TURN_PASS。"""
+    raw = os.environ.get("STARDUST_ASSIST_ICE_SERVERS", "stun:stun.l.google.com:19302")
+    urls = [u.strip() for u in raw.split(",") if u.strip()]
+    out = []
+    if urls and HAS_WEBRTC:
+        user = os.environ.get("STARDUST_ASSIST_TURN_USER", "")
+        pwd = os.environ.get("STARDUST_ASSIST_TURN_PASS", "")
+        try:
+            out.append(_RTCIceServer(urls=urls, username=user or None, credential=pwd or None))
+        except Exception:
+            out.append(_RTCIceServer(urls=urls))
+    return out
+
+
+if HAS_WEBRTC:
+    class ScreenTrack(_VideoStreamTrack):
+        """把抓屏帧作为 WebRTC 视频轨道：每帧 JPEG -> av.VideoFrame -> 浏览器 <video>。"""
+        kind = "video"
+
+        def __init__(self):
+            super().__init__()
+            self._stopped = threading.Event()
+            self._max_w = int(CFG.get("max_width", 0) or 0)
+            self._fps = max(1.0, min(15.0, float(CFG.get("fps", 8) or 8)))
+
+        async def recv(self):
+            if self._stopped.is_set():
+                raise Exception("track stopped")
+            t0 = time.time()
+            data, _, _ = await _asyncio.to_thread(grab_frame, self._max_w)
+            if not data:
+                await _asyncio.sleep(0.2)
+                return await self.recv()
+            try:
+                with _av.open(__import__("io").BytesIO(data)) as container:
+                    frame = next(container.decode(video=0))
+                    frame = frame.reformat(format="yuv420p")
+            except Exception:
+                await _asyncio.sleep(0.1)
+                return await self.recv()
+            delay = 1.0 / self._fps - (time.time() - t0)
+            if delay > 0:
+                await _asyncio.sleep(delay)
+            return frame
+
+        def stop(self):
+            self._stopped.set()
+
+
+class RtcSessions:
+    """管理 WebRTC PeerConnection：每个 sid 一个 PC；信令由 HTTP 端点收发，ICE 走 Trickle。"""
+
+    def __init__(self):
+        self.loop = _asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        self.lock = threading.Lock()
+        self.sessions = {}
+
+    def _run(self):
+        _asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def submit(self, coro, timeout=15):
+        fut = _asyncio.run_coroutine_threadsafe(coro, self.loop)
+        return fut.result(timeout=timeout)
+
+    async def _offer(self, sid, sdp, typ):
+        pc = self.sessions.get(sid)
+        if pc is not None:
+            await pc.close()
+        pc = _RTCPeerConnection(configuration=_RTCConfiguration(iceServers=ice_servers_cfg()))
+        self.sessions[sid] = pc
+        candidates = []
+        pc.on("icecandidate", lambda c: candidates.append(c))
+        pc.on("connectionstatechange", lambda: sys.stderr.write("[assist rtc] %s state=%s\n" % (sid, pc.connectionState)) if pc.connectionState in ("failed", "closed") else None)
+        if HAS_WEBRTC:
+            pc.addTrack(ScreenTrack())
+        await pc.setRemoteDescription(_RTCSessionDescription(sdp=sdp, type=typ or "offer"))
+        ans = await pc.createAnswer()
+        await pc.setLocalDescription(ans)
+        # 等待 ICE 候选收集（最多 3 秒），把候选直接嵌进 Answer SDP；同时保留 Trickle 端点
+        for _ in range(30):
+            if pc.iceGatheringState == "complete":
+                break
+            await _asyncio.sleep(0.1)
+        return sid, self.sessions[sid].localDescription.sdp
+
+    def offer(self, sid, sdp, typ="offer"):
+        return self.submit(self._offer(sid, sdp, typ))
+
+    async def _add_candidates(self, sid, cands):
+        pc = self.sessions.get(sid)
+        if pc is None:
+            return 0
+        n = 0
+        for c in cands or []:
+            try:
+                await pc.addIceCandidate(_RTCIceCandidate(candidate=c["candidate"], sdpMid=c.get("sdpMid"), sdpMLineIndex=c.get("sdpMLineIndex")))
+                n += 1
+            except Exception:
+                pass
+        return n
+
+    def add_candidates(self, sid, cands):
+        return self.submit(self._add_candidates(sid, cands))
+
+    async def _close(self, sid):
+        pc = self.sessions.pop(sid, None)
+        if pc is not None:
+            await pc.close()
+
+    def close(self, sid):
+        return self.submit(self._close(sid))
+
+
+_rtc = RtcSessions() if HAS_WEBRTC else None
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -467,6 +650,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path == "/rtc/status":
+            self._send(200, "application/json", json.dumps({"ok": True, "webrtc": HAS_WEBRTC, "ice_servers": os.environ.get("STARDUST_ASSIST_ICE_SERVERS", "stun:stun.l.google.com:19302"), "sessions": len(_rtc.sessions) if _rtc else 0}).encode("utf-8"))
+            return
         if path == "/clipboard":
             ok, text = get_clipboard()
             body = json.dumps({"ok": ok, "text": text if ok else "", "error": "" if ok else text}).encode("utf-8")
@@ -581,6 +767,32 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        if path in ("/rtc/offer", "/rtc/candidates", "/rtc/close"):
+            try:
+                n = int(self.headers.get("Content-Length", "0") or 0)
+                if n < 0 or n > 2 * 1024 * 1024:
+                    raise ValueError("body too large")
+                body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            except Exception as e:
+                self._send(400, "application/json", json.dumps({"ok": False, "error": str(e)}).encode())
+                return
+            if path == "/rtc/close":
+                if _rtc: _rtc.close(body.get("sid", ""))
+                self._send(200, "application/json", b'{"ok":true}')
+                return
+            if _rtc is None:
+                self._send(503, "application/json", json.dumps({"ok": False, "error": "WebRTC 媒体未启用：请安装 aiortc（pip install aiortc）", "detail": _RTC_IMPORT_ERR if 'RTC' in dir() else ''}).encode())
+                return
+            try:
+                if path == "/rtc/offer":
+                    sid, answer_sdp = _rtc.offer(body.get("sid") or ("v-" + __import__("secrets").token_hex(6)), body.get("sdp", ""), body.get("type", "offer"))
+                    self._send(200, "application/json", json.dumps({"ok": True, "sid": sid, "type": "answer", "sdp": answer_sdp}).encode("utf-8"))
+                else:
+                    added = _rtc.add_candidates(body.get("sid", ""), body.get("candidates") or [])
+                    self._send(200, "application/json", json.dumps({"ok": True, "added": added}).encode("utf-8"))
+            except Exception as e:
+                self._send(500, "application/json", json.dumps({"ok": False, "error": str(e)}).encode("utf-8"))
+            return
         if path == "/file":
             qs = {}
             if "?" in self.path:

@@ -17,6 +17,7 @@
 //! - [`util`]：时间、随机数等小工具
 
 pub mod carrier;
+pub mod carrier_bridge;
 pub mod config;
 pub mod covenant;
 pub mod discovery;

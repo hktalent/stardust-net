@@ -22,6 +22,17 @@ pub struct InitRecord {
 }
 
 impl Identity {
+    /// 由 32 字节 Ed25519 种子导出节点 ID（hex）。
+    pub fn node_id_from_seed(seed: &[u8; 32]) -> std::io::Result<[u8; 32]> {
+        let sk = SecretKey::from_bytes(seed);
+        let pk = sk.public();
+        let pub_bytes = pk.as_bytes();
+        if pub_bytes.len() != 32 { return Err(std::io::Error::other("bad public key")); }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(pub_bytes);
+        Ok(out)
+    }
+
     pub fn load_or_create(paths: &Paths) -> anyhow::Result<Identity> {
         paths.ensure()?;
         let key_path = paths.identity_key();

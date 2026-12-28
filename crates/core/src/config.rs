@@ -169,11 +169,15 @@ pub struct TransportConfig {
     /// 周期探测目标（tcp:// tls:// ws:// wss:// icmp://），用于判断网络可用协议与端口。
     #[serde(default)]
     pub probe_targets: Vec<String>,
+    /// TCP carrier 监听地址（tunnel 在 QUIC 不可用时的自动回退通道）；设为 null 可关闭。
+    #[serde(default = "default_carrier_listen")]
+    pub carrier_tcp_listen: Option<String>,
 }
+fn default_carrier_listen() -> Option<String> { Some("0.0.0.0:46500".to_string()) }
 fn default_race_timeout_ms() -> u64 { 2500 }
 fn default_slow_ms() -> u64 { 800 }
 impl Default for TransportConfig {
-    fn default() -> Self { Self { race_direct_relay: true, race_timeout_ms: default_race_timeout_ms(), slow_threshold_ms: default_slow_ms(), probe_targets: Vec::new() } }
+    fn default() -> Self { Self { race_direct_relay: true, race_timeout_ms: default_race_timeout_ms(), slow_threshold_ms: default_slow_ms(), probe_targets: Vec::new(), carrier_tcp_listen: default_carrier_listen() } }
 }
 
 /// 优质节点（Quality Node）与路由相关配置。

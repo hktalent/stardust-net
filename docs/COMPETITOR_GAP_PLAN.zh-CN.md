@@ -206,3 +206,31 @@
   4. sync 滚动校验与并发块传输/限速；
   5. tunnel IP 白名单/限速/审计。
 - 在上述完成前，文档与状态面板继续如实标注，不把“原语已存在”写成“端到端已可用”。
+
+## 12. v9 增量（2026-12-28）：三源集成落地与诚实边界
+
+### 12.1 TCP carrier 接入 tunnel 自动回退 + 地址交换（✅ 已落地并测试）
+- `carrier.rs` 新增 SDC2 节点身份握手：客户端/服务端用 Ed25519 身份经 X25519（`mailbox::pair_key`）派生会话密钥，双向挑战应答（不预分发共享秘密），随后每帧 keyed-BLAKE3 MAC + 流混淆；`TcpFrameIo::connect_node / accept_node / into_split`。
+- 核心启动时监听 `transport.carrier_tcp_listen`（默认 `0.0.0.0:46500`，失败回退 `127.0.0.1:0`）并把对外地址写入 `Shared::carrier_addr`。
+- 发现主题 `hello` 携带 `carrier` 地址；对端收到后校验 `host:port` 写入 `carrier_addrs`，实现地址交换。
+- `effects::bridge_one`：QUIC 直连/relay 均失败且已知对端 carrier 地址时，自动回退 `carrier_bridge::open_carrier_tunnel`；入站 `carrier_bridge::handle_inbound` 经 `tunnel resolve`（白名单 + 访问密钥 + 节点 ID 来自握手身份）校验后桥接到本地目标，`bridge_bytes_up/down/conns` 同步计数。
+- 测试：`carrier::tests::node_identity_tcp_carrier_roundtrip_and_tamper_reject`（正常往返 + 身份不匹配拒绝）；全量 `cargo test --workspace` 通过（core 50 项）。
+- **边界**：WS/WSS、KCP、ICMP 仍是 `carrier.rs` 原语与协议矩阵/探测可用项，**尚未**各自建立 tunnel 入站服务与回退桥接；当前生产回退路径是 TCP carrier。ICMP 仅 16 字节控制载荷，不适合作为数据面。
+
+### 12.2 加密信箱经 Gossip 自动推送到优质节点（✅ 已落地并测试）
+- `mailbox::MAILBOX_TOPIC = stardust.mailbox.v1`，核心启动加入该主题；10 秒周期 `mailbox::tick` 推送发件箱并把 `mbox_pull` 发给主题。
+- 协议：`mbox_put`（仅优质节点缓存，校验 `from == gossip 来源节点`、收件人合法、密文大小上限；每收件人 200 封配额；落盘 `mailbox_relay.json`；回 `mbox_ack` 清空发件箱）、`mbox_pull / mbox_items`（仅目标收件人接受并写入 `mailbox_inbox.json`，触发 `mailbox/received` 事件）、`decrypt_inbox` 用本机私钥解密。
+- **边界**：`mbox_items` 走主题广播，其他节点只见密文无法解密；尚未做“已读回执/过期回收/按存储水位淘汰”；本机发信入口目前为 `mailbox::queue_send` 库函数（未接控制台/CLI）。
+
+### 12.3 assist 的 WebRTC 信令、ICE 与浏览器 MSE 播放器（✅ 已落地并实测）
+- 依赖 `aiortc`（已安装 1.18.0）。helper 内置 `ScreenTrack`（抓屏 JPEG → `av.VideoFrame` → WebRTC 视频轨道）与 `RtcSessions` 异步 PeerConnection 管理。
+- 信令/ICE 端点：`POST /rtc/offer`（创建 PC、加视频轨、setRemoteDescription、createAnswer、等 ICE 收集返回 Answer SDP）、`POST /rtc/candidates`（Trickle ICE）、`POST /rtc/close`、`GET /rtc/status`；ICE 服务器由 `STARDUST_ASSIST_ICE_SERVERS`（默认 `stun:stun.l.google.com:19302`）与 `STARDUST_ASSIST_TURN_USER/PASS` 配置。
+- 查看器新增 `WebRTC` 与 `H.264·MSE`：WebRTC 走 Offer/Answer + Trickle ICE，`ontrack` 播放远端视频；MSE 用 `MediaSource('video/mp4; codecs="avc1.42E01E"')` 分片追加 `/h264` 流并自动重连。
+- 实测：Python aiortc 客户端对 `/rtc/offer` 发起 recvonly 请求，Answer 含 `m=video` 与 5 个 ICE candidate，`connectionState=connected`、`iceConnectionState=completed`，并成功收到一帧 `2880x1800 yuv420p`；`/h264` 在干净单连接下 15 秒收到约 304KB fMP4（`ftyp` 头有效）。首片延迟约数秒（抓屏约 0.55s/帧 + ffmpeg 探测），已加 `-frag_duration 200000` 缩短首片。
+- **边界**：无音频；无 H.265/硬编码器协商；无拥塞控制调优；未在真实浏览器 UI 中做点击回归（只验证了协议/媒体层）；`/h264` 首片延迟仍高于 WebRTC。
+
+### 12.4 v9 竞品对比修正
+- **Tailscale/ZeroTier**：差距从“carrier 未接入业务”缩小为“仅 TCP carrier 接入 tunnel 回退，WSS/KCP 未接入；无成熟 NAT 打洞”；仍无移动端/DNS。
+- **frp/Cloudflare Tunnel**：tunnel 现在具备 QUIC→TCP carrier 的身份认证自动回退，但仅对 tunnel 生效；仍无公网域名/证书/限速/审计。
+- **RustDesk/ToDesk**：assist 现在具备真实 WebRTC 视频（SDP/ICE/STUN/TURN 可配）与 MSE 回退，不再是“仅 MJPEG/HTTP”；仍缺音频、硬编码、多屏、权限确认与真实浏览器端回归。
+- **Signal/Matrix/SimpleX**：加密信箱已接入 Gossip 中继闭环（发送→优质节点缓存/ACK→收件人拉取→私钥解密），但缺双棘轮/多设备/群组密钥/过期回收，且发信入口未接 UI/CLI。

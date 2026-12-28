@@ -262,6 +262,33 @@ impl TunnelPlugin {
         json!({"own": self.services, "remote": remote, "bridges": self.bridges})
     }
 
+    /// 供核心 carrier 回退入站使用：校验服务名、节点白名单、访问密钥后返回本地目标地址。
+    /// 与 QUIC 入站的 `stream_in` 校验逻辑保持一致，避免绕过授权。
+    fn cmd_resolve(&self, args: &[String]) -> Result<Value, String> {
+        let mut service: Option<String> = None;
+        let mut peer = String::new();
+        let mut key = String::new();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--peer" => { i += 1; peer = args.get(i).cloned().ok_or("--peer 需要节点 ID")?; }
+                "--key" => { i += 1; key = args.get(i).cloned().ok_or("--key 需要访问密钥")?; }
+                a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
+                a => service = Some(parse_service_arg(a)),
+            }
+            i += 1;
+        }
+        let service = service.ok_or("用法: resolve <服务名> --peer <节点ID> [--key <密钥>]")?;
+        let svc = self.services.iter().find(|s| s.name == service).ok_or_else(|| format!("未知服务 {service}"))?;
+        if !svc.allow_nodes.is_empty() && !svc.allow_nodes.iter().any(|n| n == &peer) {
+            return Err(format!("节点 {peer} 不在服务 {} 的白名单中", svc.name));
+        }
+        if !svc.access_key.is_empty() && svc.access_key != key {
+            return Err(format!("服务 {} 访问密钥错误", svc.name));
+        }
+        Ok(json!({"target": svc.target, "service": svc.name, "title": svc.title, "kind": svc.kind}))
+    }
+
     fn cmd_open(&mut self, args: &[String], cx: &mut Ctx, browse: bool) -> Result<Value, String> {
         let mut service: Option<String> = None;
         let mut peer: Option<String> = None;
@@ -420,6 +447,7 @@ impl Plugin for TunnelPlugin {
             "unexpose" => self.cmd_unexpose(args, cx),
             "services" | "list" => Ok(self.cmd_services()),
             "open" => self.cmd_open(args, cx, false),
+            "resolve" => self.cmd_resolve(args),
             "browse" => self.cmd_open(args, cx, true),
             "close" => {
                 let req_id = args.first().ok_or("用法: tunnel close <req_id>")?;

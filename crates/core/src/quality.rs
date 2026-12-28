@@ -301,7 +301,7 @@ pub fn self_score(shared: &Shared, cfg: &QualityConfig, plugins: Vec<String>) ->
     (score, is_quality_with_trust(score, trust, q.uptime_s, cfg), q)
 }
 
-fn is_quality_node(shared: &Shared) -> bool {
+pub(crate) fn is_quality_node(shared: &Shared) -> bool {
     let cfg = crate::config::NodeConfig::load(&shared.paths.config());
     if !cfg.quality.enabled {
         return false;

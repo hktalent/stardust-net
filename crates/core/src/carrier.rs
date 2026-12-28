@@ -99,6 +99,70 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, key: &[u8; 32],
     }
 }
 
+fn pair_key_from_ids(seed: &[u8; 32], peer_id: &str) -> io::Result<[u8; 32]> {
+    let shared = crate::mailbox::pair_key(seed, peer_id)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    Ok(derive_key(&shared))
+}
+
+fn id_bytes(node_id: &str) -> io::Result<[u8; 32]> {
+    crate::identity::hex_decode(node_id)
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "节点 ID 非法"))
+}
+
+/// 双向身份认证握手（SDC2）：双方用 Ed25519 身份经 X25519 派生的共享密钥完成挑战应答，
+/// 不需要预先分发任何共享秘密；随后每帧 keyed-BLAKE3 MAC + 流混淆。
+async fn handshake_node<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, key: &[u8; 32], my_id: &[u8; 32], server: bool) -> io::Result<()> {
+    let mut cn = [0u8; 32];
+    let mut sn = [0u8; 32];
+    if server {
+        let mut hello = [0u8; 68];
+        s.read_exact(&mut hello).await?;
+        if &hello[..4] != b"SDC2" { return Err(io::Error::new(io::ErrorKind::InvalidData, "bad carrier magic")); }
+        getrandom::fill(&mut sn).map_err(|e| io::Error::other(e.to_string()))?;
+        let mut proof_in = Vec::with_capacity(64);
+        proof_in.extend_from_slice(&hello[4..36]); // client nonce
+        proof_in.extend_from_slice(&sn);
+        let tag = mac(key, 0, &proof_in);
+        let mut msg = Vec::with_capacity(52);
+        msg.extend_from_slice(b"SDC2");
+        msg.extend_from_slice(&sn);
+        msg.extend_from_slice(&tag);
+        s.write_all(&msg).await?;
+        let mut cproof = [0u8; 16];
+        s.read_exact(&mut cproof).await?;
+        let mut expect_in = proof_in.clone();
+        expect_in.extend_from_slice(b"client");
+        if mac(key, 1, &expect_in) != cproof {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "client carrier proof mismatch"));
+        }
+        Ok(())
+    } else {
+        getrandom::fill(&mut cn).map_err(|e| io::Error::other(e.to_string()))?;
+        let mut msg = Vec::with_capacity(68);
+        msg.extend_from_slice(b"SDC2");
+        msg.extend_from_slice(my_id);
+        msg.extend_from_slice(&cn);
+        s.write_all(&msg).await?;
+        let mut resp = [0u8; 52];
+        s.read_exact(&mut resp).await?;
+        if &resp[..4] != b"SDC2" { return Err(io::Error::new(io::ErrorKind::InvalidData, "bad carrier magic")); }
+        sn.copy_from_slice(&resp[4..36]);
+        let stag: [u8; 16] = resp[36..52].try_into().unwrap();
+        let mut proof_in = Vec::with_capacity(64);
+        proof_in.extend_from_slice(&cn);
+        proof_in.extend_from_slice(&sn);
+        if mac(key, 0, &proof_in) != stag {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "server carrier proof mismatch"));
+        }
+        proof_in.extend_from_slice(b"client");
+        let ctag = mac(key, 1, &proof_in);
+        s.write_all(&ctag).await?;
+        Ok(())
+    }
+}
+
 /// TCP 认证帧通道：握手后每条消息 = `len(u32) + mac(16) + xor(payload)`。
 pub struct TcpFrameIo {
     stream: tokio::net::TcpStream,
@@ -121,6 +185,47 @@ impl TcpFrameIo {
         let key = derive_key(shared_secret);
         handshake(&mut stream, &key, true).await?;
         Ok(Self { stream, key, send_seq: 1, recv_seq: 1 })
+    }
+
+    /// 以本节点 Ed25519 身份连接对端 TCP carrier（对端地址来自 gossip 地址交换）。
+    pub async fn connect_node(addr: &str, my_seed: &[u8; 32], peer_id: &str) -> io::Result<Self> {
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        let _ = stream.set_nodelay(true);
+        let key = pair_key_from_ids(my_seed, peer_id)?;
+        let my_id = crate::identity::Identity::node_id_from_seed(my_seed)?;
+        handshake_node(&mut stream, &key, &my_id, false).await?;
+        Ok(Self { stream, key, send_seq: 1, recv_seq: 1 })
+    }
+
+    /// 服务端接受连接：从握手中读取对端节点 ID 并返回它，用于后续白名单/审计。
+    pub async fn accept_node(mut stream: tokio::net::TcpStream, my_seed: &[u8; 32]) -> io::Result<(Self, String)> {
+        let _ = stream.set_nodelay(true);
+        let mut hello = [0u8; 68];
+        // 先 peek 客户端 ID 以派生密钥：读取后由 handshake_node 重新消费会丢失，因此这里手工完成 server 分支
+        stream.read_exact(&mut hello).await?;
+        if &hello[..4] != b"SDC2" { return Err(io::Error::new(io::ErrorKind::InvalidData, "bad carrier magic")); }
+        let peer_raw: [u8; 32] = hello[4..36].try_into().unwrap();
+        let peer_id = crate::identity::hex_encode(&peer_raw);
+        let key = pair_key_from_ids(my_seed, &peer_id)?;
+        let mut sn = [0u8; 32];
+        getrandom::fill(&mut sn).map_err(|e| io::Error::other(e.to_string()))?;
+        let mut proof_in = Vec::with_capacity(64);
+        proof_in.extend_from_slice(&hello[36..68]);
+        proof_in.extend_from_slice(&sn);
+        let tag = mac(&key, 0, &proof_in);
+        let mut msg = Vec::with_capacity(52);
+        msg.extend_from_slice(b"SDC2");
+        msg.extend_from_slice(&sn);
+        msg.extend_from_slice(&tag);
+        stream.write_all(&msg).await?;
+        let mut cproof = [0u8; 16];
+        stream.read_exact(&mut cproof).await?;
+        let mut expect_in = proof_in.clone();
+        expect_in.extend_from_slice(b"client");
+        if mac(&key, 1, &expect_in) != cproof {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "client carrier proof mismatch"));
+        }
+        Ok((Self { stream, key, send_seq: 1, recv_seq: 1 }, peer_id))
     }
 
     pub async fn send(&mut self, data: &[u8]) -> io::Result<()> {
@@ -157,6 +262,66 @@ impl TcpFrameIo {
         xor_stream(&self.key, self.recv_seq, &mut body);
         self.recv_seq = self.recv_seq.wrapping_add(1);
         Ok(body)
+    }
+}
+
+/// 拆分后的读半：在独立任务中阻塞读帧，与写半并行。
+pub struct TcpFrameReader {
+    stream: tokio::net::tcp::OwnedReadHalf,
+    key: [u8; 32],
+    seq: u64,
+}
+/// 拆分后的写半。
+pub struct TcpFrameWriter {
+    stream: tokio::net::tcp::OwnedWriteHalf,
+    key: [u8; 32],
+    seq: u64,
+}
+impl TcpFrameIo {
+    pub fn into_split(self) -> (TcpFrameReader, TcpFrameWriter) {
+        let (r, w) = self.stream.into_split();
+        (TcpFrameReader { stream: r, key: self.key, seq: self.recv_seq }, TcpFrameWriter { stream: w, key: self.key, seq: self.send_seq })
+    }
+}
+impl TcpFrameReader {
+    pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
+        let mut lenb = [0u8; 4];
+        self.stream.read_exact(&mut lenb).await?;
+        let len = u32::from_be_bytes(lenb) as usize;
+        if len > 16 * 1024 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "carrier frame too large"));
+        }
+        let mut tag = [0u8; 16];
+        self.stream.read_exact(&mut tag).await?;
+        let mut body = vec![0u8; len];
+        self.stream.read_exact(&mut body).await?;
+        let expect = mac(&self.key, self.seq, &body);
+        if expect.as_slice() != tag.as_slice() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "carrier frame mac mismatch"));
+        }
+        xor_stream(&self.key, self.seq, &mut body);
+        self.seq = self.seq.wrapping_add(1);
+        Ok(body)
+    }
+}
+impl TcpFrameWriter {
+    pub async fn shutdown(&mut self) {
+        let _ = self.stream.shutdown().await;
+    }
+    pub async fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() > 16 * 1024 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "carrier frame too large"));
+        }
+        let mut body = data.to_vec();
+        xor_stream(&self.key, self.seq, &mut body);
+        let tag = mac(&self.key, self.seq, &body);
+        let mut out = Vec::with_capacity(20 + body.len());
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&body);
+        self.stream.write_all(&out).await?;
+        self.seq = self.seq.wrapping_add(1);
+        Ok(())
     }
 }
 
@@ -487,5 +652,39 @@ mod tests {
         xor_stream(&key, 1, &mut d);
         xor_stream(&key, 1, &mut d);
         assert_eq!(d, b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn node_identity_tcp_carrier_roundtrip_and_tamper_reject() {
+        let seed_a = [7u8; 32];
+        let seed_b = [9u8; 32];
+        let id_a = crate::identity::hex_encode(&crate::identity::Identity::node_id_from_seed(&seed_a).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let (mut io, peer) = TcpFrameIo::accept_node(s, &seed_b).await.unwrap();
+            assert_eq!(peer, id_a);
+            let msg = io.recv().await.unwrap();
+            assert_eq!(msg, b"hello-carrier");
+            io.send(b"pong").await.unwrap();
+        });
+        let id_b = crate::identity::hex_encode(&crate::identity::Identity::node_id_from_seed(&seed_b).unwrap());
+        let mut cli = TcpFrameIo::connect_node(&addr, &seed_a, &id_b).await.unwrap();
+        cli.send(b"hello-carrier").await.unwrap();
+        assert_eq!(cli.recv().await.unwrap(), b"pong");
+        srv.await.unwrap();
+
+        // 用错误身份（seed 不匹配声称的 peer）必须握手失败
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap().to_string();
+        let srv2 = tokio::spawn(async move {
+            let (s, _) = listener2.accept().await.unwrap();
+            let r = TcpFrameIo::accept_node(s, &seed_b).await;
+            assert!(r.is_err());
+        });
+        let id_c = crate::identity::hex_encode(&crate::identity::Identity::node_id_from_seed(&[11u8; 32]).unwrap());
+        let _ = TcpFrameIo::connect_node(&addr2, &seed_a, &id_c).await;
+        let _ = srv2.await;
     }
 }

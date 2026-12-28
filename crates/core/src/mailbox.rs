@@ -54,6 +54,13 @@ fn x25519_shared(their_pub: &[u8; 32], my_priv_seed: &[u8; 32]) -> [u8; 32] {
     shared.to_bytes()
 }
 
+/// 两节点之间的 X25519 共享密钥（用于 carrier 双向身份认证，无需公开秘密）。
+/// 只有持有对应 Ed25519 私钥的节点才能得到同一密钥。
+pub fn pair_key(my_seed: &[u8; 32], peer_node_id: &str) -> Result<[u8; 32], String> {
+    let peer_pub = node_id_to_x25519(peer_node_id)?;
+    Ok(x25519_shared(&peer_pub, my_seed))
+}
+
 fn derive_aead_key(shared: &[u8; 32], epk: &[u8; 32], to_id: &str) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"stardust-mailbox-v1");
@@ -187,4 +194,130 @@ mod tests {
         assert_eq!(store.take_for(&b_id, 2).len(), 2);
         assert_eq!(store.envelopes.len(), 1);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Gossip 复制：加密信箱自动推送到优质节点
+// ---------------------------------------------------------------------------
+
+use crate::gossip_hub::GossipHub;
+use crate::state::Shared;
+use crate::util::now_ms;
+use std::sync::Arc;
+
+/// 加密信箱 Gossip 主题。信封本身是 X25519+AES-256-GCM 密文，中继节点只能存储/转发。
+pub const MAILBOX_TOPIC: &str = "stardust.mailbox.v1";
+const RELAY_QUOTA_PER_RECIPIENT: usize = 200;
+const INBOX_QUOTA: usize = 1000;
+
+/// 本节点发送一封加密信箱消息：加密后进入发件箱，由 `tick` 通过 Gossip 自动推送给优质节点。
+pub fn queue_send(shared: &Shared, to: &str, text: &str) -> Result<MailboxEnvelope, String> {
+    let seed = shared.identity.secret.to_bytes();
+    let env = seal_envelope(&seed, &shared.node_id(), to, text.as_bytes(), now_ms())?;
+    shared.mailbox_outgoing.lock().unwrap().push(env.clone());
+    Ok(env)
+}
+
+fn valid_node_id(s: &str) -> bool {
+    crate::identity::hex_decode(s).map(|b| b.len() == 32).unwrap_or(false)
+}
+
+/// 每 10 秒调用：把发件箱推送到 Gossip 主题（优质节点会缓存并 ACK），同时拉取寄给自己的信封。
+pub async fn tick(shared: &Arc<Shared>, hub: &GossipHub, send_pull: bool) {
+    let pending: Vec<MailboxEnvelope> = shared.mailbox_outgoing.lock().unwrap().clone();
+    if !pending.is_empty() {
+        let batch: Vec<MailboxEnvelope> = pending.into_iter().take(20).collect();
+        let _ = hub.send(MAILBOX_TOPIC, &serde_json::json!({"t": "mbox_put", "envelopes": batch})).await;
+    }
+    if send_pull {
+        let _ = hub.send(MAILBOX_TOPIC, &serde_json::json!({"t": "mbox_pull", "to": shared.node_id()})).await;
+    }
+}
+
+/// 处理 `MAILBOX_TOPIC` 上的 Gossip 消息。
+/// 角色：
+/// - 优质节点：`mbox_put` 验明发送者与 `from` 一致后缓存密文并 ACK；`mbox_pull` 返回目标收件人的密文。
+/// - 任意节点：`mbox_items` 只接受 `to == 本节点 ID` 的信封并写入本机收件箱；`mbox_ack` 清理发件箱。
+pub async fn handle_gossip(shared: &Arc<Shared>, hub: &GossipHub, from: &str, body: &serde_json::Value) {
+    let t = body.get("t").and_then(serde_json::Value::as_str).unwrap_or("");
+    match t {
+        "mbox_put" => {
+            if !crate::quality::is_quality_node(shared) { return; }
+            let Some(arr) = body.get("envelopes").and_then(serde_json::Value::as_array) else { return };
+            let mut accepted = Vec::new();
+            {
+                let mut relay = shared.mailbox_relay.lock().unwrap();
+                for v in arr.iter().take(20) {
+                    let Ok(env) = serde_json::from_value::<MailboxEnvelope>(v.clone()) else { continue };
+                    if env.from != from || !valid_node_id(&env.to) || env.id.is_empty() || env.ct.len() > 256 * 1024 {
+                        continue;
+                    }
+                    accepted.push(env.id.clone());
+                    relay.put(env, RELAY_QUOTA_PER_RECIPIENT);
+                }
+                if !accepted.is_empty() {
+                    relay.save(&shared.paths.root.join("mailbox_relay.json"));
+                }
+            }
+            if !accepted.is_empty() {
+                let _ = hub.send(MAILBOX_TOPIC, &serde_json::json!({"t": "mbox_ack", "to": from, "ids": accepted})).await;
+            }
+        }
+        "mbox_pull" => {
+            if !crate::quality::is_quality_node(shared) { return; }
+            let to = body.get("to").and_then(serde_json::Value::as_str).unwrap_or("");
+            if !valid_node_id(to) { return; }
+            let items: Vec<MailboxEnvelope> = {
+                let relay = shared.mailbox_relay.lock().unwrap();
+                relay.envelopes.iter().filter(|e| e.to == to).take(50).cloned().collect()
+            };
+            if !items.is_empty() {
+                let _ = hub.send(MAILBOX_TOPIC, &serde_json::json!({"t": "mbox_items", "to": to, "envelopes": items})).await;
+            }
+        }
+        "mbox_items" => {
+            let to = body.get("to").and_then(serde_json::Value::as_str).unwrap_or("");
+            if to != shared.node_id() { return; }
+            let Some(arr) = body.get("envelopes").and_then(serde_json::Value::as_array) else { return };
+            let mut got = 0usize;
+            {
+                let mut inbox = shared.mailbox_inbox.lock().unwrap();
+                for v in arr {
+                    let Ok(env) = serde_json::from_value::<MailboxEnvelope>(v.clone()) else { continue };
+                    // 只接受寄给本节点的信封；是否伪造由 AEAD 解密失败兜底
+                    if env.to != to || !valid_node_id(&env.from) { continue; }
+                    let before = inbox.envelopes.len();
+                    inbox.put(env, INBOX_QUOTA);
+                    if inbox.envelopes.len() != before { got += 1; }
+                }
+                if got > 0 {
+                    inbox.save(&shared.paths.root.join("mailbox_inbox.json"));
+                }
+            }
+            if got > 0 {
+                crate::log_line("info", &format!("[mailbox] 通过优质节点中继收到 {got} 封加密信箱信封（待本机私钥解密）"));
+                let _ = shared.events_tx.send(("mailbox/received".to_string(), serde_json::json!({"count": got})));
+            }
+        }
+        "mbox_ack" => {
+            let to = body.get("to").and_then(serde_json::Value::as_str).unwrap_or("");
+            if to != shared.node_id() { return; }
+            let Some(ids) = body.get("ids").and_then(serde_json::Value::as_array) else { return };
+            let set: std::collections::HashSet<&str> = ids.iter().filter_map(|v| v.as_str()).collect();
+            shared.mailbox_outgoing.lock().unwrap().retain(|e| !set.contains(e.id.as_str()));
+        }
+        _ => {}
+    }
+}
+
+/// 读取并解密本节点收件箱全部信封。
+pub fn decrypt_inbox(shared: &Shared) -> Vec<(String, String)> {
+    let seed = shared.identity.secret.to_bytes();
+    let id = shared.node_id();
+    let inbox = shared.mailbox_inbox.lock().unwrap();
+    inbox
+        .envelopes
+        .iter()
+        .filter_map(|env| open_envelope(&seed, &id, env).ok().map(|p| (env.from.clone(), String::from_utf8_lossy(&p).to_string())))
+        .collect()
 }
