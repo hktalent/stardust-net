@@ -221,6 +221,7 @@ pub fn doctor_view(shared: &Arc<Shared>, cfg: &NodeConfig) -> Value {
         "bootstrap_peers": cfg.bootstrap_peers.len(),
         "known_peers": peers.len(),
         "online_peers": online,
+        "transport": shared.transport.view(),
         "peers": peers,
         "advice": advice,
     })

@@ -258,6 +258,7 @@ impl RuntimeHandle {
                     "relay_url": NodeConfig::load(&self.shared.paths.config()).relay_url,
                     "site_seed": NodeConfig::load(&self.shared.paths.config()).site_seed,
                     "lan_discovery": NodeConfig::load(&self.shared.paths.config()).lan_discovery,
+                    "transport": self.shared.transport.view(),
                     "ticket": iroh_tickets::endpoint::EndpointTicket::new(self.shared.endpoint.addr()).to_string(),
                     "addr": self.shared.endpoint.addr(),
                     "peers_total": peers.len(),
@@ -535,6 +536,23 @@ impl RuntimeHandle {
                         .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
                         .filter(|s| !s.is_empty())
                         .collect();
+                }
+                if let Some(t) = req.get("transport").and_then(Value::as_object) {
+                    if let Some(b) = t.get("race_direct_relay").and_then(Value::as_bool) {
+                        cfg.transport.race_direct_relay = b;
+                    }
+                    if let Some(n) = t.get("race_timeout_ms").and_then(Value::as_u64) {
+                        if !(300..=30000).contains(&n) {
+                            return json!({"ok": false, "error": "transport.race_timeout_ms 需在 300~30000 之间"});
+                        }
+                        cfg.transport.race_timeout_ms = n;
+                    }
+                    if let Some(n) = t.get("slow_threshold_ms").and_then(Value::as_u64) {
+                        if !(50..=10000).contains(&n) {
+                            return json!({"ok": false, "error": "transport.slow_threshold_ms 需在 50~10000 之间"});
+                        }
+                        cfg.transport.slow_threshold_ms = n;
+                    }
                 }
                 if let Some(s) = req.get("alpn_prefix").and_then(Value::as_str) {
                     let s = s.trim();
@@ -870,6 +888,7 @@ pub async fn run_daemon(
         lan_sent: AtomicU64::new(0),
         lan_recv: AtomicU64::new(0),
         lan_error: std::sync::Mutex::new(None),
+        transport: crate::transport::TransportState::default(),
     });
     // 优质节点状态（first_seen / 目录缓存 / 最新版本缓存）从 quality.json 恢复
     *shared.quality.lock().unwrap() = crate::quality::QualityState::load(&shared);

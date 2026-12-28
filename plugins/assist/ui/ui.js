@@ -144,3 +144,16 @@ SD.core.contextMenu.register((ctx) => {
   const label = who ? t('assist.menuTo', {who}) : t('assist.menu');
   return [{ id: 'assist.invite', icon: '🤝', label, action: (c) => window.assistOpenInvite(c || ctx) }];
 });
+/* 字段扩展：节点 ID / 节点票据默认隐藏，由本子模块提供点击复制与悬停使用说明（其它子模块也可对同字段追加自己的扩展） */
+if(SD.core && SD.core.fields && SD.core.fields.register){
+  SD.core.fields.register('node_id', {
+    icon: '⧉', label: '',
+    hint: '复制本机节点 ID（远程协助邀请/会话排查时使用）。提示：通常直接复制节点票据更可靠；添加对等节点、发起协助时粘贴到对应输入框。',
+    copied: '节点 ID 已复制',
+  });
+  SD.core.fields.register('node_ticket', {
+    icon: '⧉', label: '',
+    hint: '复制本机节点票据（endpoint 地址，含节点 ID 与直连/打洞地址）。发给对方后，对方在「仪表盘 → 添加对等节点」粘贴；或在自己发起远程协助时作为引导票据使用。',
+    copied: '节点票据已复制',
+  });
+}

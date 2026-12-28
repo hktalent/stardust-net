@@ -62,6 +62,8 @@ pub struct Shared {
     pub lan_sent: AtomicU64,
     pub lan_recv: AtomicU64,
     pub lan_error: Mutex<Option<String>>,
+    /// 可扩展传输选路统计（quic_direct / quic_relay / 预留 tcp/kcp/icmp）。
+    pub transport: crate::transport::TransportState,
 }
 
 impl Shared {

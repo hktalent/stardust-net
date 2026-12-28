@@ -265,11 +265,8 @@ pub fn start_bridge(
 }
 
 async fn bridge_one(shared: Arc<Shared>, tcp: TcpStream, peer: EndpointId, plugin: &str, proto: &str, meta: &Value) -> Result<(), String> {
-    let addr: EndpointAddr = shared.peer_addr(&peer.to_string()).unwrap_or_else(|| EndpointAddr::from(peer));
-    let conn = tokio::time::timeout(std::time::Duration::from_secs(20), shared.endpoint.connect(addr, shared.app_alpn()))
-        .await
-        .map_err(|_| "连接对端超时".to_string())?
-        .map_err(|e| format!("连接对端失败: {e}"))?;
+    let (conn, path_kind) = crate::transport::connect_best(&shared, &peer.to_string(), std::time::Duration::from_secs(20)).await?;
+    crate::log_line("info", &format!("P2P 链路选中 {path_kind} -> {peer} ({plugin}/{proto})"));
     let (mut send, recv) = conn.open_bi().await.map_err(|e| format!("打开双向流失败: {e}"))?;
     send.write_all(&header_bytes(plugin, proto, meta)).await.map_err(|e| format!("写流头部失败: {e}"))?;
     pipe_tcp_to_quic(tcp, send, recv).await;

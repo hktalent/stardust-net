@@ -576,3 +576,13 @@ docker network create --subnet 10.10.3.0/24 vlan30
 | 移动端 | ❌ 未做 | 第二阶段 |
 
 **下一轮优先顺序**：① 插件独立进程沙箱与崩溃隔离；② 自托管 relay 与站点种子存储转发（信箱）；③ sync 块级增量 + 事件 watcher；④ assist 切 WebRTC/H.264 编码；⑤ 传输协议抽象与 TCP/KCP 回退；⑥ mDNS/DNS-SD 与跨 VLAN 发现。
+
+
+---
+
+## 7. v3 增量（2026-12-28）
+
+- 新增可扩展传输选路层 `crates/core/src/transport.rs`：`quic_direct` 与 `quic_relay` 并发竞速取最先成功，记录 RTT/失败统计；`tcp/kcp/icmp` 作为明确未实现的预留协议位，不伪造可用性。`bridge_one` 已接入。
+- `config.json.transport`：`race_direct_relay`、`race_timeout_ms`、`slow_threshold_ms`；`net doctor` 与 `status` 输出协议矩阵与路径统计。
+- 仪表盘默认隐藏节点 ID 与节点票据；新增 `SD.core.fields.register` 多提供者字段扩展注册表，assist 已为这两个字段注册复制与悬停使用说明，多个子模块可对同一字段扩展且卸载自动清理。
+- 详细竞品差距与 10 轮迭代见 `docs/COMPETITOR_GAP_PLAN.zh-CN.md` 与 `docs/ITERATION_LOG_v3.zh-CN.md`。

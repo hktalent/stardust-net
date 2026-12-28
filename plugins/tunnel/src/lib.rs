@@ -549,6 +549,16 @@ mod tests {
     }
 
     #[test]
+    fn service_backward_compatible_without_access_key() {
+        let old = r#"{"name":"svc.123","title":"t","kind":"web","target":"127.0.0.1:80","private":false,"created_ms":1}"#;
+        let svc: Service = serde_json::from_str(old).unwrap();
+        assert!(svc.access_key.is_empty());
+        let announced = r#"{"name":"svc.123","title":"t","kind":"web","node_id":"n","ts_ms":1}"#;
+        let r: RemoteService = serde_json::from_str(announced).unwrap();
+        assert!(!r.auth);
+    }
+
+    #[test]
     fn digits_in_range() {
         for h in ["ffffffff", "00000000", "abcdef12", "zz"] {
             let d: u32 = random_digits(h).parse().unwrap();

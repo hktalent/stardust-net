@@ -170,7 +170,7 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       <!-- ============ Dashboard ============ -->
       <section class="view active" id="view-dash">
         <div class="grid g4" style="margin-bottom:16px">
-          <div class="card metric"><div class="k" data-i="dash.nodeId">节点 ID</div><div class="v mono" id="m-node" style="font-size:12px;font-weight:500;margin-top:6px">–</div></div>
+          <div class="card metric"><div class="k" data-i="dash.nodeId">节点 ID</div><div class="field-actions" data-field="node_id" id="m-node"></div></div>
           <div class="card metric"><div class="k" data-i="dash.peersMetric">在线节点 / 已知</div><div class="v" id="m-peers">–</div></div>
           <div class="card metric"><div class="k" data-i="dash.loaded">已加载子模块</div><div class="v" id="m-plugins">–</div></div>
           <div class="card metric"><div class="k" data-i="dash.streams">转发监听 / 应用流</div><div class="v" id="m-streams">–</div></div>
@@ -179,13 +179,8 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
         <div class="card" style="margin-bottom:16px">
           <h3><span data-i="dash.ticket">节点票据</span> <span class="sub" data-i="dash.ticketSub">把这串票据发给对方，或让对方在「添加对等节点」中粘贴</span></h3>
           <div class="row">
-            <div class="mono" id="node-ticket" style="flex:1;color:#bfc8de">–</div>
-            <button class="sm" id="btn-copy-ticket" onclick="copyText(state.status&&state.status.ticket, t('toast.ticketCopied'))">复制</button>
-          </div>
-          <div class="hint" style="margin-top:10px;line-height:1.8">
-            <div data-i="dash.ticketHelp1">这是什么：本机在当前网络中的「联系地址」，形如 endpoint…（包含节点 ID 与可直连/打洞地址）。对等节点之间靠它建立首次连接。</div>
-            <div data-i="dash.ticketHelp2">从哪获得：① 就是本卡片，点右侧「复制」发给对方；② 或在本机终端执行 stardust status，复制输出中的「节点票据」一行（脚本可用 stardust status --json 取 ticket 字段）。</div>
-            <div data-i="dash.ticketHelp3">属于哪个模块：这是主程序 core 自带功能（当前菜单：仪表盘 → 节点票据），不需要加载 social / tunnel / sync / dedup / rcm / mplay 等任何子模块；子模块互通后会自动复用这条 P2P 连接。</div>
+            <div class="field-actions" data-field="node_ticket" id="node-ticket"></div>
+            <span class="hint" data-i="dash.ticketHiddenHint" style="margin-left:8px">节点票据默认隐藏；加载并注册了复制扩展的子模块后会在此显示图标与使用说明。</span>
           </div>
         </div>
 
@@ -202,7 +197,7 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
               <button class="primary" id="btn-add-peer" onclick="addPeer()">添加对等节点</button>
             </div>
             <div class="hint" style="margin-bottom:10px;line-height:1.8">
-              <div data-i="dash.peerHelp1">从哪获得对方的票据（主程序 core 功能，无需加载任何子模块）：让对方在自己电脑打开「星尘之网」→ 左侧菜单「仪表盘」→「节点票据」卡片 → 点「复制」，把整串 endpoint… 发给您；或让对方在终端执行 stardust status，复制「节点票据」一行（脚本可用 stardust status --json 取 ticket）。</div>
+              <div data-i="dash.peerHelp1">从哪获得对方的票据（主程序 core 功能，无需加载任何子模块）：让对方在自己电脑打开「星尘之网」→ 左侧菜单「仪表盘」→「节点票据」卡片 → 点已加载子模块（如远程协助）提供的复制图标（悬停可看说明），把整串 endpoint… 发给您；或让对方在终端执行 stardust status，复制「节点票据」一行（脚本可用 stardust status --json 取 ticket）。</div>
               <div data-i="dash.peerHelp2">怎么添加：把对方票据粘贴到上面的输入框 → 点「添加对等节点」；双方都启动时通过 gossip 发现主题互相认识，列表会显示在线状态。也可以让对方把您的票据（上方本机票据卡片）添加为对等节点，双方互加更稳妥。</div>
               <div data-i="dash.peerHelp3">命令行等价方式：添加 stardust peer add "&lt;对方票据&gt;"；查看 stardust peer list。仅当本机启用公共 relay / 地址发现时才能只填节点 ID；局域网直连或 --no-relay 场景请务必使用完整票据。</div>
               <div data-i="dash.peerHelp4">互认后自动复用：高匿名社交（social）、本地服务转发（tunnel）、工作成果同步（sync）、重复文件清理（dedup）、子模块按需获取（rcm/mplay 等）以及主程序/子模块升级，都会复用这份对等节点连接，无需在各子模块里重复添加。</div>
@@ -388,6 +383,7 @@ const I18N = {
   "top.none": "无",
   "btn.refresh": "刷新",
   "btn.copy": "复制",
+  "dash.ticketHiddenHint": "节点票据默认隐藏；加载并注册了复制扩展的子模块后会在此显示图标与使用说明。",
   "dash.nodeId": "节点 ID",
   "dash.peersMetric": "在线节点 / 已知",
   "dash.loaded": "已加载子模块",
@@ -402,7 +398,7 @@ const I18N = {
   "dash.peers": "对等节点",
   "dash.peersSub": "添加票据后经 gossip 发现主题互相认识",
   "dash.peerPh": "粘贴对方的完整节点票据（以 endpoint… 开头）或节点 ID",
-  "dash.peerHelp1": "从哪获得对方的票据（主程序 core 功能，无需加载任何子模块）：让对方在自己电脑打开「星尘之网」→ 左侧菜单「仪表盘」→「节点票据」卡片 → 点「复制」，把整串 endpoint… 发给您；或让对方在终端执行 stardust status，复制「节点票据」一行（脚本可用 stardust status --json 取 ticket）。",
+  "dash.peerHelp1": "从哪获得对方的票据（主程序 core 功能，无需加载任何子模块）：让对方在自己电脑打开「星尘之网」→ 左侧菜单「仪表盘」→「节点票据」卡片 → 点已加载子模块（如远程协助）提供的复制图标（悬停可看说明），把整串 endpoint… 发给您；或让对方在终端执行 stardust status，复制「节点票据」一行（脚本可用 stardust status --json 取 ticket）。",
   "dash.peerHelp2": "怎么添加：把对方票据粘贴到上面的输入框 → 点「添加对等节点」；双方都启动时通过 gossip 发现主题互相认识，列表会显示在线状态。也可以让对方把您的票据（上方本机票据卡片）添加为对等节点，双方互加更稳妥。",
   "dash.peerHelp3": "命令行等价方式：添加 stardust peer add \"<对方票据>\"；查看 stardust peer list。仅当本机启用公共 relay / 地址发现时才能只填节点 ID；局域网直连或 --no-relay 场景请务必使用完整票据。",
   "dash.peerHelp4": "互认后自动复用：高匿名社交（social）、本地服务转发（tunnel）、工作成果同步（sync）、重复文件清理（dedup）、子模块按需获取（rcm/mplay 等）以及主程序/子模块升级，都会复用这份对等节点连接，无需在各子模块里重复添加。",
@@ -607,6 +603,7 @@ const I18N = {
   "top.none": "none",
   "btn.refresh": "Refresh",
   "btn.copy": "Copy",
+  "dash.ticketHiddenHint": "Node ticket is hidden by default; copy icons and tooltips appear here when a module registers field extensions.",
   "dash.nodeId": "Node ID",
   "dash.peersMetric": "Online / known peers",
   "dash.loaded": "Loaded submodules",
@@ -813,7 +810,7 @@ function detectLang(){
 }
 /* 壳状态：只保留主程序自己的数据；各子模块的状态存放在 state[<plugin>]（加载时创建、卸载时删除） */
 const state = { lang: detectLang(), status:null, plugins:[], peers:[], view:'dash', prevView:null,
-  policy:null, config:null, events:[], syncLog:[], pluginUi:{}, pluginUiOrder:[] };
+  policy:null, config:null, events:[], syncLog:[], pluginUi:{}, pluginUiOrder:[], fieldActions:[] };
 /* 子模块自带的多语言文案，加载时合并、卸载时移除 */
 const PLUGIN_I18N = { zh:{}, en:{} };
 
@@ -841,7 +838,6 @@ function applyI18n(){
   const lb = $('lang-btn'); if (lb) { lb.textContent = state.lang === 'zh' ? 'EN' : '中文'; lb.title = t('lang.switch'); }
   $('page-title').textContent = viewTitle(state.view);
   $('btn-refresh').textContent = t('btn.refresh');
-  $('btn-copy-ticket').textContent = t('btn.copy');
   $('btn-add-peer').textContent = t('dash.addPeer');
   const tr = $('tr-reason'); if (tr && (tr.value === '人工调整' || tr.value === 'Manual adjustment' || !tr.value)) tr.value = t('reason.default');
   if (!state.status) $('side-state').textContent = t('side.checking');
@@ -895,6 +891,47 @@ async function copyText(text, okMsg){
   catch(e){ toast(t('toast.copyFail')+': '+e.message,'err'); }
 }
 window.copyText = copyText;
+
+/* ---------------- 字段扩展注册表（拷贝/使用说明，可由多个子模块对同一字段扩展） ----------------
+ * 内核不直接展示节点 ID / 节点票据；子模块通过 SD.core.fields.register(field, def) 注册后，
+ * 对应字段位置才渲染图标按钮，鼠标悬停 title 显示使用说明，点击执行复制或自定义动作。
+ * 同一字段允许多个模块注册，互不冲突；卸载模块时其注册项自动移除。 */
+const FIELD_ACTION_PROVIDERS = [];
+function registerFieldAction(owner, field, def){
+  if(!field || !def || typeof def !== 'object') return ()=>{};
+  const p = {owner, field, def};
+  FIELD_ACTION_PROVIDERS.push(p);
+  renderFieldActions();
+  return ()=>{ const i = FIELD_ACTION_PROVIDERS.indexOf(p); if(i >= 0) FIELD_ACTION_PROVIDERS.splice(i, 1); renderFieldActions(); };
+}
+function fieldValue(field){
+  const s = state.status || {};
+  if(field === 'node_id') return s.node_id || '';
+  if(field === 'node_ticket' || field === 'ticket') return s.ticket || '';
+  return s[field] || '';
+}
+function renderFieldActions(){
+  document.querySelectorAll('.field-actions[data-field]').forEach(box => {
+    const field = box.dataset.field;
+    const list = FIELD_ACTION_PROVIDERS.filter(p => p.field === field);
+    if(!list.length){ box.innerHTML = ''; return; }
+    box.innerHTML = list.map((p, i) => {
+      const d = p.def;
+      const tip = (d.hint || d.label || '') + (d.ownerLabel ? ' · ' + d.ownerLabel : '');
+      return `<button type="button" class="field-action" data-fa="${i}" title="${esc(tip)}" aria-label="${esc(d.label || d.hint || '')}">${esc(d.icon || '⧉')}${d.label ? `<span>${esc(d.label)}</span>` : ''}</button>`;
+    }).join('');
+    box.querySelectorAll('[data-fa]').forEach(btn => btn.addEventListener('click', async ev => {
+      ev.preventDefault(); ev.stopPropagation();
+      const p = list[Number(btn.dataset.fa)];
+      try{
+        const val = fieldValue(field);
+        if(typeof p.def.action === 'function') await p.def.action(val, state.status || {});
+        else await copyText(val, p.def.copied || t('toast.copied'));
+      }catch(err){ toast(String(err && err.message || err), 'err'); }
+    }));
+  });
+}
+window.__sdFieldValue = fieldValue;
 
 /* ---------------- 通用右键菜单注册表 ----------------
  * 核心只负责：监听 contextmenu、收集各子模块注册的菜单项、渲染浮动菜单并派发 action。
@@ -988,6 +1025,7 @@ function makePluginSD(id){
     core: {
       nav, toast, copyText, refreshAll,
       contextMenu: { register: (fn) => registerCtxProvider(id, fn) },
+      fields: { register: (field, def) => registerFieldAction(id, field, def), value: fieldValue },
     },
   };
 }
@@ -1019,6 +1057,8 @@ function unloadPluginUi(id){
   const mod = state.pluginUi[id]; if(!mod) return;
   try{ if(mod.hooks.hide) mod.hooks.hide(); if(mod.hooks.destroy) mod.hooks.destroy(); }catch(e){}
   for(let i = CTX_PROVIDERS.length - 1; i >= 0; i--) if(CTX_PROVIDERS[i].owner === id) CTX_PROVIDERS.splice(i, 1);
+  for(let i = FIELD_ACTION_PROVIDERS.length - 1; i >= 0; i--) if(FIELD_ACTION_PROVIDERS[i].owner === id) FIELD_ACTION_PROVIDERS.splice(i, 1);
+  renderFieldActions();
   hideCtxMenu();
   const st = document.getElementById('ui-css-' + id); if(st) st.remove();
   const wrap = document.getElementById('ui-view-wrap-' + id); if(wrap) wrap.remove();
@@ -1071,12 +1111,11 @@ function renderTop(){
   $('chip-plugins').innerHTML = `${t('top.plugins')} <b>${names.length ? names.join(', ') : t('top.none')}</b>`;
   $('side-state').textContent = t('side.running');
   $('side-dot').classList.remove('off');
-  $('side-node').textContent = (state.lang==='zh'?'节点 ':'node ') + short(s.node_id);
-  $('m-node').textContent = s.node_id;
+  $('side-node').textContent = state.lang==='zh' ? '节点已就绪' : 'node ready';
   $('m-peers').textContent = `${s.peers_online} / ${s.peers_total}`;
   $('m-plugins').textContent = state.lang==='zh' ? `${names.length} 个` : String(names.length);
   $('m-streams').textContent = `${s.bridges} / ${s.open_streams}`;
-  $('node-ticket').textContent = s.ticket || '–';
+  renderFieldActions();
 }
 async function refreshStatus(){
   try{

@@ -28,6 +28,7 @@ pub mod plugin_update;
 pub mod quality;
 pub mod policy;
 pub mod runtime;
+pub mod transport;
 pub mod state;
 pub mod upgrade;
 pub mod util;

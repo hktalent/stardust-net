@@ -149,6 +149,28 @@ pub struct NodeConfig {
     /// 通过 `stardust beacon` 启动时的额外提示（不参与传输）。
     #[serde(default)]
     pub site_seed_note: String,
+    /// 可扩展传输选路配置。
+    #[serde(default)]
+    pub transport: TransportConfig,
+}
+
+/// 传输选路策略：并发直连/relay 取最先成功；慢/失败路径自动降权。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TransportConfig {
+    /// 同时竞速直连与 relay（默认开）。
+    #[serde(default = "default_true")]
+    pub race_direct_relay: bool,
+    /// 路径竞速窗口（毫秒）；窗口内均失败则退回完整地址长超时尝试。
+    #[serde(default = "default_race_timeout_ms")]
+    pub race_timeout_ms: u64,
+    /// 判定路径“慢”的阈值（毫秒，供诊断/后续调度参考）。
+    #[serde(default = "default_slow_ms")]
+    pub slow_threshold_ms: u64,
+}
+fn default_race_timeout_ms() -> u64 { 2500 }
+fn default_slow_ms() -> u64 { 800 }
+impl Default for TransportConfig {
+    fn default() -> Self { Self { race_direct_relay: true, race_timeout_ms: default_race_timeout_ms(), slow_threshold_ms: default_slow_ms() } }
 }
 
 /// 优质节点（Quality Node）与路由相关配置。
@@ -254,6 +276,7 @@ impl Default for NodeConfig {
             lan_interval_s: default_lan_interval(),
             site_seed: false,
             site_seed_note: String::new(),
+            transport: TransportConfig::default(),
         }
     }
 }

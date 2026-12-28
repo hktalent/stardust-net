@@ -1,0 +1,78 @@
+# 星尘之网 v3：竞品差异自查与超越计划
+
+> 日期：2026-12-28。范围：主程序 `crates/core` 与全部按需子模块。原则：**只写已实测或源码可验证的能力**；未实现的明确标注为「预留/未完成」。
+
+## 1. 自查结论（按能力域）
+
+| 能力域 | 领先竞品 | 对手已做到而我们不足 | 我们的差异化 | v3 超越策略 |
+| --- | --- | --- | --- | --- |
+| P2P 传输 | Tailscale / ZeroTier / frp / clash 系 | 多协议（TCP/UDP/QUIC/WebSocket/WSS/HTTP/ICMP/KCP）自动回退与成熟打洞 | 无账号、去中心、插件按需分发、业务与传输一体 | 建 `transport` 抽象层；已实现 `quic_direct` / `quic_relay` 并发竞速 + RTT 统计；预留 `tcp/kcp/icmp` 并逐步落地，后续加 `wss/websocket` 伪装与端口探测 |
+| 社交 IM | Signal / Matrix / SimpleX / 微信 | 可靠投递（离线队列、存储转发、端到端应用层加密、多设备、音视频） | 匿名频道、TTL 自动删除、零服务器、聊天内右键协助/同步 | 已落地消息 ID + ACK + outbox 重试 + 历史补发；下一步做优质节点加密信箱与频道日志游标 |
+| 内网穿透 tunnel | frp / Cloudflare Tunnel / ngrok | 公网域名/TLS/ACL/审计/限速/断线重连 | 纯 P2P、服务名即入口、与聊天/协助一体 | 已补按服务访问密钥；下一步做 ACL/IP 白名单、流量统计、断线重连与多路复用，超越 frp 的零服务器体验 |
+| 远程协助 assist | RustDesk / ToDesk / 向日葵 | WebRTC/H.264 硬编码、低延迟、文件/剪贴板/多屏 | 聊天头像右键即发起、无需公网服务器 | 已做分辨率/帧率/JPEG 质量与静态帧去重；下一步切 WebRTC/H.264、剪贴板与文件传输 |
+| 同步 sync | Syncthing / Resilio | 块级增量、事件 watcher、版本历史、选择性同步、限速 | 与聊天/协助共享一个身份与连接 | 已具备 4 秒轮询；下一步块级 rsync 增量 + FSEvents/inotify + 冲突可视化 |
+| 隐私与界面 | 商业产品 | 字段默认隐藏、按需展示、扩展不冲突 | 节点 ID/票据默认隐藏，字段动作由子模块注册 | 已落地 `SD.core.fields.register` 多提供者注册表；后续推广到 peer、channel、session 全部标识字段 |
+
+## 2. 可扩展传输层设计（已落地部分）
+
+三层解耦：
+1. **协议描述层**：`transport::builtin_protocols()` 统一列出 `quic_direct / quic_relay / tcp / kcp / icmp`（及后续 `ws/wss`），包含 `implemented/available/transport/description`，状态与诊断直接返回，不伪造可用性。
+2. **选路执行层**：`transport::connect_best(shared, peer, timeout)`：
+   - 从 `EndpointAddr` 拆出「仅 IP 直连地址」与「含 relay 的完整地址」；
+   - 若两者都存在且 `transport.race_direct_relay=true`，**并发发起两条连接，取最先成功者**；
+   - 记录各路径尝试/成功/失败/RTT EWMA；路径失败或变慢会在下一轮竞速中被自然淘汰；
+   - 竞速窗口（默认 2500ms）内都失败则退回完整地址长超时尝试，保证弱网可用性。
+3. **业务接入层**：`effects::bridge_one` 不再直接 `endpoint.connect`，统一走 `connect_best`，日志记录选中的 `path_kind`；tunnel / assist 以及未来插件自动获得选路能力。
+
+配置（`config.json.transport`）：
+- `race_direct_relay`：默认 `true`
+- `race_timeout_ms`：默认 `2500`（300~30000）
+- `slow_threshold_ms`：默认 `800`（50~10000，用于后续降权策略）
+
+诊断：`stardust net doctor` 与 `stardust status --json` 的 `transport.protocols[]` 输出每种协议是否 `implemented/available` 与 RTT 统计。
+
+### 2.1 扩展新协议（如 TCP/WSS/KCP/ICMP）的约定
+
+1. 在 `builtin_protocols()` 中把对应项 `implemented` 改为 `true` 并补齐描述；
+2. 实现后端连接函数，返回与 `connect_best` 相同的连接/流接口；
+3. 在 `connect_best` 中把新后端加入竞速 `select!`，成功即记录对应 `kind` 的 RTT；
+4. 业务层零改动，只需重新编译主程序；插件无需感知协议细节。
+
+### 2.2 自动化选型策略
+
+- **首包竞速**：直连 vs relay 同时拨号，先到先用；
+- **阻塞/延时检测**：统计 EWMA RTT 与失败率，超过 `slow_threshold_ms` 的路径标记为慢，后续优先触发多路径竞速；
+- **失败降权**：连续失败路径降低优先级，成功路径提高优先级（下一阶段把策略持久化到 `transport.json`）；
+- **协议回退（路线图）**：QUIC/UDP 全部超时 → TCP 直连 → KCP/弱网 → ICMP 受限网络 → WSS/WebSocket 伪装端口。
+
+## 3. 界面易用性与隐私（已落地部分）
+
+- 仪表盘默认**不展示节点 ID 与节点票据明文**，侧边栏只显示「节点已就绪」。
+- 新增字段扩展注册表：`SD.core.fields.register(field, {icon, hint, action, copied})`：
+  - 只有至少一个已加载子模块注册了某字段，该字段位置才渲染按钮；
+  - 鼠标悬停 `title` 显示使用说明，点击默认复制该字段值，也可自定义 `action`；
+  - **同一字段允许多个子模块注册多个按钮，互不冲突**；子模块卸载时其注册项自动移除；
+  - 已由 `assist` 为 `node_id`、`node_ticket` 注册复制与使用说明，作为示例与首个使用方。
+
+## 4. 10 轮连续迭代记录
+
+| 轮次 | 自查重点 | 落地/验证 |
+| --- | --- | --- |
+| 1 | 与 Tailscale/frp 的多协议传输差距 | 设计并实现 `transport` 抽象与协议矩阵，明确未实现项不冒充可用 |
+| 2 | QUIC 直连被阻塞时无兜底 | `connect_best` 并发 `quic_direct` 与 `quic_relay`，先成功先用并记录 RTT |
+| 3 | 业务层直接绑定 endpoint.connect | `bridge_one` 统一接入选路层，日志输出选中路径 |
+| 4 | 诊断不可观测 | `net doctor` / `status` 输出协议可用矩阵与路径 RTT 统计；`config_set` 支持 transport 参数 |
+| 5 | 节点 ID/票据明文暴露 | 仪表盘与侧栏默认隐藏，仅子模块注册扩展后才显示图标与说明 |
+| 6 | 多模块对同一字段扩展会冲突 | `FIELD_ACTION_PROVIDERS` 支持同字段多提供者、按 owner 自动卸载 |
+| 7 | assist 可用性 | assist 注册 node_id/node_ticket 复制与悬停说明；维持已有会话/右键入口 |
+| 8 | tunnel 访问控制与兼容 | 按服务访问密钥；新增旧数据反序列化兼容测试 |
+| 9 | 回归质量 | 新增 transport 单元测试（协议矩阵/直连过滤/统计）与 tunnel 兼容测试；workspace 全量测试 |
+| 10 | 文档与后续路线 | 更新 `INTRANET_ARCHITECTURE_REVIEW.zh-CN.md` 与本文；剩余项列入下一轮：TCP/KCP/ICMP/WSS 后端、加密信箱、sync 块级增量、assist WebRTC |
+
+## 5. 下一轮（v4）验收标准
+
+1. `tcp` 后端至少在同局域网/可达端口完成直连竞速，实测日志出现 `P2P 链路选中 tcp`；
+2. `quic_direct` 连续失败 3 次后自动把 `quic_relay`/`tcp` 提到优先并记录降权；
+3. `stardust net doctor` 可看到每种协议的 attempts/success/fail/ewma_ms；
+4. 插件卸载后字段按钮、右键菜单、UI 包、缓存全部消失；
+5. 任意两节点消息具备 ACK 与失败可见（`social outbox`），历史补发可重试。
