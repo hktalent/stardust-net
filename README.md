@@ -73,6 +73,7 @@ cargo build --release --workspace
 #   target/release/libstardust_plugin_dedup.*
 #   target/release/libstardust_plugin_rcm.*      (Remote Connect Manager submodule)
 #   target/release/libstardust_plugin_mplay.*    (mplay media library submodule)
+#   target/release/libstardust_plugin_assist.*   (Remote Assistance submodule)
 ```
 
 **One-line remote install** (verifies SHA-256 / BLAKE3 against the GitHub Release `checksums.json` before installing):
@@ -96,6 +97,7 @@ stardust plugin install target/release/libstardust_plugin_sync.dylib
 stardust plugin install target/release/libstardust_plugin_dedup.dylib
 stardust plugin install target/release/libstardust_plugin_rcm.dylib
 stardust plugin install target/release/libstardust_plugin_mplay.dylib
+stardust plugin install target/release/libstardust_plugin_assist.dylib
 ```
 
 > **No submodule is loaded by default.** `enabled_plugins` starts empty; load one from the console ("Load") or with `stardust plugin load <name>`. On first load the core fetches the submodule from the GitHub Release (verified against `checksums.json`), sdn or P2P peers — whichever is fastest — and only executes it after the hash matches the GitHub manifest. User-selected modules are remembered for the next start.
@@ -178,7 +180,7 @@ Layout: the sidebar contains Dashboard + Policy + Node Settings plus **one entry
 | Policy | Submodule whitelist, submodule distribution switch, inbound stream switch, trust thresholds (distribution / ban / initial), six resource limits; trust reward/penalty ledger; block/unblock |
 | Node Settings | `use_relay`, `alpn_prefix`, bootstrap peers, auto-loaded submodules; runtime info; stop the daemon |
 
-Security model: `/api/rpc` forwards requests verbatim to the daemon IPC (`ipc.sock`) after the role check; the token goes in the `X-Stardust-Token` header or the `token` query parameter. `/api/events` streams submodule pushes (`social/`, `tunnel/`, `sync/`, `dedup/`, `rcm/`) to the page as SSE. Non-loopback connections are rejected unless `--lan` (or `STARDUST_WEB_ALLOW_LAN=1`) is set; ordinary LAN users are denied admin-only RPCs (`stop`, `config_set`, `policy_*`, `plugin_*`, `add_peer`, `quality_set`, `upgrade_*`); every response sets `Cache-Control: no-store`.
+Security model: `/api/rpc` forwards requests verbatim to the daemon IPC (`ipc.sock`) after the role check; the token goes in the `X-Stardust-Token` header or the `token` query parameter. `/api/events` streams submodule pushes (`social/`, `tunnel/`, `sync/`, `dedup/`, `rcm/`, `mplay/`, `assist/`) to the page as SSE. Non-loopback connections are rejected unless `--lan` (or `STARDUST_WEB_ALLOW_LAN=1`) is set; ordinary LAN users are denied admin-only RPCs (`stop`, `config_set`, `policy_*`, `plugin_*`, `add_peer`, `quality_set`, `upgrade_*`); every response sets `Cache-Control: no-store`.
 
 ---
 
@@ -305,9 +307,30 @@ stardust mplay endpoint http://127.0.0.1:8737
 stardust mplay reset
 ```
 
-### Submodule descriptors (`meta`) — every submodule has at least a description
+### 5.7 `assist` — Remote Assistance (on-demand submodule)
 
-Each submodule definition carries descriptive metadata, available in three equivalent places: the core catalog (`stardust plugin list` → `plugins[].meta`, also shown on the console cards), the plugin's own `stardust <name> meta` command, and the dev guide. Minimum fields: `name`, `title{zh,en}`, `description{zh,en}` (required), `icon`, `category`, `version`, `upstream`, `tags[]`, `default_loaded`; service-backed modules (rcm, mplay) also declare `needs_external_service` and `default_endpoint`. Run `stardust plugin list` to see all six descriptors.
+Right-click a chat avatar/message (or anywhere in the console) → **Start remote assistance**, or use the module form with the peer's node ID. The initiator (`host`) starts a loopback-only local remote-desktop gateway (live MJPEG screen + mouse/keyboard injection via the embedded helper, Python 3 required) and sends an encrypted gossip invite (session `sid` + one-time `token`). The peer receives it in real time (SSE), clicks **Accept & open screen**: a loopback port on the peer is bridged over an encrypted P2P stream to the initiator's local service after the plugin validates `sid + token + peer node ID`. No extra password: accepting is the authorization. Ending the session kills the helper and closes the bridge. All logic lives in the submodule; the core only provides a generic `SD.core.contextMenu.register()` registry and stream bridge. On macOS, grant Accessibility to the terminal/Stardust Net for input injection (or install `cliclick`); Linux needs `scrot`/`import` + `xdotool`; Windows uses PowerShell.
+
+```bash
+stardust plugin load assist             # not loaded by default; fetched + verified on demand
+stardust assist meta                    # descriptor with zh/en description
+stardust assist invite <peer-node-id> [--note "help me check this"] [--target 127.0.0.1:5900]
+stardust assist sessions                # incoming invites + active/ended sessions
+stardust assist accept <sid>            # open loopback mapping, then open local_url in a browser
+stardust assist decline <sid>
+stardust assist end <sid>
+```
+
+### 5.8 `social` interaction updates
+
+- Auto-delete TTL is an icon-only `⏱` control in the chat toolbar (badge e.g. `60s`); hover/focus pops the checkbox + seconds editor, hidden otherwise.
+- Channel list is refreshed by SSE (`social/channels`) **and** a 3-second polling fallback + window focus/visibility refresh; a channel created in another browser/node appears automatically (toast + auto-select when nothing was selected).
+- Own vs received bubbles: right-aligned (mine) vs left-aligned (other) with avatars; in a shared single-node instance (Docker demo / LAN multi-user) each browser gets its own persisted `client_id`, so messages from another browser on the same node are shown on the left and trigger the incoming-message sound, while your own stay on the right.
+- Plugin right-click items come from loaded submodules only: Work Sync registers "Share a folder via Work Sync…" (directory path + random ID/password → creates sync folder, copies invite, inserts it into the chat input); Assist registers "Start remote assistance…" anywhere, with the peer ID auto-filled when invoked on a chat avatar/message.
+
+### 5.9 Submodule descriptors (`meta`) — every submodule has at least a description
+
+Each submodule definition carries descriptive metadata, available in three equivalent places: the core catalog (`stardust plugin list` → `plugins[].meta`, also shown on the console cards), the plugin's own `stardust <name> meta` command, and the dev guide. Minimum fields: `name`, `title{zh,en}`, `description{zh,en}` (required), `icon`, `category`, `version`, `upstream`, `tags[]`, `default_loaded`; service-backed modules (rcm, mplay) also declare `needs_external_service` and `default_endpoint`. Run `stardust plugin list` to see all seven descriptors.
 
 ### 5.6 Submodule update on load (three sources, verified against GitHub Releases)
 
@@ -406,7 +429,7 @@ Settings live in `config.json → quality`: `enabled`, `min_score`, `force_quali
 
 Stored in `~/.stardust/policy.json`, inspectable and editable with `stardust policy ...` (or the Policy page in the console):
 
-- `allowed_plugins`: whitelist of submodules that may load (default `social,tunnel,sync,dedup,rcm,mplay`);
+- `allowed_plugins`: whitelist of submodules that may load (default `social,tunnel,sync,dedup,rcm,mplay,assist`);
 - `allow_plugin_distribution` / `min_trust_for_plugin_distribution` / `ban_below` / `initial_trust`: P2P submodule distribution switch, trust threshold, ban threshold, starting trust;
 - `limits`: `max_blob_bytes`, `max_gossip_bytes`, `max_streams_per_peer`, `max_attachment_bytes`, `max_sync_file_bytes`, `max_streams_opens_per_min`;
 - `blocked_peers`, `trust_overrides`, `peer_overrides`, and the trust ledger `trust.json` (every `trust_report` records reason and time);

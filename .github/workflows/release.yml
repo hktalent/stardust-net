@@ -277,7 +277,7 @@ jobs:
               raise SystemExit(f"expected 5 core platforms, got {cores}")
           for p in plats:
               got = sorted(f["name"] for f in files if f["kind"] == "plugin" and f["platform"] == p)
-              if got != ["dedup", "mplay", "rcm", "social", "sync", "tunnel"]:
+              if got != ["assist", "dedup", "mplay", "rcm", "social", "sync", "tunnel"]:
                   raise SystemExit(f"platform {p} plugins incomplete: {got}")
           manifest = {"schema": 1, "version": version, "tag": tag, "files": files}
           with open(os.path.join(out, "checksums.json"), "w") as f:

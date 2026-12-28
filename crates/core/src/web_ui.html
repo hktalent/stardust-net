@@ -99,6 +99,13 @@ tr:last-child td{border-bottom:none}
 .toast{padding:10px 14px;border-radius:10px;background:#1c2338;border:1px solid var(--line);box-shadow:var(--shadow);font-size:13px;max-width:420px;animation:fade .2s ease}
 .toast.err{border-color:rgba(255,93,108,.5);color:#ffb3ba}
 .toast.ok{border-color:rgba(61,220,151,.45);color:#aef2d3}
+/* 通用右键菜单：核心只提供注册表与渲染，具体菜单项由子模块注册（卸载即移除） */
+.ctx-menu{position:fixed;z-index:120;min-width:190px;max-width:320px;padding:6px;border-radius:10px;background:#151b2e;border:1px solid var(--line);box-shadow:0 16px 40px rgba(0,0,0,.55);font-size:13px}
+.ctx-menu[hidden]{display:none!important}
+.ctx-item{display:flex;align-items:center;gap:8px;width:100%;padding:7px 10px;border:none;border-radius:7px;background:transparent;color:var(--text);text-align:left;cursor:pointer;font-size:13px}
+.ctx-item:hover,.ctx-item:focus-visible{background:rgba(124,108,255,.22);outline:none}
+.ctx-item .ic{width:18px;text-align:center;flex:none}
+.ctx-sep{height:1px;background:var(--line);margin:4px 2px}
 .hint{font-size:12px;color:var(--dim);line-height:1.6}
 .kv{display:grid;grid-template-columns:120px 1fr;gap:6px 12px;font-size:13px}
 .kv .k{color:var(--muted)}
@@ -351,6 +358,7 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
 </div>
 <footer class="app-footer"></footer>
 <div class="toast-wrap" id="toasts"></div>
+<div class="ctx-menu" id="ctx-menu" hidden></div>
 <script src="/footer.js"></script>
 <script>
 "use strict";
@@ -428,6 +436,7 @@ const I18N = {
   "plugin.dedup.desc": "重复文件清理：相同文件只留一个真身，其余硬链接；空文件与临时文件进回收站（本地执行）。",
   "plugin.rcm.desc": "Remote Connect Manager：在控制台内嵌 SSH/VNC/RDP/Telnet 连接管理台（连接卡片、历史截图、Netcat 等），按需加载。",
   "plugin.mplay.desc": "mplay 媒体库：自托管音视频媒体库与播放器（歌词字幕、DLNA / OpenSubsonic、多用户、P2P 曲库共享），在控制台内嵌，按需加载。",
+  "plugin.assist.desc": "远程协助：聊天头像或任意位置右键发起邀请，对方点击接受后无需密码，经加密 P2P 流实时查看并操作发起方桌面（本机启动远程桌面服务并映射），按需加载。",
   "plugin.third.desc": "第三方子模块",
   "toast.ticketCopied": "票据已复制",
   "toast.copied": "已复制",
@@ -646,6 +655,7 @@ const I18N = {
   "plugin.dedup.desc": "Duplicate cleanup: keep one real copy and hard-link the rest; empty and temp files go to trash (runs locally).",
   "plugin.rcm.desc": "Remote Connect Manager: SSH/VNC/RDP/Telnet connection console (connection cards, screenshot history, Netcat…) embedded in the console, loaded on demand.",
   "plugin.mplay.desc": "mplay media library: self-hosted audio/video library and player (lyrics & subtitles, DLNA / OpenSubsonic, multi-user, P2P library sharing), embedded in the console, loaded on demand.",
+  "plugin.assist.desc": "Remote Assistance: right-click a chat avatar or anywhere to invite; once accepted the peer views and controls your desktop in real time without a password over an encrypted P2P stream (local remote-desktop service mapped via P2P), loaded on demand.",
   "plugin.third.desc": "Third-party submodule",
   "toast.ticketCopied": "Ticket copied",
   "toast.copied": "Copied",
@@ -886,6 +896,54 @@ async function copyText(text, okMsg){
 }
 window.copyText = copyText;
 
+/* ---------------- 通用右键菜单注册表 ----------------
+ * 核心只负责：监听 contextmenu、收集各子模块注册的菜单项、渲染浮动菜单并派发 action。
+ * 任何具体功能（目录分享、远程协助……）都不写在核心里，由对应子模块通过 SD.core.contextMenu.register 注册；
+ * 子模块卸载时其注册项自动移除，菜单项随模块出现/消失。 */
+const CTX_PROVIDERS = [];
+function registerCtxProvider(owner, fn){
+  if(typeof fn !== 'function') return ()=>{};
+  const p = {owner, fn};
+  CTX_PROVIDERS.push(p);
+  return ()=>{ const i = CTX_PROVIDERS.indexOf(p); if(i >= 0) CTX_PROVIDERS.splice(i, 1); };
+}
+function hideCtxMenu(){ const m = $('ctx-menu'); if(m){ m.hidden = true; m.innerHTML = ''; } }
+function contextFromEvent(e){
+  const el = e.target && e.target.closest ? e.target.closest('[data-ctx]') : null;
+  const d = (el && el.dataset) || {};
+  const ctx = {type: d.ctx || 'any', nodeId: d.nodeId || '', nickname: d.nickname || '', channel: d.channel || '', messageTs: d.messageTs || ''};
+  // 也允许子模块把自己的当前上下文（例如当前选中的聊天对象）挂在 shell 上
+  if(window.__sdCtxExtra && typeof window.__sdCtxExtra === 'object') Object.assign(ctx, window.__sdCtxExtra);
+  return ctx;
+}
+document.addEventListener('contextmenu', e => {
+  if(!CTX_PROVIDERS.length){ hideCtxMenu(); return; }
+  const ctx = contextFromEvent(e);
+  const items = [];
+  for(const p of CTX_PROVIDERS.slice()){
+    try{
+      const r = p.fn(ctx) || [];
+      for(const it of r) if(it && it.label) items.push({owner:p.owner, it});
+    }catch(err){ console.error('context menu provider failed: ' + p.owner, err); }
+  }
+  if(!items.length){ hideCtxMenu(); return; }
+  e.preventDefault();
+  const m = $('ctx-menu');
+  m.innerHTML = items.map((x, i) => `${i && x.it.separatorBefore ? '<div class="ctx-sep"></div>' : ''}<button class="ctx-item" data-ci="${i}"><span class="ic">${esc(x.it.icon || '')}</span><span>${esc(x.it.label)}</span></button>`).join('');
+  m.querySelectorAll('[data-ci]').forEach(btn => btn.addEventListener('click', async ev => {
+    ev.preventDefault(); ev.stopPropagation();
+    const x = items[Number(btn.dataset.ci)]; hideCtxMenu();
+    try{ await x.it.action(ctx); }catch(err){ toast(String(err && err.message || err), 'err'); }
+  }));
+  m.hidden = false;
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.max(6, Math.min(e.clientX, innerWidth - r.width - 6)) + 'px';
+  m.style.top = Math.max(6, Math.min(e.clientY, innerHeight - r.height - 6)) + 'px';
+});
+document.addEventListener('click', hideCtxMenu, true);
+document.addEventListener('scroll', hideCtxMenu, true);
+document.addEventListener('keydown', e => { if(e.key === 'Escape') hideCtxMenu(); });
+
 /* ---------------- 导航（核心 + 子模块动态注入） ---------------- */
 const CORE_VIEWS = ['dash','policy','config','net'];
 $('nav').addEventListener('click', e => { const it = e.target.closest('.nav-item'); if (it && it.dataset.view) nav(it.dataset.view); });
@@ -927,7 +985,10 @@ function makePluginSD(id){
   return {
     id,
     on: (hooks) => { Object.assign(mod.hooks, hooks || {}); },
-    core: { nav, toast, copyText, refreshAll },
+    core: {
+      nav, toast, copyText, refreshAll,
+      contextMenu: { register: (fn) => registerCtxProvider(id, fn) },
+    },
   };
 }
 function pluginSignature(u){ return [u.title&&u.title.zh, u.title&&u.title.en, u.icon, (u.html||'').length, (u.css||'').length, (u.js||'').length].join('|'); }
@@ -957,6 +1018,8 @@ function loadPluginUi(u){
 function unloadPluginUi(id){
   const mod = state.pluginUi[id]; if(!mod) return;
   try{ if(mod.hooks.hide) mod.hooks.hide(); if(mod.hooks.destroy) mod.hooks.destroy(); }catch(e){}
+  for(let i = CTX_PROVIDERS.length - 1; i >= 0; i--) if(CTX_PROVIDERS[i].owner === id) CTX_PROVIDERS.splice(i, 1);
+  hideCtxMenu();
   const st = document.getElementById('ui-css-' + id); if(st) st.remove();
   const wrap = document.getElementById('ui-view-wrap-' + id); if(wrap) wrap.remove();
   // 文案、私有状态、浏览器端缓存一并清除
@@ -1031,7 +1094,8 @@ const pluginMeta = {
   sync:{icon:'⟳', color:'#3ddc97'},
   dedup:{icon:'✦', color:'#ffb454'},
   rcm:{icon:'🖥️', color:'#ff7ab6'},
-  mplay:{icon:'🎵', color:'#4ad6a5'}
+  mplay:{icon:'🎵', color:'#4ad6a5'},
+  assist:{icon:'🤝', color:'#ffd479'}
 };
 function renderPlugins(){
   const box = $('plugin-cards');
@@ -1179,7 +1243,7 @@ function restartEvents(){
 
 /* plugin UI modules (served by the plugins themselves) are loaded at runtime */
 /* ---------------- 策略库 ---------------- */
-const PLUGINS_ALL = ['social','tunnel','sync','dedup','rcm','mplay'];
+const PLUGINS_ALL = ['social','tunnel','sync','dedup','rcm','mplay','assist'];
 async function loadPolicy(){
   const out = await ipc({cmd:'policy_show'});
   state.policy = out;

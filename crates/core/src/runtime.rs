@@ -48,7 +48,7 @@ pub fn addr_to_ticket(addr: &EndpointAddr) -> String {
 }
 
 /// 内置子模块目录（按需加载，默认全部不加载）。
-pub const BUILTIN_PLUGINS: [&str; 6] = ["social", "tunnel", "sync", "dedup", "rcm", "mplay"];
+pub const BUILTIN_PLUGINS: [&str; 7] = ["social", "tunnel", "sync", "dedup", "rcm", "mplay", "assist"];
 
 /// 内置子模块的元数据定义。每个子模块**至少**包含介绍/描述属性：
 /// `name` / `title{zh,en}` / `description{zh,en}` / `icon` / `category` / `version` / `upstream` / `tags` / `default_loaded`。
@@ -127,6 +127,18 @@ pub fn builtin_meta(name: &str) -> Option<Value> {
             "homepage": "https://m.51pwn.com/",
             "tags": ["media", "music", "video", "player", "dlna", "subsonic", "self-hosted"], "default_loaded": false, "local_only": false,
             "needs_external_service": true, "default_endpoint": "http://127.0.0.1:8737",
+        }),
+        "assist" => json!({
+            "name": "assist",
+            "title": {"zh": "远程协助", "en": "Remote Assistance"},
+            "description": {
+                "zh": "远程协助：在聊天头像或任意位置右键发起邀请；对方点击接受后无需密码，经加密 P2P 流实时查看并操作发起方桌面（本机启动远程桌面服务并远程映射）。全部能力由子模块实现并注册到主程序。",
+                "en": "Remote assistance: right-click a chat avatar or anywhere to invite a peer; once accepted they view and control the initiator's desktop in real time without a password over an encrypted P2P stream (a local remote-desktop service is started and mapped). Implemented and registered by the submodule."
+            },
+            "icon": "🤝", "category": "remote-access", "version": env!("CARGO_PKG_VERSION"),
+            "upstream": "https://github.com/hktalent/stardust-net",
+            "tags": ["remote", "assist", "desktop", "control", "screen", "p2p"], "default_loaded": false, "local_only": false,
+            "needs_external_service": false,
         }),
         _ => return None,
     };
@@ -1152,8 +1164,8 @@ mod meta_tests {
     /// 每个内置子模块的定义都必须至少包含介绍/描述属性，且默认不加载。
     #[test]
     fn every_builtin_plugin_has_descriptive_meta() {
-        assert_eq!(BUILTIN_PLUGINS.len(), 6);
-        assert!(BUILTIN_PLUGINS.contains(&"rcm") && BUILTIN_PLUGINS.contains(&"mplay"));
+        assert_eq!(BUILTIN_PLUGINS.len(), 7);
+        assert!(BUILTIN_PLUGINS.contains(&"rcm") && BUILTIN_PLUGINS.contains(&"mplay") && BUILTIN_PLUGINS.contains(&"assist"));
         for name in BUILTIN_PLUGINS {
             let m = builtin_meta(name).unwrap_or_else(|| panic!("missing meta for {name}"));
             assert_eq!(m["name"], name);

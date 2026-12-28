@@ -73,6 +73,7 @@ cargo build --release --workspace
 #   target/release/libstardust_plugin_dedup.*
 #   target/release/libstardust_plugin_rcm.*      （远程连接管理 RCM 子模块）
 #   target/release/libstardust_plugin_mplay.*    （mplay 媒体库子模块）
+#   target/release/libstardust_plugin_assist.*   （远程协助子模块）
 ```
 
 **一键远程安装**（下载后先按 GitHub Release 的 `checksums.json` 校验 SHA-256 / BLAKE3 再安装）：
@@ -96,6 +97,7 @@ stardust plugin install target/release/libstardust_plugin_sync.dylib
 stardust plugin install target/release/libstardust_plugin_dedup.dylib
 stardust plugin install target/release/libstardust_plugin_rcm.dylib
 stardust plugin install target/release/libstardust_plugin_mplay.dylib
+stardust plugin install target/release/libstardust_plugin_assist.dylib
 ```
 
 > **所有子模块默认都不加载。** `enabled_plugins` 初始为空；在控制台点「加载」或执行 `stardust plugin load <名称>` 才会加载。首次加载时主程序会从 GitHub Release（以 `checksums.json` 校验）、sdn 或 P2P 节点取最快的来源下载，只有哈希与 GitHub 清单一致才执行；用户选过的模块会记住，下次启动自动加载。
@@ -178,7 +180,7 @@ stardust web-user remove alice
 | 策略库 | 子程序白名单、是否允许子程序分发、是否接受入站转发行、信任分门槛/封禁阈值/初始分、六项资源限额；信任分奖惩账本；封禁/解封 |
 | 节点参数 | `use_relay`、`alpn_prefix`、引导节点、启动加载的子模块；运行信息；停止守护进程 |
 
-安全设计：`/api/rpc` 原样转发给守护进程 IPC（`ipc.sock`），令牌可放请求头 `X-Stardust-Token` 或查询参数；`/api/events` 以 SSE 把各子模块推送（`social/`、`tunnel/`、`sync/`、`dedup/`、`rcm/`）实时送到页面；服务端拒绝任何非回环来源连接，响应全部 `Cache-Control: no-store`。
+安全设计：`/api/rpc` 原样转发给守护进程 IPC（`ipc.sock`），令牌可放请求头 `X-Stardust-Token` 或查询参数；`/api/events` 以 SSE 把各子模块推送（`social/`、`tunnel/`、`sync/`、`dedup/`、`rcm/`、`mplay/`、`assist/`）实时送到页面；服务端拒绝任何非回环来源连接，响应全部 `Cache-Control: no-store`。
 
 ---
 
@@ -305,9 +307,30 @@ stardust mplay endpoint http://127.0.0.1:8737
 stardust mplay reset
 ```
 
-### 子模块描述属性（`meta`）——每个子模块定义至少包含介绍/描述
+### 5.7 `assist` —— 远程协助（按需加载子模块）
 
-每个子模块的定义都带描述性元数据，三处等价可见：主程序目录（`stardust plugin list` 的 `plugins[].meta`，控制台卡片也用它显示）、子模块自身的 `stardust <name> meta` 命令、以及开发指南。最小字段：`name`、`title{zh,en}`、`description{zh,en}`（必需）、`icon`、`category`、`version`、`upstream`、`tags[]`、`default_loaded`；带外部服务的模块（rcm、mplay）另声明 `needs_external_service` 与 `default_endpoint`。运行 `stardust plugin list` 可查看全部六个子模块的描述。
+在聊天头像/消息上右键（或控制台任意位置右键）→「发起远程协助」，或在模块表单里填写对方节点 ID。发起方启动只监听 127.0.0.1 的本机远程桌面网关（内嵌助手提供实时 MJPEG 画面 + 鼠标/键盘注入，需要 Python 3），并发出加密 gossip 邀请（会话 `sid` + 一次性 `token`）。对方通过 SSE 实时收到邀请浮层，点击「接受并打开画面」后，其本机回环端口经加密 P2P 应用流映射到发起方本地服务；发起方子模块校验 `sid + token + 对端节点 ID` 后才接通。无需额外密码，接受动作即授权。结束会话会杀掉本地助手并关闭映射。全部功能由本子模块实现，核心只提供通用 `SD.core.contextMenu.register()` 右键菜单注册表和流桥接。macOS 首次注入输入需给终端/星尘之网开「辅助功能」权限（或安装 `cliclick`）；Linux 需 `scrot`/`import` + `xdotool`；Windows 使用 PowerShell。
+
+```bash
+stardust plugin load assist             # 默认不加载；点击加载时按需获取并验真
+stardust assist meta                    # 描述属性（中英）
+stardust assist invite <对方节点ID> [--note "帮我看下这个报错"] [--target 127.0.0.1:5900]
+stardust assist sessions                # 收到的邀请 + 进行中/已结束会话
+stardust assist accept <sid>            # 建立本地回环映射，返回 local_url 用浏览器打开
+stardust assist decline <sid>
+stardust assist end <sid>
+```
+
+### 5.8 `social` 交互更新
+
+- 收到后自动删除 TTL 改为聊天工具栏里一个 `⏱` 图标（徽标如 `60s`），鼠标悬停/键盘聚焦才弹出复选框与秒数输入，平时隐藏。
+- 频道列表除 SSE（`social/channels`）外每 3 秒轮询对账，并在窗口重新聚焦/可见时刷新；另一浏览器/节点创建的频道自动出现（toast 提示，未选中频道时自动打开）。
+- 自己/对方消息左右分列：自己靠右、对方靠左并带各自头像；在单实例多用户场景（Docker Demo / 局域网共用）每个浏览器有持久化的 `client_id`，同一节点其他浏览器发出的消息在左侧显示并触发消息提示音，自己的消息保持右侧。
+- 右键菜单项完全由已加载子模块注册：工作成果同步注册「通过「工作成果同步」分享目录…」（填目录路径 + 随机 ID/密码 → 创建同步目录、复制邀请并填入聊天输入框）；远程协助注册「发起远程协助…」（任何位置都有，在聊天头像/消息上右键自动带入对方节点 ID）。
+
+### 5.9 子模块描述属性（`meta`）——每个子模块定义至少包含介绍/描述
+
+每个子模块的定义都带描述性元数据，三处等价可见：主程序目录（`stardust plugin list` 的 `plugins[].meta`，控制台卡片也用它显示）、子模块自身的 `stardust <name> meta` 命令、以及开发指南。最小字段：`name`、`title{zh,en}`、`description{zh,en}`（必需）、`icon`、`category`、`version`、`upstream`、`tags[]`、`default_loaded`；带外部服务的模块（rcm、mplay）另声明 `needs_external_service` 与 `default_endpoint`。运行 `stardust plugin list` 可查看全部七个子模块的描述。
 
 ### 5. 主程序命令
 
@@ -406,7 +429,7 @@ stardust quality --json                  # 原始快照（控制台使用）
 
 数据文件 `~/.stardust/policy.json`，可用 `stardust policy ...` 查看与修改：
 
-- `allowed_plugins`：允许加载的子程序白名单（默认 `social,tunnel,sync,dedup,rcm,mplay`）；
+- `allowed_plugins`：允许加载的子程序白名单（默认 `social,tunnel,sync,dedup,rcm,mplay,assist`）；
 - `allow_plugin_distribution` / `min_trust_for_plugin_distribution` / `ban_below` / `initial_trust`：子程序 P2P 分发开关、信任分门槛、低于阈值封禁；
 - `limits`：`max_blob_bytes`、`max_gossip_bytes`、`max_streams_per_peer`、`max_attachment_bytes`、`max_sync_file_bytes`、`max_streams_opens_per_min`；
 - `blocked_peers`、`trust_overrides`、`peer_overrides` 与信任账本 `trust.json`（每次 `trust_report` 记录原因与时间）；

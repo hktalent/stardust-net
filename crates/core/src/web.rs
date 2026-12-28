@@ -685,6 +685,8 @@ async fn handle_social_send_file<W: AsyncWriteExt + Unpin>(
     }
     let file_name = sanitize_upload_name(&query_param(query, "name").unwrap_or_default());
     let caption: String = query_param(query, "text").unwrap_or_default().chars().take(1000).collect();
+    // 浏览器会话 id：同一节点被多个浏览器共用时用于区分消息来源（仅透传，不参与加密/路由）
+    let client_id: String = query_param(query, "client").unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
     if content_length == 0 {
         let v = err(400, "文件内容为空");
         return respond(wr, 400, "application/json; charset=utf-8", &json_resp_bytes(&v)).await;
@@ -741,6 +743,10 @@ async fn handle_social_send_file<W: AsyncWriteExt + Unpin>(
     if !caption.trim().is_empty() {
         args.push("--text".into());
         args.push(caption);
+    }
+    if !client_id.is_empty() {
+        args.push("--client".into());
+        args.push(client_id);
     }
     let req = json!({"id": 1, "cmd": "call", "plugin": "social", "args": args});
     let resp = match ipc::request(paths, req).await {

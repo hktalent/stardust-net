@@ -259,6 +259,28 @@ bash scripts/e2e_smoke.sh target/release/stardust    # 双节点 P2P 回归（�
 
 ---
 
+## 8.1 注册控制台右键菜单项（界面逻辑归子模块所有）
+
+核心只提供通用的右键菜单注册表，不知道同步、远程协助等任何具体功能。子模块界面脚本加载时注册 provider；卸载子模块时其菜单项自动移除：
+
+```js
+// plugins/<name>/ui/ui.js —— 运行在控制台 shell 中，可直接用 SD / t / state / call
+SD.core.contextMenu.register((ctx) => {
+  // ctx = { type: 'social.message' | 'social.chat' | 'any', nodeId, nickname, channel, ... }
+  if (ctx.type !== 'social.message' && ctx.type !== 'any') return [];
+  return [{
+    id: 'hello.ping', icon: '👋', label: ctx.nickname ? `向 ${ctx.nickname} 打招呼` : '打个招呼…',
+    action: async (c) => { await call('hello', 'ping', c.nodeId || ''); }
+  }];
+});
+```
+
+- 上下文来源：带 `data-ctx="social.message"` 及 `data-node-id`/`data-nickname` 的元素（聊天消息行、头像），或 `data-ctx="social.chat"`（聊天卡片）；其它位置为 `type: 'any'`。
+- 子模块自己渲染的浮层弹窗，打开时应挂到 `document.body`（`document.body.appendChild(modal)`），因为当前视图不是该子模块时它所在的视图区域是 `display:none`；在 `destroy` 钩子里移除这些 portal 节点。
+- 参考实现：`plugins/sync`（快速分享目录）与 `plugins/assist`（远程协助右键菜单 + 基于 `eff_gossip_send` / `bridge_listen` / `stream_connect_tcp` 的邀请/接受协议）。
+
+---
+
 ## 九、PR 检查表
 
 1. `cargo fmt --all`、`cargo clippy --workspace --release` 无新增告警；`meta` 的 `title`/`description` 中英齐全、`default_loaded: false`，且主程序目录中有同一条描述。

@@ -1,0 +1,13 @@
+/* 远程协助子模块界面 */
+.as-modal[hidden]{display:none!important}
+.as-modal{position:fixed;inset:0;z-index:100;background:rgba(4,6,12,.62);backdrop-filter:blur(3px);display:grid;place-items:center;padding:20px}
+.as-dialog{width:min(560px,94vw);max-height:84vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 24px 60px rgba(0,0,0,.55);padding:16px 18px;display:flex;flex-direction:column;gap:10px}
+.as-dialog-head{display:flex;align-items:center;font-size:15px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.as-x{margin-left:auto;width:28px;height:28px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--muted);cursor:pointer}
+.as-who{font-size:12px;color:var(--muted);line-height:1.5}
+.as-session-actions{display:flex;gap:6px;flex-wrap:wrap}
+.as-badge{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;border:1px solid var(--line);color:var(--muted)}
+.as-badge.pending{color:#ffd479;border-color:rgba(255,212,121,.45)}
+.as-badge.active{color:#aef2d3;border-color:rgba(61,220,151,.45)}
+.as-badge.ended,.as-badge.declined,.as-badge.expired{color:#8b96b0}
+.as-url{font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--muted);word-break:break-all}

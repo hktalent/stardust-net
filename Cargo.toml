@@ -9,6 +9,7 @@ members = [
     "plugins/dedup",
     "plugins/rcm",
     "plugins/mplay",
+    "plugins/assist",
 ]
 
 [workspace.package]

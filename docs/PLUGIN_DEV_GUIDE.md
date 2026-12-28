@@ -270,6 +270,28 @@ On-demand distribution test (what CI produces): build artifacts with `bash scrip
 
 ---
 
+## 8.1 Registering console context-menu items (plugin-owned UI)
+
+The core only provides a generic right-click registry; it has no knowledge of sync, assist or any other feature. A loaded plugin UI registers a provider on script evaluation; unloading the plugin automatically removes its items:
+
+```js
+// plugins/<name>/ui/ui.js — runs inside the console shell, so SD / t / state / call are available
+SD.core.contextMenu.register((ctx) => {
+  // ctx = { type: 'social.message' | 'social.chat' | 'any', nodeId, nickname, channel, ... }
+  if (ctx.type !== 'social.message' && ctx.type !== 'any') return [];
+  return [{
+    id: 'hello.ping', icon: '👋', label: ctx.nickname ? `Ping ${ctx.nickname}` : 'Ping…',
+    action: async (c) => { await call('hello', 'ping', c.nodeId || ''); }
+  }];
+});
+```
+
+- Context sources: any element with `data-ctx="social.message"` and `data-node-id` / `data-nickname` (chat message rows, avatars) or `data-ctx="social.chat"` (the chat card); otherwise `type: 'any'`.
+- Modals rendered by a plugin UI should be moved to `document.body` when opened (`document.body.appendChild(modal)`) because the plugin's own view section is `display:none` while another view is active; remove portal nodes in the `destroy` hook.
+- Reference: `plugins/sync` (quick folder share) and `plugins/assist` (remote assistance menu + invite/accept protocol using `eff_gossip_send` / `bridge_listen` / `stream_connect_tcp`).
+
+---
+
 ## 9. Pull-request checklist
 
 1. `cargo fmt --all` and `cargo clippy --workspace --release` clean (no new warnings). `meta` returns `title` + `description` in both zh and en, `default_loaded: false`, and the same descriptor exists in the core catalog.

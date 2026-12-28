@@ -2,6 +2,22 @@
 /* 私有状态默认值：主程序壳只创建空对象 state.social，这里补齐字段 */
 (() => { const d = { channels:[], discovered:[], sel:null, messages:[], profile:null, pending:[], ttl:60, clockSkew:0, autoToken:'' };
   for (const k of Object.keys(d)) if (state.social[k] === undefined) state.social[k] = d[k]; })();
+/* ---- 浏览器会话 id：同一节点被多个浏览器共用（Demo 单实例多用户）时区分"本浏览器发出的"和"其他浏览器发出的" ---- */
+function sdClient(){
+  try{
+    let v = localStorage.getItem('sd_social_client');
+    if(!v){ v = (window.sdHex ? sdHex(16) : (Date.now().toString(16) + Math.random().toString(16).slice(2))).slice(0,32); localStorage.setItem('sd_social_client', v); }
+    return v;
+  }catch(e){
+    if(!window.__sdClient) window.__sdClient = 'tab' + Math.random().toString(16).slice(2, 18);
+    return window.__sdClient;
+  }
+}
+/* 一条消息是否应当显示为"自己发出"（靠右）：服务端 mine=true 且 client_id 为空（旧数据/其他节点）或等于本浏览器会话 */
+function sdMsgMine(m){
+  if(!m || !m.mine) return false;
+  return !m.client_id || m.client_id === sdClient();
+}
 /* ---- 浮动图层：个人资料 / 发现规则 / 频道 / 发现公开频道（不默认展开，点左侧图标弹出） ---- */
 window.openSdDialog = (name) => {
   document.querySelectorAll('.sd-modal').forEach(m => m.hidden = true);
@@ -64,6 +80,7 @@ async function loadSocial(){
   $('ttl-secs').value = ttl > 0 ? ttl : 60;
   $('ttl-secs').disabled = !(ttl > 0);
   $('ttl-label').title = t('social.ttlTip');
+  sdSyncTtlBadge(ttl);
   sdSyncSoundToggle();
   $('pf-nick').value = info.profile.nickname || '';
   $('pf-gender').value = info.profile.gender || 'n';
@@ -81,6 +98,11 @@ window.saveProfile = async () => {
   args.push('--download-dir', $('pf-dl').value.trim());
   try{ await call('social','profile',...args); toast(t('social.profileSaved'),'ok'); await loadSocial(); closeSdDialog('profile'); }catch(e){ toast(e.message,'err'); }
 };
+function sdSyncTtlBadge(ttl){
+  const b = $('ttl-badge'); const w = $('ttl-wrap');
+  if(b) b.textContent = ttl > 0 ? (ttl >= 3600 && ttl % 3600 === 0 ? (ttl/3600) + 'h' : ttl + 's') : 'off';
+  if(w) w.classList.toggle('ttl-off', !(ttl > 0));
+}
 window.applyTtlSetting = async () => {
   const on = $('ttl-on').checked;
   $('ttl-secs').disabled = !on;
@@ -89,6 +111,7 @@ window.applyTtlSetting = async () => {
   try{
     await call('social','profile','set','--auto-delete', String(secs));
     state.social.ttl = secs;
+    sdSyncTtlBadge(secs);
     toast(on ? t('social.ttlOn',{s:secs}) : t('social.ttlOff'), 'ok');
     if(state.social.sel) await loadMessages(); else renderMessages();
   }catch(e){ toast(e.message,'err'); }
@@ -117,8 +140,16 @@ window.setRule = async (clear) => {
 };
 async function loadChannels(){
   const out = await call('social','channels');
+  const prev = state.social.channels || [];
   state.social.channels = out.channels || [];
+  const prevNames = new Set(prev.map(c => c.name));
+  const added = state.social.channels.filter(c => !prevNames.has(c.name)).map(c => c.name);
+  // 之前已有列表（非首次加载）时发现新频道：提示一下，说明异步同步到了
+  if(prev.length && added.length) toast(t('social.channelSynced',{names: added.join(', ')}), 'ok');
+  // 没有选中频道时自动打开第一个同步到的频道，另一浏览器创建后这边无需手动点击
+  if(!state.social.sel && state.social.channels.length) state.social.sel = state.social.channels[0].name;
   renderChannels();
+  renderChatHead();
   sdCheckOnlineSound();
 }
 function renderChannels(){
@@ -208,13 +239,14 @@ function avatarHtml(m){
   const nick = String(m.nickname || '').trim();
   const ch = (Array.from(nick)[0] || '?').toUpperCase();
   let hue = 265;
-  if(!m.mine){
+  if(!sdMsgMine(m)){
     const key = String(m.from || nick || '?');
     let h = 0; for(let i=0;i<key.length;i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
     hue = h % 360;
   }
-  const style = m.mine ? '' : `background:linear-gradient(135deg,hsl(${hue} 55% 46%),hsl(${(hue+28)%360} 55% 36%))`;
-  return `<div class="msg-avatar${m.mine?' mine':''}" title="${esc(nick)}" style="${style}">${esc(ch)}</div>`;
+  const mine = sdMsgMine(m);
+  const style = mine ? '' : `background:linear-gradient(135deg,hsl(${hue} 55% 46%),hsl(${(hue+28)%360} 55% 36%))`;
+  return `<div class="msg-avatar${mine?' mine':''}" title="${esc(nick)}" style="${style}">${esc(ch)}</div>`;
 }
 function renderMessages(){
   const box = $('msgs'); if(!box) return;
@@ -230,13 +262,14 @@ function renderMessages(){
   box.innerHTML = msgs.length ? msgs.map(m => {
     const exp = ttl > 0 ? ((m.received_ms || m.ts_ms) + ttl * 1000) : 0;
     // 微信式气泡布局：自己发出的靠右（头像在右），别人发来的靠左（头像在左）
+    const mine = sdMsgMine(m);
     const av = avatarHtml(m);
-    return `<div class="msg-row ${m.mine?'mine':'other'}">
+    return `<div class="msg-row ${mine?'mine':'other'}" data-ctx="social.message" data-node-id="${esc(m.from||'')}" data-nickname="${esc(m.nickname||'')}" data-channel="${esc(state.social.sel||'')}">
       ${av}
-      <div class="msg ${m.mine?'mine':'other'}">
+      <div class="msg ${mine?'mine':'other'}">
         <div class="meta"><span class="nick">${esc(m.nickname||'')}</span><span>${fmtTs(m.ts_ms)}</span>${exp?`<span class="ttl" data-exp="${exp}"></span>`:''}</div>
         ${m.text?`<div class="txt">${linkify(m.text)}</div>`:''}
-        ${(m.attachments||[]).map(a => attHtml(a, m.mine)).join('')}
+        ${(m.attachments||[]).map(a => attHtml(a, mine)).join('')}
       </div>
     </div>`;
   }).join('') : `<div class="empty">${t('social.chat.empty')}</div>`;
@@ -376,7 +409,7 @@ window.sendText = async () => {
   if(!text){ return; }
   state.social._sending = true;
   input.value = '';                             // 立即清空输入框：即使连按回车第二次也读不到同一段文本
-  try{ await call('social','send', sel, text); await loadMessages(); }
+  try{ await call('social','send', sel, text, '--client', sdClient()); await loadMessages(); }
   catch(e){ if(!input.value) input.value = text; toast(e.message,'err'); }
   finally{ state.social._sending = false; }
 };
@@ -451,7 +484,7 @@ window.toggleVoice = async () => {
 
 function uploadFileChunked(file, channel, caption, onProgress){
   return new Promise((resolve, reject) => {
-    const qs = 'channel=' + q(channel) + '&name=' + q(file.name || 'file.bin') + (caption ? '&text=' + q(caption) : '');
+    const qs = 'channel=' + q(channel) + '&name=' + q(file.name || 'file.bin') + (caption ? '&text=' + q(caption) : '') + '&client=' + q(sdClient());
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/social/send-file?' + qs);
     xhr.setRequestHeader('X-Stardust-Token', TOKEN);
@@ -517,6 +550,15 @@ SD.on({
         if (open) { e.preventDefault(); open.hidden = true; }
       });
       setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'social' || !state.social.sel) return; loadMessages().catch(()=>{}); }, 4000);
+      // 频道列表同样定时对账：另一个浏览器 / 另一个节点新建或同步来的频道自动出现（无需刷新页面）
+      setInterval(async () => {
+        if (!__sdAlive || document.hidden || state.view !== 'social') return;
+        const hadSel = state.social.sel;
+        try{ await loadChannels(); }catch(e){}
+        if (!hadSel && state.social.sel) loadMessages().catch(()=>{});
+      }, 3000);
+      window.addEventListener('focus', () => { if (__sdAlive && state.view === 'social') { loadChannels().then(()=>{ if(state.social.sel) loadMessages(); }).catch(()=>{}); } });
+      document.addEventListener('visibilitychange', () => { if (!document.hidden && __sdAlive && state.view === 'social') { loadChannels().then(()=>{ if(state.social.sel) loadMessages(); }).catch(()=>{}); } });
       setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'social') return; tickCountdowns(); }, 1000);
     }
     randomChatDefaults(false);
@@ -527,15 +569,18 @@ SD.on({
   lang: () => {
     const bs = $('btn-save-profile'); if (bs) bs.textContent = t('social.saveProfile');
     if (!state.social.channels) return;   // 频道数据还没加载时无需重绘（首次加载后 loadSocial 会渲染）
+    sdSyncTtlBadge(state.social.ttl || 0);
     renderAttachList(); renderMessages(); renderChatHead(); renderChannels(); renderDiscover();
   },
   event: (topic, P) => {
     const inView = state.view === 'social';
     if (topic.startsWith('social/message')) {
       const ch = P.channel;
-      if(!P.mine) sdPlaySound('msg');        // 有新消息到达（别人发来的）播放 msg.mp3
-      if (inView) { if (ch === state.social.sel && !P.mine) loadMessages(); else if (ch && !P.mine) toast(`[${ch}] ${P.nickname||''}: ${P.text||t('ev.att')}`, 'ok'); }
-      else if (!P.mine) toast(`[${ch}] ${P.nickname||''}: ${P.text||t('ev.att')}`, 'ok');
+      // 同一节点被多个浏览器共用：只有 client 为空（其他节点）或等于本浏览器会话才视为"自己发的"
+      const mine = !!P.mine && (!P.client || P.client === sdClient());
+      if(!mine) sdPlaySound('msg');        // 有新消息到达（别人/其他浏览器发来的）播放 msg.mp3
+      if (inView) { if (ch === state.social.sel && !mine) loadMessages(); else if (ch && !mine) toast(`[${ch}] ${P.nickname||''}: ${P.text||t('ev.att')}`, 'ok'); }
+      else if (!mine) toast(`[${ch}] ${P.nickname||''}: ${P.text||t('ev.att')}`, 'ok');
     } else if (topic.startsWith('social/channels')) {
       if (inView) loadChannels(); else if (P.auto_deleted) toast(t('ev.channelAutoDeleted',{name:P.auto_deleted}), 'ok');
     } else if (topic.startsWith('social/discover')) {

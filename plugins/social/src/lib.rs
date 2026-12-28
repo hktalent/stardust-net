@@ -232,6 +232,10 @@ pub struct Message {
     /// 本机收到（或本机发出）该消息的时刻（毫秒）；自动删除倒计时从这里开始，0 表示旧数据（回退到 ts_ms）。
     #[serde(default)]
     pub received_ms: u64,
+    /// 发出该消息的浏览器/客户端会话 id（仅本机发出时填写）。同一节点被多个浏览器共用（局域网/Demo 单实例多用户）时，
+    /// 界面据此区分"本浏览器发出的"与"同一节点其他浏览器发出的"，从而正确左右分列。
+    #[serde(default)]
+    pub client_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,7 +380,7 @@ pub struct SocialPlugin {
     discovery_topic: String,
     tick: u64,
     /// 待上传的附件：req_id -> (channel, attachment 元数据, caption)
-    pending_uploads: BTreeMap<String, (String, Attachment, String)>,
+    pending_uploads: BTreeMap<String, (String, Attachment, String, String)>,
     /// 待下载（接收）的附件：req_id -> (channel, attachment, from)
     pending_downloads: BTreeMap<String, (String, Attachment, String)>,
     /// 头像下载中：req_id -> hash
@@ -970,8 +974,20 @@ impl SocialPlugin {
     }
 
     fn cmd_send(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
-        let ch_name = args.first().ok_or("用法: social send <频道> <文本...>")?;
-        let text = args[1..].join(" ");
+        let ch_name = args.first().ok_or("用法: social send <频道> <文本...> [--client <会话id>]")?;
+        let mut client_id = String::new();
+        let mut parts: Vec<&str> = Vec::new();
+        let mut i = 1;
+        while i < args.len() {
+            if args[i] == "--client" {
+                i += 1;
+                client_id = args.get(i).map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect()).unwrap_or_default();
+            } else {
+                parts.push(args[i].as_str());
+            }
+            i += 1;
+        }
+        let text = parts.join(" ");
         if text.trim().is_empty() {
             return Err("消息内容不能为空".into());
         }
@@ -984,6 +1000,7 @@ impl SocialPlugin {
             text: text.clone(),
             attachments: Vec::new(),
             received_ms: 0,
+            client_id: client_id.clone(),
         };
         cx.effect(eff_gossip_send(
             &ch.topic,
@@ -997,7 +1014,7 @@ impl SocialPlugin {
             }),
         ));
         self.push_message(&ch.name, msg.clone());
-        cx.effect(eff_notify("social/message", json!({"channel": ch.name, "from": msg.from, "nickname": msg.nickname, "text": text, "mine": true, "ts_ms": msg.ts_ms})));
+        cx.effect(eff_notify("social/message", json!({"channel": ch.name, "from": msg.from, "nickname": msg.nickname, "text": text, "mine": true, "client": client_id, "ts_ms": msg.ts_ms})));
         Ok(json!({"sent": true, "channel": ch.name, "ts_ms": msg.ts_ms}))
     }
 
@@ -1005,12 +1022,17 @@ impl SocialPlugin {
         let mut ch_name: Option<String> = None;
         let mut path: Option<String> = None;
         let mut caption = String::new();
+        let mut client_id = String::new();
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
                 "--text" | "--caption" => {
                     i += 1;
                     caption = args.get(i).cloned().ok_or("--text 需要参数")?;
+                }
+                "--client" => {
+                    i += 1;
+                    client_id = args.get(i).map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect()).unwrap_or_default();
                 }
                 a if a.starts_with("--") => return Err(format!("未知参数: {a}")),
                 a => {
@@ -1041,7 +1063,7 @@ impl SocialPlugin {
         let kind = kind_from_name(&file_name).to_string();
         let att = Attachment { hash: String::new(), name: file_name.clone(), mime: mime_from_name(&file_name).to_string(), size, kind: kind.clone(), path: None };
         let req_id = format!("up-{}", self.host.random_hex(8));
-        self.pending_uploads.insert(req_id.clone(), (ch.name.clone(), att.clone(), caption));
+        self.pending_uploads.insert(req_id.clone(), (ch.name.clone(), att.clone(), caption, client_id));
         cx.effect(eff_blob_add(&req_id, &path));
         Ok(json!({"uploading": true, "req_id": req_id, "channel": ch.name, "file": file_name, "size": size, "kind": kind}))
     }
@@ -1378,7 +1400,7 @@ impl SocialPlugin {
                 if is_duplicate_message(self.messages.get(&ch.name).map(|v| v.as_slice()).unwrap_or(&[]), from, msg_ts, &text) {
                     return;
                 }
-                let msg = Message { ts_ms: msg_ts, from: from.to_string(), nickname: nick.clone(), mine: false, text: text.clone(), attachments: atts.clone(), received_ms: 0 };
+                let msg = Message { ts_ms: msg_ts, from: from.to_string(), nickname: nick.clone(), mine: false, text: text.clone(), attachments: atts.clone(), received_ms: 0, client_id: String::new() };
                 self.push_message(&ch.name, msg);
                 cx.effect(eff_notify(
                     "social/message",
@@ -1410,7 +1432,7 @@ impl SocialPlugin {
             }
             return;
         }
-        let Some((ch_name, mut att, caption)) = self.pending_uploads.remove(&req_id) else { return };
+        let Some((ch_name, mut att, caption, client_id)) = self.pending_uploads.remove(&req_id) else { return };
         let ok = ev.get("ok").and_then(Value::as_bool) == Some(true);
         if !ok {
             cx.effect(eff_notify("social/upload_failed", json!({"channel": ch_name, "file": att.name, "error": ev.get("error").cloned().unwrap_or(Value::Null)})));
@@ -1423,7 +1445,7 @@ impl SocialPlugin {
             return;
         };
         let now = self.host.now_ms();
-        let msg = Message { ts_ms: now, from: self.node_id(), nickname: self.display_nick(&ch), mine: true, text: caption.clone(), attachments: vec![att.clone()], received_ms: 0 };
+        let msg = Message { ts_ms: now, from: self.node_id(), nickname: self.display_nick(&ch), mine: true, text: caption.clone(), attachments: vec![att.clone()], received_ms: 0, client_id: client_id.clone() };
         cx.effect(eff_gossip_send(
             &ch.topic,
             json!({
@@ -1437,7 +1459,7 @@ impl SocialPlugin {
             }),
         ));
         self.push_message(&ch.name, msg);
-        cx.effect(eff_notify("social/message", json!({"channel": ch.name, "mine": true, "text": caption, "ts_ms": now, "attachments": [{"name": att.name, "kind": att.kind, "size": att.size, "hash": att.hash}]})));
+        cx.effect(eff_notify("social/message", json!({"channel": ch.name, "mine": true, "client": client_id, "text": caption, "ts_ms": now, "attachments": [{"name": att.name, "kind": att.kind, "size": att.size, "hash": att.hash}]})));
     }
 
     fn handle_blob_downloaded(&mut self, ev: &Value, cx: &mut Ctx) {
@@ -1801,7 +1823,7 @@ mod tests {
 
     #[test]
     fn dedups_duplicate_messages() {
-        let mk = |from: &str, ts: u64, text: &str| Message { ts_ms: ts, from: from.into(), nickname: "n".into(), mine: false, text: text.into(), attachments: vec![], received_ms: 0 };
+        let mk = |from: &str, ts: u64, text: &str| Message { ts_ms: ts, from: from.into(), nickname: "n".into(), mine: false, text: text.into(), attachments: vec![], received_ms: 0, client_id: String::new() };
         let mut v = vec![mk("a", 1000, "hi"), mk("b", 1000, "hi"), mk("a", 1000, "hi"), mk("a", 1001, "hi"), mk("a", 1000, "yo")];
         dedup_messages(&mut v);
         assert_eq!(v.len(), 4);
@@ -1812,7 +1834,7 @@ mod tests {
     #[test]
     fn trims_messages() {
         let mut v: Vec<Message> = (0..MAX_MESSAGES_PER_CHANNEL + 10)
-            .map(|i| Message { ts_ms: i as u64, from: "n".into(), nickname: "x".into(), mine: false, text: format!("{i}"), attachments: vec![], received_ms: 0 })
+            .map(|i| Message { ts_ms: i as u64, from: "n".into(), nickname: "x".into(), mine: false, text: format!("{i}"), attachments: vec![], received_ms: 0, client_id: String::new() })
             .collect();
         trim_messages(&mut v);
         assert_eq!(v.len(), MAX_MESSAGES_PER_CHANNEL);

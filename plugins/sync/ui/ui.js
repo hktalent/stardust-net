@@ -40,7 +40,54 @@ window.syncNow = async (id) => { try{ await call('sync','now', id || ''); toast(
 let __sdAlive = true;
 SD.on({
   show: async () => { await refreshSync(); },
-  destroy: () => { __sdAlive = false; },
+  destroy: () => { __sdAlive = false; const m = $('sy-share-dlg'); if(m && m.parentNode === document.body) m.remove(); },
   event: (topic) => { if (topic.startsWith('sync/event') && state.view === 'sync') refreshSync(); },
 });
 setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'sync') return; refreshSync().catch(()=>{}); }, 6000);
+
+/* ---- 右键菜单：在社交聊天等任意上下文里快速分享目录（注册到核心通用右键菜单，卸载即移除） ---- */
+let __syShareCtx = null;
+function sySynthSecret(){
+  try{ const b = new Uint8Array(9); crypto.getRandomValues(b); return Array.from(b, x => x.toString(16).padStart(2,'0')).join(''); }catch(e){ return Math.random().toString(16).slice(2, 14); }
+}
+function sySynthId(){
+  try{ const b = new Uint8Array(3); crypto.getRandomValues(b); return 'share-' + Array.from(b, x => x.toString(16).padStart(2,'0')).join(''); }catch(e){ return 'share-' + Math.random().toString(16).slice(2, 8); }
+}
+window.syncShareReroll = () => { if($('sy-sh-id')) $('sy-sh-id').value = sySynthId(); if($('sy-sh-secret')) $('sy-sh-secret').value = sySynthSecret(); };
+window.closeSyncShare = () => { const m = $('sy-share-dlg'); if(m) m.hidden = true; __syShareCtx = null; };
+window.openSyncShare = (ctx) => {
+  __syShareCtx = ctx || {};
+  const m = $('sy-share-dlg'); if(!m) return;
+  const who = (ctx && ctx.nickname) ? ctx.nickname : ((ctx && ctx.nodeId) ? String(ctx.nodeId).slice(0,12) + '…' : '');
+  $('sy-share-hint').textContent = who ? t('sync.shareWith',{who}) + ' · ' + t('sync.shareNoServer') : t('sync.shareNoServer');
+  const paths = (state.sync.folders || []).map(f => f.path);
+  $('sy-sh-paths').innerHTML = paths.map(p => `<option value="${esc(p)}"></option>`).join('');
+  if(paths.length && !$('sy-sh-path').value) $('sy-sh-path').value = paths[0];
+  if(!$('sy-sh-id').value.trim()) syncShareReroll();
+  // 浮层挂到 body：同步子模块视图未显示时，从社交聊天右键也能看到弹窗
+  if(m.parentNode !== document.body) document.body.appendChild(m);
+  m.hidden = false;
+  setTimeout(() => { try{ ($('sy-sh-path') || $('sy-sh-id')).focus(); }catch(e){} }, 30);
+};
+window.submitSyncShare = async () => {
+  const path = $('sy-sh-path').value.trim(); const id = $('sy-sh-id').value.trim(); const secret = $('sy-sh-secret').value.trim();
+  if(!path || !id || !secret){ toast(t('sync.shareMissing'),'err'); return; }
+  if(secret.length < 6){ toast(t('sync.needAll'),'err'); return; }
+  try{
+    const r = await call('sync','add', path, '--id', id, '--secret', secret);
+    const inv = `【星尘之网 · 工作成果同步】目录ID: ${r.id} 同步密码: ${secret}（在「工作成果同步」里添加相同目录ID+密码即可异地自动同步）`;
+    try{ await navigator.clipboard.writeText(inv); }catch(e){}
+    let inserted = false;
+    const inp = document.getElementById('msg-text');
+    if(inp){ inp.value = (inp.value ? inp.value + ' ' : '') + inv; inserted = true; try{ inp.focus(); }catch(e){} }
+    toast(inserted ? t('sync.shareDone',{id:r.id}) : t('sync.shareCopied',{id:r.id}), 'ok');
+    closeSyncShare();
+    refreshSync().catch(()=>{});
+  }catch(e){ toast(e.message,'err'); }
+};
+SD.core.contextMenu.register((ctx) => {
+  if(!ctx) return [];
+  const ok = ctx.type === 'social.message' || ctx.type === 'social.chat' || ctx.type === 'sync.folder';
+  if(!ok) return [];
+  return [{ id: 'sync.shareDir', icon: '📁', label: t('sync.shareMenu'), action: (c) => window.openSyncShare(c || ctx) }];
+});

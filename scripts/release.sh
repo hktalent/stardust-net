@@ -36,7 +36,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-PLUGINS=(social tunnel sync dedup rcm mplay)
+PLUGINS=(social tunnel sync dedup rcm mplay assist)
 BUILD=1
 SIGN=0
 DOCKER_LINUX=0
@@ -79,7 +79,7 @@ EXT="$(host_ext)"
 if [ "$BUILD" = 1 ]; then
   echo "[1/4] cargo build --release (core + submodules)"
   cargo build --release -p stardust-net -p stardust-plugin-social -p stardust-plugin-tunnel \
-    -p stardust-plugin-sync -p stardust-plugin-dedup -p stardust-plugin-rcm -p stardust-plugin-mplay >/dev/null
+    -p stardust-plugin-sync -p stardust-plugin-dedup -p stardust-plugin-rcm -p stardust-plugin-mplay -p stardust-plugin-assist >/dev/null
 fi
 
 echo "[2/4] staging host artifacts ($HOST)"

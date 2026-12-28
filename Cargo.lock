@@ -3390,6 +3390,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "stardust-plugin-assist"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "stardust-sdk",
+]
+
+[[package]]
 name = "stardust-plugin-dedup"
 version = "0.1.0"
 dependencies = [

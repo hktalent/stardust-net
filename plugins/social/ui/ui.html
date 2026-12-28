@@ -17,7 +17,7 @@
           </div>
 
           <div class="col chatcol">
-            <div class="card chat" id="chat-card">
+            <div class="card chat" id="chat-card" data-ctx="social.chat">
               <div class="chat-head">
                 <b id="chat-title" data-i="social.chat.none">未选择频道</b>
                 <span id="chat-badges"></span>
@@ -26,9 +26,18 @@
                 <button class="sm ghost" onclick="loadMessages()" data-i="social.chat.refresh">刷新消息</button>
               </div>
               <div class="chat-tools">
-                <label class="check sm" id="ttl-label"><input type="checkbox" id="ttl-on" checked onchange="applyTtlSetting()"> <span data-i="social.ttlLabel">收到后自动删除</span></label>
-                <input type="number" id="ttl-secs" min="1" max="86400" step="1" value="60" onchange="applyTtlSetting()">
-                <span class="sm muted" data-i="social.ttlUnit">秒后（默认 60）</span>
+                <!-- 自动删除：平时只显示一个 ⏱ 图标，鼠标悬停 / 聚焦时弹出设置浮层 -->
+                <div class="ttl-wrap" id="ttl-wrap" tabindex="0">
+                  <span class="ttl-icon sm ghost" id="ttl-label" data-i-title="social.ttlTip" title="自动删除">⏱<span id="ttl-badge">60s</span></span>
+                  <div class="ttl-pop" id="ttl-pop">
+                    <label class="check sm"><input type="checkbox" id="ttl-on" checked onchange="applyTtlSetting()"> <span data-i="social.ttlLabel">收到后自动删除</span></label>
+                    <div class="row" style="gap:6px;flex-wrap:nowrap">
+                      <input type="number" id="ttl-secs" min="1" max="86400" step="1" value="60" onchange="applyTtlSetting()">
+                      <span class="sm muted" data-i="social.ttlUnit">秒后（默认 60）</span>
+                    </div>
+                    <div class="hint" data-i="social.ttlTip">每条消息从本机收到时开始倒计时，到期自动从聊天记录中删除；取消勾选即关闭自动删除。</div>
+                  </div>
+                </div>
                 <label class="check sm" title="同频道有人在线或收到新消息时播放提示音"><input type="checkbox" id="snd-on" checked onchange="toggleSound()"> <span data-i="social.soundLabel">提示音</span></label>
                 <span class="spacer"></span>
                 <button class="sm danger" onclick="clearMessages()" data-i="social.clearMsgs">清空消息</button>

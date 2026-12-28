@@ -20,3 +20,23 @@
           <h3><span data-i="sync.folders">同步目录</span> <span class="sub" id="sync-summary"></span><span class="spacer"></span><button class="sm ghost" onclick="refreshSync()" data-i="btn.refresh">刷新</button></h3>
           <div id="sync-list"></div>
         </div>
+
+<!-- 右键快速分享目录（由社交聊天/任意上下文右键菜单打开；全部逻辑在本子模块内） -->
+<div class="sy-modal" id="sy-share-dlg" hidden onclick="if(event.target===this)closeSyncShare()">
+  <div class="sy-dialog" role="dialog" aria-modal="true">
+    <div class="sy-dialog-head"><b data-i="sync.shareTitle">分享目录并开始异地同步</b><button class="sy-x" onclick="closeSyncShare()">×</button></div>
+    <div class="sy-hint" id="sy-share-hint"></div>
+    <label class="f"><span data-i="sync.path">本地目录路径</span><input type="text" id="sy-sh-path" list="sy-sh-paths" placeholder="/Users/you/work/project"></label>
+    <datalist id="sy-sh-paths"></datalist>
+    <div class="row">
+      <label class="f" style="flex:1"><span data-i="sync.id">目录 ID</span><input type="text" id="sy-sh-id"></label>
+      <label class="f" style="flex:1"><span data-i="sync.secret">同步密码（≥6 位）</span><input type="text" id="sy-sh-secret"></label>
+    </div>
+    <div class="sy-hint" data-i="sync.shareHint">目录 ID + 同步密码会写入邀请语并插入聊天输入框；对方添加相同 ID 与密码后，两个目录自动通过加密 P2P 同步。</div>
+    <div class="row" style="justify-content:flex-end">
+      <button class="sm ghost" onclick="closeSyncShare()" data-i="sync.cancel">取消</button>
+      <button class="sm" onclick="syncShareReroll()" data-i="sync.reroll">换一组随机 ID/密码</button>
+      <button class="primary sm" onclick="submitSyncShare()" data-i="sync.shareGo">创建并复制邀请</button>
+    </div>
+  </div>
+</div>

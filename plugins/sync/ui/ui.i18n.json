@@ -36,7 +36,18 @@
   "sync.triggered": "已触发扫描与广播",
   "sync.filesN": "{n} 个",
   "sync.interval": "每 {n} 秒自动扫描",
-  "sync.count": "{n} 个目录"
+  "sync.count": "{n} 个目录",
+  "sync.shareMenu": "通过「工作成果同步」分享目录…",
+  "sync.shareTitle": "分享目录并开始异地同步",
+  "sync.shareHint": "目录 ID + 同步密码会写入邀请语并插入聊天输入框；对方添加相同 ID 与密码后，两个目录自动通过加密 P2P 同步。",
+  "sync.shareWith": "分享给：{who} · 右键来自聊天上下文",
+  "sync.shareNoServer": "本机需要填一个绝对路径目录；建议用专门的工作目录。无需中心服务器。",
+  "sync.cancel": "取消",
+  "sync.reroll": "换一组随机 ID/密码",
+  "sync.shareGo": "创建并复制邀请",
+  "sync.shareDone": "已创建同步目录 {id}；邀请已复制并填入聊天输入框（点发送即可）",
+  "sync.shareCopied": "已创建同步目录 {id}，邀请已复制到剪贴板",
+  "sync.shareMissing": "请填写目录路径、目录 ID 和同步密码"
  },
  "en": {
   "sync.add": "Add a sync folder",
@@ -75,6 +86,17 @@
   "sync.triggered": "Scan and broadcast triggered",
   "sync.filesN": "{n} files",
   "sync.interval": "auto-scan every {n}s",
-  "sync.count": "{n} folders"
+  "sync.count": "{n} folders",
+  "sync.shareMenu": "Share a folder via Work Sync…",
+  "sync.shareTitle": "Share a folder and start remote sync",
+  "sync.shareHint": "Folder ID + sync password are written into an invite and inserted into the chat input. A peer who adds the same ID and password syncs both folders automatically over encrypted P2P.",
+  "sync.shareWith": "Sharing with: {who} · opened from chat context",
+  "sync.shareNoServer": "Enter an absolute local folder path on this machine; a dedicated work folder is recommended. No central server required.",
+  "sync.cancel": "Cancel",
+  "sync.reroll": "Reroll ID/password",
+  "sync.shareGo": "Create & copy invite",
+  "sync.shareDone": "Sync folder {id} created; invite copied and inserted into the chat input (press Send)",
+  "sync.shareCopied": "Sync folder {id} created; invite copied to clipboard",
+  "sync.shareMissing": "Folder path, folder ID and sync password are required"
  }
 }

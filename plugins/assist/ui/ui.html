@@ -1,0 +1,56 @@
+<div class="assist">
+  <div class="grid g2" style="margin-bottom:16px">
+    <div class="card">
+      <h3><span data-i="assist.start">发起远程协助</span> <span class="sub" data-i="assist.startSub">让对方无需密码实时查看并操作本机</span></h3>
+      <div class="grid" style="gap:10px">
+        <label class="f"><span data-i="assist.peer">对方节点 ID（从聊天对象头像右键可自动填入）</span>
+          <input type="text" id="as-peer" data-i-ph="assist.peerPh" placeholder="对方的 64 位节点 ID（仪表盘 → 节点票据里复制）">
+        </label>
+        <label class="f"><span data-i="assist.note">说明（可选）</span>
+          <input type="text" id="as-note" data-i-ph="assist.notePh" placeholder="例如：帮我看下这个报错">
+        </label>
+        <div class="row"><button class="primary" onclick="assistSubmitInvite(false)" data-i="assist.inviteBtn">发起远程协助</button></div>
+        <div class="hint" data-i="assist.startHint">发起后本机自动启动只监听 127.0.0.1 的远程桌面服务，并通过加密 P2P 通知对方；对方在「远程协助」里点击「接受」即可实时查看/操作本机桌面。任何地方右键 →「发起远程协助」也可以。</div>
+      </div>
+    </div>
+    <div class="card">
+      <h3><span data-i="assist.how">工作方式</span> <span class="sub" data-i="assist.howSub">本地服务 + P2P 流映射</span></h3>
+      <div class="hint" data-i="assist.how1">1. 发起方启动本地远程桌面网关（实时画面 + 鼠标/键盘注入），仅回环监听。</div>
+      <div class="hint" data-i="assist.how2">2. 邀请经加密 gossip 发给对方节点 ID（携带会话 sid + 一次性 token），不落任何服务器。</div>
+      <div class="hint" data-i="assist.how3">3. 对方点击「接受」后，本机开一个回环端口，把浏览器连接经加密 P2P 流映射到发起方本地服务。</div>
+      <div class="hint" data-i="assist.how4">4. 首次在本机注入鼠标/键盘时，macOS 需在「系统设置 → 隐私与安全性 → 辅助功能」授权终端/星尘之网。</div>
+    </div>
+  </div>
+  <div class="card">
+    <h3><span data-i="assist.sessions">远程协助会话</span> <span class="sub" id="as-summary"></span><span class="spacer"></span><button class="sm ghost" onclick="refreshAssist()" data-i="btn.refresh">刷新</button></h3>
+    <div id="as-sessions"></div>
+  </div>
+
+  <!-- 右键/任意位置发起远程协助浮层 -->
+  <div class="as-modal" id="as-invite-dlg" hidden onclick="if(event.target===this)assistCloseInvite()">
+    <div class="as-dialog" role="dialog" aria-modal="true">
+      <div class="as-dialog-head"><b data-i="assist.dlgTitle">发起远程协助</b><button class="as-x" onclick="assistCloseInvite()">×</button></div>
+      <div class="as-who" id="as-dlg-who"></div>
+      <label class="f"><span data-i="assist.peer">对方节点 ID</span><input type="text" id="as-dlg-peer"></label>
+      <label class="f"><span data-i="assist.note">说明（可选）</span><input type="text" id="as-dlg-note" data-i-ph="assist.notePh" placeholder="例如：帮我看下这个报错"></label>
+      <div class="hint" data-i="assist.startHint">发起后本机自动启动只监听 127.0.0.1 的远程桌面服务，并通过加密 P2P 通知对方；对方在「远程协助」里点击「接受」即可实时查看/操作本机桌面。任何地方右键 →「发起远程协助」也可以。</div>
+      <div class="row" style="justify-content:flex-end">
+        <button class="sm ghost" onclick="assistCloseInvite()" data-i="assist.cancel">取消</button>
+        <button class="primary sm" onclick="assistSubmitInvite(true)" data-i="assist.inviteBtn">发起远程协助</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 收到远程协助邀请浮层 -->
+  <div class="as-modal" id="as-incoming-dlg" hidden onclick="if(event.target===this)assistHideIncoming()">
+    <div class="as-dialog" role="dialog" aria-modal="true">
+      <div class="as-dialog-head"><b data-i="assist.incomingTitle">收到远程协助邀请</b><button class="as-x" onclick="assistHideIncoming()">×</button></div>
+      <div id="as-incoming-info" class="as-who"></div>
+      <div class="hint" data-i="assist.incomingHint">对方请求你查看并操作他/她的桌面（无需密码）。点击「接受」将立刻建立加密 P2P 远程协助连接。</div>
+      <div class="row" style="justify-content:flex-end">
+        <button class="sm danger" id="as-in-decline" onclick="assistIncomingDecline()" data-i="assist.decline">拒绝</button>
+        <button class="primary sm" id="as-in-accept" onclick="assistIncomingAccept()" data-i="assist.acceptOpen">接受并打开画面</button>
+      </div>
+    </div>
+  </div>
+</div>

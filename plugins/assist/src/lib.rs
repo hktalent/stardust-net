@@ -1,0 +1,643 @@
+//! 星尘之网子程序：远程协助（Remote Assistance）。
+//!
+//! 设计（全部在本子模块内完成，不修改核心；通过核心通用能力注册到主程序）：
+//! - 发起方（"我"）右键聊天对象或任意位置 → 发起远程协助：本机先启动一个只监听 127.0.0.1 的
+//!   远程桌面网关（内置 Python 助手：浏览器实时 MJPEG 画面 + 鼠标/键盘注入），拿到本地服务地址；
+//! - 发起方经星尘之网加密 gossip 向目标节点的 node_id 发送邀请（携带会话 sid 与一次性随机 token）；
+//! - 目标节点收到邀请后点击「接受」，本子模块调用核心 `bridge_listen` 在本机开一个回环端口，
+//!   把浏览器 HTTP 请求经加密 P2P 应用流转发到发起方的本地远程桌面服务；发起方收到 `stream_in`
+//!   时校验 sid + token + 对端节点，通过后才把流接到本机远程桌面服务；
+//! - 无需额外密码：接受动作本身就是授权；会话可随时结束（结束即杀掉本地助手并通知对端）。
+//!
+//! 该子模块默认不加载，由用户在控制台/CLI 按需加载；卸载时其界面、右键菜单与本地助手全部清理。
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use stardust_sdk::{eff_gossip_join, eff_gossip_send, eff_notify, eff_stream_close, Ctx, Host, Plugin};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const PLUGIN_NAME: &str = "assist";
+const SIGNAL_DOMAIN: &str = "stardust.assist.signal.v1";
+const INVITE_TTL_MS: u64 = 10 * 60 * 1000;
+const HELPER_SRC: &str = include_str!("../helper/assist_helper.py");
+
+pub fn meta() -> Value {
+    json!({
+        "name": PLUGIN_NAME,
+        "title": {"zh": "远程协助", "en": "Remote Assistance"},
+        "description": {
+            "zh": "远程协助：右键任意位置或聊天对象即可向对方发起邀请；对方点击接受后无需密码，通过加密 P2P 流实时查看并操作发起方桌面（本机启动远程桌面服务并映射）。",
+            "en": "Remote assistance: right-click anywhere or a chat peer to invite them; once they accept, they can view and control the initiator's desktop in real time without a password over an encrypted P2P stream (a local remote-desktop service is started and mapped)."
+        },
+        "icon": "🤝",
+        "category": "remote-access",
+        "version": env!("CARGO_PKG_VERSION"),
+        "upstream": "https://github.com/hktalent/stardust-net",
+        "tags": ["remote", "assist", "desktop", "control", "screen", "p2p"],
+        "default_loaded": false,
+        "local_only": false,
+        "needs_external_service": false,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub sid: String,
+    /// host = 发起方（桌面被查看/操作）；viewer = 接受方（查看/操作对方桌面）
+    pub role: String,
+    pub peer: String,
+    #[serde(default)]
+    pub peer_nick: String,
+    #[serde(default)]
+    pub my_nick: String,
+    #[serde(default)]
+    pub note: String,
+    /// pending | active | declined | ended | expired
+    pub status: String,
+    pub token: String,
+    pub created_ms: u64,
+    #[serde(default)]
+    pub local_service: String,
+    #[serde(default)]
+    pub local_url: String,
+    #[serde(default)]
+    pub bridge_req: String,
+}
+
+/// 校验 host:port 形式的本机/内网目标（仅允许回环或私有地址由策略决定，这里做基本格式校验）。
+pub fn valid_target(t: &str) -> bool {
+    let t = t.trim();
+    let Some((host, port)) = t.rsplit_once(':') else { return false };
+    if host.is_empty() || host.len() > 255 || host.contains(char::is_whitespace) {
+        return false;
+    }
+    matches!(port.parse::<u16>(), Ok(p) if p > 0)
+}
+
+/// 校验节点 ID / 票据参数：非空、无空白、长度受限。
+pub fn valid_peer_arg(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// 从参数列表中解析 `--flag value` / 位置参数。
+fn parse_args(args: &[String], flags: &[&str]) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut pos = Vec::new();
+    let mut map = BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(k) = a.strip_prefix("--") {
+            if flags.contains(&k) {
+                if let Some(v) = args.get(i + 1) {
+                    map.insert(k.to_string(), v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            map.insert(k.to_string(), "1".into());
+        } else {
+            pos.push(a.clone());
+        }
+        i += 1;
+    }
+    (pos, map)
+}
+
+fn pick_free_port() -> Result<u16, String> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("分配本地端口失败: {e}"))?;
+    let p = l.local_addr().map_err(|e| e.to_string())?.port();
+    drop(l);
+    Ok(p)
+}
+
+fn python_bin() -> Result<String, String> {
+    for name in ["python3", "python"] {
+        if Command::new(name)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Ok(name.to_string());
+        }
+    }
+    Err("未找到 python3/python：远程协助的本地网关需要 Python 3（macOS/Linux 通常自带；Windows 请安装 python3）".into())
+}
+
+pub struct AssistPlugin {
+    host: Host,
+    topic: String,
+    sessions: BTreeMap<String, Session>,
+    children: BTreeMap<String, Child>,
+    tick: u64,
+    last_prune_ms: u64,
+}
+
+impl AssistPlugin {
+    fn node_id(&self) -> String {
+        self.host.node_info().get("node_id").and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    fn save(&self) {
+        let list: Vec<&Session> = self.sessions.values().collect();
+        self.host.kv_set("sessions", &json!(list));
+    }
+
+    fn now(&self) -> u64 {
+        self.host.now_ms()
+    }
+
+    fn signal(&self, cx: &mut Ctx, kind: &str, sess: &Session) {
+        let mut v = json!({
+            "t": kind,
+            "to": sess.peer,
+            "from": self.node_id(),
+            "sid": sess.sid,
+            "ts": self.now(),
+        });
+        if kind == "invite" {
+            v["token"] = json!(sess.token);
+            v["nick"] = json!(sess.my_nick);
+            v["note"] = json!(sess.note);
+            v["service"] = json!("local-remote-desktop");
+        }
+        cx.effect(eff_gossip_send(&self.topic, v));
+    }
+
+    fn spawn_helper(&self, sid: &str) -> Result<(String, Child), String> {
+        let dir = std::path::PathBuf::from(self.host.storage_dir());
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建子模块数据目录失败: {e}"))?;
+        let script = dir.join("assist_helper.py");
+        let changed = std::fs::read_to_string(&script).map(|s| s != HELPER_SRC).unwrap_or(true);
+        if changed {
+            let mut f = std::fs::File::create(&script).map_err(|e| format!("写入远程助手脚本失败: {e}"))?;
+            f.write_all(HELPER_SRC.as_bytes()).map_err(|e| format!("写入远程助手脚本失败: {e}"))?;
+        }
+        let py = python_bin()?;
+        let port = pick_free_port()?;
+        let mut child = Command::new(&py)
+            .arg(&script)
+            .arg("--port")
+            .arg(port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动本地远程桌面服务失败（{py}）: {e}"))?;
+        // 等待本地服务就绪（最多约 2.5 秒）
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(st)) = child.try_wait() {
+                return Err(format!("本地远程桌面服务启动后立即退出（状态 {st}），请确认 Python 可用"));
+            }
+            if std::net::TcpStream::connect_timeout(
+                &format!("127.0.0.1:{port}").parse().unwrap(),
+                Duration::from_millis(120),
+            )
+            .is_ok()
+            {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        if !ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("本地远程桌面服务在 2.5 秒内未就绪".into());
+        }
+        self.host.log("info", &format!("[assist] 本地远程桌面服务已启动 sid={sid} -> 127.0.0.1:{port}"));
+        Ok((format!("127.0.0.1:{port}"), child))
+    }
+
+    fn kill_helper(&mut self, sid: &str) {
+        if let Some(mut c) = self.children.remove(sid) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn cmd_invite(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        let (pos, flags) = parse_args(args, &["note", "target", "nick", "peer"]);
+        let peer = flags.get("peer").cloned().or_else(|| pos.first().cloned()).ok_or(
+            "用法: assist invite <对方节点ID> [--note 说明] [--target host:port] [--nick 我的昵称]",
+        )?;
+        let peer = peer.trim().to_string();
+        if !valid_peer_arg(&peer) {
+            return Err("对方节点 ID 非法（应为 64 位节点 ID 或节点票据，不能含空白）".into());
+        }
+        // 同一对端已有未结束的主动会话：直接返回，避免重复启动多个本地服务
+        if let Some(s) = self.sessions.values().find(|s| s.role == "host" && s.peer == peer && matches!(s.status.as_str(), "pending" | "active")) {
+            return Ok(self.session_view(s));
+        }
+        let sid = format!("as-{}", self.host.random_hex(6));
+        let token = self.host.random_hex(16);
+        let me = self.node_id();
+        let nick = flags.get("nick").cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("节点 {}", me.chars().take(8).collect::<String>()));
+        let (service, child) = if let Some(t) = flags.get("target") {
+            let t = t.trim().to_string();
+            if !valid_target(&t) {
+                return Err(format!("--target 格式应为 host:port，例如 127.0.0.1:5900（收到 {t}）"));
+            }
+            (t, None)
+        } else {
+            let (target, child) = self.spawn_helper(&sid)?;
+            (target, Some(child))
+        };
+        let sess = Session {
+            sid: sid.clone(),
+            role: "host".into(),
+            peer,
+            peer_nick: String::new(),
+            my_nick: nick,
+            note: flags.get("note").cloned().unwrap_or_default().chars().take(200).collect(),
+            status: "pending".into(),
+            token,
+            created_ms: self.now(),
+            local_service: service,
+            local_url: String::new(),
+            bridge_req: String::new(),
+        };
+        if let Some(c) = child {
+            self.children.insert(sid.clone(), c);
+        }
+        self.sessions.insert(sid.clone(), sess.clone());
+        self.save();
+        self.signal(cx, "invite", &sess);
+        cx.effect(eff_notify("assist/sessions", json!({"action": "invited", "sid": sid, "peer": sess.peer})));
+        let mut out = self.session_view(&sess);
+        out["message"] = json!("已向对方发送远程协助邀请；对方点击「接受」后即可无需密码实时查看/操作本机");
+        Ok(out)
+    }
+
+    fn cmd_accept(&mut self, sid: &str, cx: &mut Ctx) -> Result<Value, String> {
+        let Some(s) = self.sessions.get(sid).cloned() else { return Err(format!("未找到远程协助会话 {sid}")) };
+        if s.role != "viewer" || s.status != "pending" {
+            return Err(format!("会话 {sid} 当前状态为 {}，无法接受", s.status));
+        }
+        let req_id = format!("assist-{}-{}", sid, self.now());
+        let resp = self.host.call(json!({
+            "op": "bridge_listen",
+            "req_id": req_id,
+            "bind": "127.0.0.1:0",
+            "peer": s.peer,
+            "plugin": PLUGIN_NAME,
+            "proto": "assist",
+            "meta": {"sid": sid, "token": s.token},
+        }));
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(format!("建立本地远程协助映射失败: {}", resp.get("error").cloned().unwrap_or(Value::Null)));
+        }
+        let addr = resp.pointer("/data/addr").and_then(Value::as_str).unwrap_or("").to_string();
+        if addr.is_empty() {
+            return Err("核心未返回本地映射地址".into());
+        }
+        let sess = self.sessions.get_mut(sid).unwrap();
+        sess.status = "active".into();
+        // 优先用 127.0.0.1 形式给浏览器
+        sess.local_url = format!("http://{}", addr.replace("0.0.0.0", "127.0.0.1"));
+        sess.bridge_req = req_id;
+        let sess = sess.clone();
+        self.save();
+        self.signal(cx, "accept", &sess);
+        cx.effect(eff_notify("assist/sessions", json!({"action": "accepted", "sid": sid, "url": sess.local_url})));
+        Ok(self.session_view(&sess))
+    }
+
+    fn cmd_end(&mut self, sid: &str, cx: &mut Ctx) -> Result<Value, String> {
+        let Some(mut s) = self.sessions.get(sid).cloned() else { return Err(format!("未找到远程协助会话 {sid}")) };
+        self.kill_helper(sid);
+        if !s.bridge_req.is_empty() {
+            let _ = self.host.call(json!({"op": "bridge_close", "req_id": s.bridge_req}));
+            s.bridge_req.clear();
+        }
+        s.status = "ended".into();
+        self.sessions.insert(sid.to_string(), s.clone());
+        self.save();
+        self.signal(cx, "end", &s);
+        cx.effect(eff_notify("assist/sessions", json!({"action": "ended", "sid": sid})));
+        Ok(self.session_view(&s))
+    }
+
+    fn session_view(&self, s: &Session) -> Value {
+        let mut v = json!({
+            "sid": s.sid,
+            "role": s.role,
+            "peer": s.peer,
+            "peer_nick": s.peer_nick,
+            "my_nick": s.my_nick,
+            "note": s.note,
+            "status": s.status,
+            "created_ms": s.created_ms,
+            "local_service": s.local_service,
+            "local_url": s.local_url,
+            "bridge_req": s.bridge_req,
+        });
+        if s.role == "viewer" {
+            v["remote"] = json!(s.peer);
+        }
+        v
+    }
+
+    fn cmd_sessions(&self) -> Value {
+        let me = self.node_id();
+        let mut items: Vec<Value> = self.sessions.values().map(|s| self.session_view(s)).collect();
+        items.sort_by(|a, b| b["created_ms"].as_u64().unwrap_or(0).cmp(&a["created_ms"].as_u64().unwrap_or(0)));
+        json!({"node_id": me, "sessions": items, "count": items.len()})
+    }
+
+    fn handle_gossip(&mut self, from: &str, data: &Value, cx: &mut Ctx) {
+        let me = self.node_id();
+        let Some(kind) = data.get("t").and_then(Value::as_str) else { return };
+        let to = data.get("to").and_then(Value::as_str).unwrap_or("");
+        if to != me || from.is_empty() || from == me {
+            return;
+        }
+        let sid = data.get("sid").and_then(Value::as_str).unwrap_or("").to_string();
+        if sid.is_empty() || sid.len() > 64 || !sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return;
+        }
+        match kind {
+            "invite" => {
+                let token = data.get("token").and_then(Value::as_str).unwrap_or("").to_string();
+                if token.len() < 16 || token.len() > 128 {
+                    return;
+                }
+                if self.sessions.contains_key(&sid) {
+                    return;
+                }
+                let sess = Session {
+                    sid: sid.clone(),
+                    role: "viewer".into(),
+                    peer: from.to_string(),
+                    peer_nick: data.get("nick").and_then(Value::as_str).unwrap_or("").chars().take(64).collect(),
+                    my_nick: String::new(),
+                    note: data.get("note").and_then(Value::as_str).unwrap_or("").chars().take(200).collect(),
+                    status: "pending".into(),
+                    token,
+                    created_ms: self.now(),
+                    local_service: String::new(),
+                    local_url: String::new(),
+                    bridge_req: String::new(),
+                };
+                self.sessions.insert(sid.clone(), sess.clone());
+                self.save();
+                self.host.log("info", &format!("[assist] 收到来自 {from} 的远程协助邀请 sid={sid}"));
+                cx.effect(eff_notify("assist/invite", json!({
+                    "sid": sid, "from": from, "nickname": sess.peer_nick, "note": sess.note, "ts_ms": sess.created_ms
+                })));
+            }
+            "accept" => {
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    if s.role == "host" && s.peer == from && matches!(s.status.as_str(), "pending" | "active") {
+                        s.status = "active".into();
+                        let ev = json!({"action": "accepted", "sid": sid, "peer": from});
+                        self.save();
+                        cx.effect(eff_notify("assist/sessions", ev));
+                    }
+                }
+            }
+            "decline" => {
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    if s.role == "host" && s.peer == from && s.status == "pending" {
+                        s.status = "declined".into();
+                        self.kill_helper(&sid);
+                        let ev = json!({"action": "declined", "sid": sid, "peer": from});
+                        self.save();
+                        cx.effect(eff_notify("assist/sessions", ev));
+                    }
+                }
+            }
+            "end" => {
+                let mut had = false;
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    if s.peer == from && s.status != "ended" {
+                        s.status = "ended".into();
+                        had = true;
+                    }
+                }
+                if had {
+                    self.kill_helper(&sid);
+                    if let Some(req) = self.sessions.get(&sid).map(|s| s.bridge_req.clone()) {
+                        if !req.is_empty() {
+                            let _ = self.host.call(json!({"op": "bridge_close", "req_id": req}));
+                        }
+                    }
+                    self.save();
+                    cx.effect(eff_notify("assist/sessions", json!({"action": "ended", "sid": sid, "peer": from})));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_stream_in(&mut self, handle: u64, peer: &str, proto: &str, meta: &Value, cx: &mut Ctx) {
+        if proto != "assist" {
+            cx.effect(eff_stream_close(handle));
+            return;
+        }
+        let sid = meta.get("sid").and_then(Value::as_str).unwrap_or("");
+        let token = meta.get("token").and_then(Value::as_str).unwrap_or("");
+        let found = self.sessions.values().find(|s| {
+            s.role == "host" && s.sid == sid && s.token == token && s.peer == peer && matches!(s.status.as_str(), "pending" | "active")
+        }).cloned();
+        match found {
+            Some(mut s) => {
+                if s.status == "pending" {
+                    s.status = "active".into();
+                    self.sessions.insert(sid.to_string(), s.clone());
+                    self.save();
+                    cx.effect(eff_notify("assist/sessions", json!({"action": "accepted", "sid": sid, "peer": peer})));
+                }
+                self.host.log("info", &format!("[assist] 已授权对端 {peer} 的远程协助流 #{handle} -> {}", s.local_service));
+                cx.effect(json!({"effect": "stream_connect_tcp", "handle": handle, "target": s.local_service}));
+                cx.effect(eff_notify("assist/active", json!({"sid": sid, "from": peer, "service": s.local_service})));
+            }
+            None => {
+                self.host.log("warn", &format!("[assist] 拒绝未授权/已结束的远程协助流 #{handle}（来自 {peer}，sid={sid}）"));
+                cx.effect(eff_stream_close(handle));
+            }
+        }
+    }
+
+    fn prune(&mut self, cx: &mut Ctx) {
+        let now = self.now();
+        let mut changed = false;
+        let expired: Vec<String> = self
+            .sessions
+            .values()
+            .filter(|s| s.status == "pending" && now.saturating_sub(s.created_ms) > INVITE_TTL_MS)
+            .map(|s| s.sid.clone())
+            .collect();
+        for sid in expired {
+            if let Some(s) = self.sessions.get_mut(&sid) {
+                s.status = "expired".into();
+                changed = true;
+            }
+            self.kill_helper(&sid);
+        }
+        // 清理很早以前结束的会话，避免列表无限增长
+        let before = self.sessions.len();
+        self.sessions.retain(|_, s| {
+            !(matches!(s.status.as_str(), "ended" | "declined" | "expired") && now.saturating_sub(s.created_ms) > 24 * 3600 * 1000)
+        });
+        if changed || self.sessions.len() != before {
+            self.save();
+            cx.effect(eff_notify("assist/sessions", json!({"action": "pruned", "count": self.sessions.len()})));
+        }
+    }
+}
+
+impl Drop for AssistPlugin {
+    fn drop(&mut self) {
+        for (_, mut c) in std::mem::take(&mut self.children) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Plugin for AssistPlugin {
+    fn new(host: Host) -> Self {
+        let topic = host.topic(SIGNAL_DOMAIN, &[]);
+        let stored: Vec<Session> = serde_json::from_value(host.kv_get("sessions")).unwrap_or_default();
+        let mut sessions = BTreeMap::new();
+        for mut s in stored {
+            // 守护进程重启后本地助手/映射已不存在：未结束会话统一标记为 ended
+            if !matches!(s.status.as_str(), "ended" | "declined" | "expired") {
+                s.status = "ended".into();
+            }
+            sessions.insert(s.sid.clone(), s);
+        }
+        AssistPlugin { host, topic, sessions, children: BTreeMap::new(), tick: 0, last_prune_ms: 0 }
+    }
+
+    fn command(&mut self, cmd: &str, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        match cmd {
+            "meta" => Ok(meta()),
+            "ui" => Ok(ui_bundle()),
+            "info" => Ok(json!({
+                "name": PLUGIN_NAME,
+                "node_id": self.node_id(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "upstream": "https://github.com/hktalent/stardust-net",
+            })),
+            "invite" => self.cmd_invite(args, cx),
+            "accept" => {
+                let sid = args.first().ok_or("用法: assist accept <sid>")?;
+                self.cmd_accept(sid, cx)
+            }
+            "decline" => {
+                let sid = args.first().ok_or("用法: assist decline <sid>")?;
+                let Some(s) = self.sessions.get(sid).cloned() else { return Err(format!("未找到会话 {sid}")) };
+                if s.role != "viewer" || s.status != "pending" {
+                    return Err("只能拒绝待接受的邀请".into());
+                }
+                let mut s2 = s.clone();
+                s2.status = "declined".into();
+                self.sessions.insert(sid.clone(), s2.clone());
+                self.save();
+                self.signal(cx, "decline", &s2);
+                cx.effect(eff_notify("assist/sessions", json!({"action": "declined", "sid": sid})));
+                Ok(self.session_view(&s2))
+            }
+            "end" | "stop" | "close" => {
+                let sid = args.first().ok_or("用法: assist end <sid>")?;
+                self.cmd_end(sid, cx)
+            }
+            "sessions" | "list" | "ls" => Ok(self.cmd_sessions()),
+            other => Err(format!("未知命令: {other}（可用: invite, accept, decline, end, sessions, info, meta, ui）")),
+        }
+    }
+
+    fn on_start(&mut self, cx: &mut Ctx) {
+        cx.effect(eff_gossip_join(&self.topic));
+    }
+
+    fn on_event(&mut self, ev: &Value, cx: &mut Ctx) {
+        match ev.get("type").and_then(Value::as_str) {
+            Some("gossip") => {
+                let from = ev.get("from").and_then(Value::as_str).unwrap_or("");
+                if let Some(data) = ev.get("data") {
+                    self.handle_gossip(from, data, cx);
+                }
+            }
+            Some("stream_in") => {
+                let handle = ev.get("handle").and_then(Value::as_u64).unwrap_or(0);
+                let peer = ev.get("peer").and_then(Value::as_str).unwrap_or("");
+                let proto = ev.get("proto").and_then(Value::as_str).unwrap_or("");
+                let meta = ev.get("meta").cloned().unwrap_or(Value::Null);
+                self.handle_stream_in(handle, peer, proto, &meta, cx);
+            }
+            Some("tick") => {
+                self.tick += 1;
+                if self.tick % 2 == 0 && self.now().saturating_sub(self.last_prune_ms) >= 2000 {
+                    self.last_prune_ms = self.now();
+                    self.prune(cx);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn ui_bundle() -> Value {
+    let i18n: Value = serde_json::from_str(include_str!("../ui/ui.i18n.json"))
+        .unwrap_or_else(|_| json!({"zh": {}, "en": {}}));
+    json!({
+        "id": PLUGIN_NAME,
+        "order": 25,
+        "icon": "🤝",
+        "title": {"zh": "远程协助", "en": "Remote Assistance"},
+        "html": include_str!("../ui/ui.html"),
+        "css": include_str!("../ui/ui.css"),
+        "js": include_str!("../ui/ui.js"),
+        "i18n": i18n,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_peer_and_target() {
+        assert!(valid_peer_arg("a".repeat(64).as_str()));
+        assert!(!valid_peer_arg(""));
+        assert!(!valid_peer_arg("abc def"));
+        assert!(valid_target("127.0.0.1:5900"));
+        assert!(valid_target("192.168.1.20:3389"));
+        assert!(!valid_target("127.0.0.1"));
+        assert!(!valid_target("127.0.0.1:0"));
+        assert!(!valid_target("bad host:22"));
+    }
+
+    #[test]
+    fn parses_invite_flags_and_positionals() {
+        let args: Vec<String> = ["peer123", "--note", "帮我看下", "--target", "127.0.0.1:5900", "--nick", "alice"]
+            .iter().map(|s| s.to_string()).collect();
+        let (pos, flags) = parse_args(&args, &["note", "target", "nick", "peer"]);
+        assert_eq!(pos, vec!["peer123".to_string()]);
+        assert_eq!(flags.get("note").unwrap(), "帮我看下");
+        assert_eq!(flags.get("target").unwrap(), "127.0.0.1:5900");
+        assert_eq!(flags.get("nick").unwrap(), "alice");
+    }
+
+    #[test]
+    fn meta_has_description() {
+        let m = meta();
+        assert_eq!(m["name"], "assist");
+        assert!(m["description"]["zh"].as_str().unwrap().contains("远程协助"));
+        assert!(m["description"]["en"].as_str().unwrap().contains("Remote assistance"));
+        assert_eq!(m["default_loaded"], false);
+    }
+}
+
+stardust_sdk::export_plugin!(AssistPlugin);

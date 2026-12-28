@@ -1,0 +1,146 @@
+/* ---------------- 远程协助（assist）子模块界面 ---------------- */
+(() => { const d = { sessions: [], nodeId: '' }; for (const k of Object.keys(d)) if (state.assist[k] === undefined) state.assist[k] = d[k]; })();
+let __asIncomingSid = '';
+function asStatusText(s){ return t('assist.st' + String(s || '').replace(/^./, c => c.toUpperCase())); }
+function asRoleText(s){ return s.role === 'host' ? t('assist.roleHost') : t('assist.roleViewer'); }
+function asWho(s){
+  if(s.role === 'viewer') return s.peer_nick || (s.peer ? String(s.peer).slice(0, 12) + '…' : '?');
+  return s.peer_nick || (s.peer ? String(s.peer).slice(0, 12) + '…' : '?');
+}
+async function refreshAssist(){
+  try{
+    const out = await call('assist','sessions');
+    state.assist.sessions = out.sessions || [];
+    state.assist.nodeId = out.node_id || state.assist.nodeId || '';
+    renderAssist();
+  }catch(e){ toast(e.message, 'err'); }
+}
+window.refreshAssist = refreshAssist;
+function renderAssist(){
+  const box = $('as-sessions'); if(!box) return;
+  const list = state.assist.sessions || [];
+  $('as-summary').textContent = list.length ? t('assist.sessions') + ' · ' + list.length : '';
+  if(!list.length){ box.innerHTML = `<div class="empty">${esc(t('assist.empty'))}</div>`; return; }
+  box.innerHTML = `<table><thead><tr><th>${esc(t('assist.sessions'))}</th><th>${esc(t('assist.peer'))}</th><th>${esc(t('assist.note'))}</th><th>${esc(t('assist.sessions'))}</th><th></th></tr></thead><tbody>${
+    list.map(s => {
+      const acts = [];
+      if(s.role === 'viewer' && s.status === 'pending'){
+        acts.push(`<button class="sm primary" onclick="assistAccept(decodeURIComponent('${q(s.sid)}'))">${esc(t('assist.acceptOpen'))}</button>`);
+        acts.push(`<button class="sm danger" onclick="assistDecline(decodeURIComponent('${q(s.sid)}'))">${esc(t('assist.decline'))}</button>`);
+      }
+      if(s.status === 'active' && s.role === 'viewer' && s.local_url){
+        acts.push(`<button class="sm primary" onclick="assistOpenUrl(decodeURIComponent('${q(s.local_url)}'))">${esc(t('assist.open'))}</button>`);
+      }
+      if(s.status === 'pending' || s.status === 'active'){
+        acts.push(`<button class="sm ghost" onclick="assistEnd(decodeURIComponent('${q(s.sid)}'))">${esc(t('assist.end'))}</button>`);
+      }
+      return `<tr>
+        <td><b>${esc(s.sid)}</b><div class="sm muted">${esc(asRoleText(s))} · ${fmtTs(s.created_ms)}</div></td>
+        <td><div class="mono sm">${esc(asWho(s))}</div><div class="mono sm dim">${esc(String(s.peer||'').slice(0,16))}…</div></td>
+        <td class="sm">${esc(s.note || '')}</td>
+        <td><span class="as-badge ${esc(s.status)}">${esc(asStatusText(s.status))}</span>${s.role==='viewer' && s.local_url ? `<div class="as-url">${esc(s.local_url)}</div>` : ''}</td>
+        <td><div class="as-session-actions">${acts.join('')}</div></td>
+      </tr>`;
+    }).join('')
+  }</tbody></table>`;
+}
+function assistOpenUrl(url){
+  if(!url) return;
+  const w = window.open('about:blank', '_blank');
+  if(w){ try{ w.opener = null; }catch(e){} try{ w.location.href = url; }catch(e){} }
+  else toast(t('assist.opened', {url}), 'ok');
+}
+window.assistOpenUrl = assistOpenUrl;
+window.assistOpenInvite = (ctx) => {
+  ctx = ctx || {};
+  if(ctx.nodeId) $('as-dlg-peer').value = ctx.nodeId;
+  $('as-dlg-note').value = '';
+  const who = ctx.nickname || '';
+  $('as-dlg-who').textContent = who ? t('assist.dlgWho', {who}) : t('assist.dlgAny');
+  const m = $('as-invite-dlg');
+  // 插件区域在自己的视图未显示时是 display:none，浮层需挂到 body（portal）才能从聊天等任意视图弹出
+  if(m && m.parentNode !== document.body) document.body.appendChild(m);
+  if(m) m.hidden = false;
+  setTimeout(() => { try{ ($('as-dlg-note') || $('as-dlg-peer')).focus(); }catch(e){} }, 30);
+};
+window.assistCloseInvite = () => { const m = $('as-invite-dlg'); if(m) m.hidden = true; };
+window.assistSubmitInvite = async (fromDlg) => {
+  const peerEl = fromDlg ? $('as-dlg-peer') : $('as-peer');
+  const noteEl = fromDlg ? $('as-dlg-note') : $('as-note');
+  const peer = peerEl ? peerEl.value.trim() : '';
+  const note = noteEl ? noteEl.value.trim() : '';
+  if(!peer){ toast(t('assist.needPeer'), 'err'); return; }
+  if(state.assist.nodeId && peer === state.assist.nodeId){ toast(t('assist.selfPeer'), 'err'); return; }
+  const nick = (state.social && state.social.profile && state.social.profile.nickname) || '';
+  try{
+    const args = ['invite', peer]; if(note) args.push('--note', note); if(nick) args.push('--nick', nick);
+    const r = await call('assist', ...args);
+    toast(t('assist.inviteSent'), 'ok');
+    window.assistCloseInvite();
+    if(peerEl && !fromDlg) peerEl.value = '';
+    await refreshAssist();
+    return r;
+  }catch(e){ toast(e.message, 'err'); }
+};
+window.assistAccept = async (sid) => {
+  // 用户点击时同步开空白窗口，避免 await 之后被弹窗拦截
+  const w = window.open('about:blank', '_blank');
+  if(w){ try{ w.opener = null; }catch(e){} }
+  try{
+    const r = await call('assist','accept', sid);
+    const url = r && r.local_url;
+    if(url && w){ try{ w.location.href = url; }catch(e){} }
+    else if(url) toast(t('assist.opened', {url}), 'ok');
+    if(!url && w){ try{ w.close(); }catch(e){} }
+    await refreshAssist();
+  }catch(e){
+    if(w){ try{ w.close(); }catch(err){} }
+    toast(t('assist.acceptFail') + ': ' + e.message, 'err');
+  }
+};
+window.assistDecline = async (sid) => { try{ await call('assist','decline', sid); await refreshAssist(); }catch(e){ toast(e.message, 'err'); } };
+window.assistEnd = async (sid) => { try{ await call('assist','end', sid); toast(t('assist.ended', {sid}), 'ok'); await refreshAssist(); }catch(e){ toast(e.message, 'err'); } };
+function assistShowIncoming(P){
+  __asIncomingSid = P.sid || '';
+  const who = P.nickname || (P.from ? String(P.from).slice(0, 12) + '…' : '?');
+  const note = P.note ? ' · ' + P.note : '';
+  $('as-incoming-info').textContent = t('assist.incomingInfo', {who, note});
+  const m = $('as-incoming-dlg');
+  if(m && m.parentNode !== document.body) document.body.appendChild(m);
+  if(m) m.hidden = false;
+}
+function assistHideIncoming(){ const m = $('as-incoming-dlg'); if(m) m.hidden = true; __asIncomingSid = ''; }
+window.assistHideIncoming = assistHideIncoming;
+window.assistIncomingAccept = async () => { const sid = __asIncomingSid; assistHideIncoming(); if(sid) await window.assistAccept(sid); };
+window.assistIncomingDecline = async () => { const sid = __asIncomingSid; assistHideIncoming(); if(sid) await window.assistDecline(sid); };
+
+/* ================= 生命周期与事件 ================= */
+let __sdAlive = true;
+SD.on({
+  show: async () => { await refreshAssist(); },
+  hide: () => { assistHideIncoming(); window.assistCloseInvite(); },
+  destroy: () => { __sdAlive = false; assistHideIncoming(); window.assistCloseInvite(); for(const id of ['as-invite-dlg','as-incoming-dlg']){ const m = $(id); if(m && m.parentNode === document.body) m.remove(); } },
+  lang: () => { if(state.assist && state.assist.sessions) renderAssist(); },
+  event: (topic, P) => {
+    if(topic.startsWith('assist/invite')){
+      const who = (P && (P.nickname || (P.from ? String(P.from).slice(0,12) + '…' : ''))) || '';
+      toast(t('assist.incomingToast', {who}), 'ok');
+      assistShowIncoming(P || {});
+      refreshAssist().catch(()=>{});
+    } else if(topic.startsWith('assist/sessions')){
+      refreshAssist().catch(()=>{});
+    } else if(topic.startsWith('assist/active')){
+      toast(t('assist.stActive') + ' · ' + (P.sid || ''), 'ok');
+      refreshAssist().catch(()=>{});
+    }
+  },
+});
+setInterval(() => { if(!__sdAlive || document.hidden || state.view !== 'assist') return; refreshAssist().catch(()=>{}); }, 5000);
+
+/* 注册到核心通用右键菜单：默认任何位置都可发起远程协助；在聊天消息/头像上右键自动带入对方节点 ID */
+SD.core.contextMenu.register((ctx) => {
+  ctx = ctx || {};
+  const who = ctx.nickname || '';
+  const label = who ? t('assist.menuTo', {who}) : t('assist.menu');
+  return [{ id: 'assist.invite', icon: '🤝', label, action: (c) => window.assistOpenInvite(c || ctx) }];
+});

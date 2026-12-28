@@ -1,0 +1,8 @@
+
+/* 右键快速分享目录弹窗 */
+.sy-modal[hidden]{display:none!important}
+.sy-modal{position:fixed;inset:0;z-index:95;background:rgba(4,6,12,.62);backdrop-filter:blur(3px);display:grid;place-items:center;padding:20px}
+.sy-dialog{width:min(560px,94vw);max-height:84vh;overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:16px;box-shadow:0 24px 60px rgba(0,0,0,.55);padding:16px 18px;display:flex;flex-direction:column;gap:10px}
+.sy-dialog-head{display:flex;align-items:center;font-size:15px;padding-bottom:8px;border-bottom:1px solid var(--line)}
+.sy-x{margin-left:auto;width:28px;height:28px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--muted);cursor:pointer}
+.sy-hint{font-size:12px;color:var(--muted);line-height:1.5}

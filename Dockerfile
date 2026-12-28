@@ -43,14 +43,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       -p stardust-plugin-sync \
       -p stardust-plugin-dedup \
       -p stardust-plugin-rcm \
-      -p stardust-plugin-mplay
+      -p stardust-plugin-mplay \
+      -p stardust-plugin-assist
 
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
 RUN sed -i -e 's|deb.debian.org|mirrors.aliyun.com|g' -e 's|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list 2>/dev/null || true \
  && apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl \
+ && apt-get install -y --no-install-recommends ca-certificates curl python3 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin stardust \
  && mkdir -p /data /opt/stardust/plugins \
@@ -63,6 +64,7 @@ COPY --from=builder /src/target/release/libstardust_plugin_sync.so /opt/stardust
 COPY --from=builder /src/target/release/libstardust_plugin_dedup.so /opt/stardust/plugins/
 COPY --from=builder /src/target/release/libstardust_plugin_rcm.so /opt/stardust/plugins/
 COPY --from=builder /src/target/release/libstardust_plugin_mplay.so /opt/stardust/plugins/
+COPY --from=builder /src/target/release/libstardust_plugin_assist.so /opt/stardust/plugins/
 COPY deploy/demo/entrypoint.sh /usr/local/bin/stardust-entrypoint
 RUN chmod 0755 /usr/local/bin/stardust-entrypoint
 
