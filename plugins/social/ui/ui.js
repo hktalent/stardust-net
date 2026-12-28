@@ -162,6 +162,19 @@ function attHtml(a, mine){
   const title = url ? `<a class="msg-link" href="${url}" target="_blank" rel="noopener noreferrer" download="${nm}"><b>${nm}</b></a>` : `<b>${nm}</b>`;
   return `<div class="att"><span>${ico}</span><div style="min-width:0"><div>${title} <span class="dim">${fmtSize(a.size)}</span></div><div class="mono">${esc(a.path||'…')}</div></div></div>`;
 }
+/** 气泡头像：取昵称首字符 + 由节点/昵称决定的稳定渐变色；自己固定紫色，别人按哈希取色。 */
+function avatarHtml(m){
+  const nick = String(m.nickname || '').trim();
+  const ch = (Array.from(nick)[0] || '?').toUpperCase();
+  let hue = 265;
+  if(!m.mine){
+    const key = String(m.from || nick || '?');
+    let h = 0; for(let i=0;i<key.length;i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+    hue = h % 360;
+  }
+  const style = m.mine ? '' : `background:linear-gradient(135deg,hsl(${hue} 55% 46%),hsl(${(hue+28)%360} 55% 36%))`;
+  return `<div class="msg-avatar${m.mine?' mine':''}" title="${esc(nick)}" style="${style}">${esc(ch)}</div>`;
+}
 function renderMessages(){
   const box = $('msgs'); if(!box) return;
   if(!state.social.sel){ box.innerHTML = `<div class="empty">${t('social.chat.pick')}</div>`; return; }
@@ -175,10 +188,15 @@ function renderMessages(){
   const ttl = state.social.ttl || 0;
   box.innerHTML = msgs.length ? msgs.map(m => {
     const exp = ttl > 0 ? ((m.received_ms || m.ts_ms) + ttl * 1000) : 0;
-    return `<div class="msg ${m.mine?'mine':''}">
-      <div class="meta"><span>${esc(m.nickname||'')}</span><span>${fmtTs(m.ts_ms)}</span>${exp?`<span class="ttl" data-exp="${exp}"></span>`:''}</div>
-      ${m.text?`<div class="txt">${linkify(m.text)}</div>`:''}
-      ${(m.attachments||[]).map(a => attHtml(a, m.mine)).join('')}
+    // 微信式气泡布局：自己发出的靠右（头像在右），别人发来的靠左（头像在左）
+    const av = avatarHtml(m);
+    return `<div class="msg-row ${m.mine?'mine':'other'}">
+      ${av}
+      <div class="msg ${m.mine?'mine':'other'}">
+        <div class="meta"><span class="nick">${esc(m.nickname||'')}</span><span>${fmtTs(m.ts_ms)}</span>${exp?`<span class="ttl" data-exp="${exp}"></span>`:''}</div>
+        ${m.text?`<div class="txt">${linkify(m.text)}</div>`:''}
+        ${(m.attachments||[]).map(a => attHtml(a, m.mine)).join('')}
+      </div>
     </div>`;
   }).join('') : `<div class="empty">${t('social.chat.empty')}</div>`;
   box.scrollTop = box.scrollHeight;

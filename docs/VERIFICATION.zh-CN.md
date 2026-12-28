@@ -271,3 +271,9 @@ stardust --data-dir /tmp/sd-demo web --listen 127.0.0.1:9471 --no-open --token <
 | 编号 | 需求 | 实现 | 验证 |
 | --- | --- | --- | --- |
 | p01 | 「对等节点 / 添加对等节点」等输入处缺少详细说明：到底通过什么子模块、什么菜单、什么方式获得票据 | `web_ui.html`（中英 i18n）：节点票据卡片增加说明——票据是什么、从哪获得（本卡片「复制」、终端 `stardust status` / `stardust status --json` 的 `ticket` 字段）、属于主程序 core 自带（仪表盘菜单，无需任何子模块）。对等节点卡片增加步骤说明：对方 仪表盘 → 节点票据 → 复制（或终端 `stardust status`）→ 粘贴点「添加对等节点」；建议双方互加；命令行等价 `stardust peer add "<票据>"`、`stardust peer list`；仅启用 relay 时可只填节点 ID，局域网/`--no-relay` 必须完整票据；互认后 social/tunnel/sync/dedup/rcm/mplay 与升级全部复用该连接。节点参数页为引导节点列表、自动加载子程序增加提示；同步更新输入框占位符与空状态文案 | 无头 Chromium（`locale=zh-CN`）：节点票据卡片渲染 3 行说明、对等节点卡片渲染 4 行说明与新占位符、节点参数页显示 `cfg.peersHelp` / `cfg.enabledHelp`；调用 `toggleLang()` 切英文后显示对应英文说明；无页面报错 ✅ |
+
+## 社交聊天气泡左右分列（第十一轮）
+
+| 编号 | 需求 | 实现 | 验证 |
+| --- | --- | --- | --- |
+| q01 | 社交聊天学习微信：自己发出的消息靠右、别人发来的消息靠左 | `plugins/social/ui/ui.js` + `ui.css`：每条消息包在 `.msg-row.mine` / `.msg-row.other` 中（自己：`align-self:flex-end` + `flex-direction:row-reverse`；别人：`flex-start` + `row`），外侧 36px 头像（自己紫色渐变，别人按节点 ID/昵称哈希取稳定色），气泡尖角（自己右上、别人左上），自己的昵称/时间右对齐，两种气泡颜色区分；原有图片/语音/视频内联、链接、附件、TTL 倒计时、去重全部保留 | 无头 Chromium 端到端（临时节点，注入己方 + 对方消息）：己方 `.msg-row.mine` 距左 669px、距右 16px，头像在气泡右侧；对方 `.msg-row.other` 距左 16px，头像在气泡左侧；截图核对右侧紫色气泡、左侧深色气泡；无页面报错 ✅ |
