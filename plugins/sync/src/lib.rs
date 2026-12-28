@@ -31,6 +31,13 @@ pub const MAX_CHUNK_BYTES: usize = 24_000;
 pub const INDEX_REBROADCAST_MS: u64 = 20_000;
 /// 默认忽略的目录名。
 pub const IGNORE_DIRS: &[&str] = &[".git", ".stardust", "node_modules", ".svn", ".hg", "__pycache__"];
+/// 块级增量传输：块大小与启用阈值（小于阈值的文件仍走整文件 blob 下载）。
+pub const BLOCK_SIZE: usize = 256 * 1024;
+pub const BLOCK_MIN_FILE: u64 = 512 * 1024;
+/// 等待对端清单的超时（超时后回退整文件 blob 下载）。
+pub const MANIFEST_WAIT_MS: u64 = 4000;
+/// 块请求重试间隔。
+pub const BLOCK_RETRY_MS: u64 = 2500;
 /// 默认忽略的文件名/后缀规则。
 pub const IGNORE_NAMES: &[&str] = &[".ds_store", "thumbs.db", "desktop.ini"];
 
@@ -80,6 +87,39 @@ struct PendingDownload {
     mtime_ms: u64,
     dest: String,
     /// 已重试次数
+    attempts: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct FileManifest {
+    hash: String,
+    size: u64,
+    block_size: u64,
+    blocks: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct BlockWait {
+    folder_id: String,
+    rel: String,
+    hash: String,
+    size: u64,
+    mtime_ms: u64,
+    dest: String,
+    first_req_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct BlockDownload {
+    folder_id: String,
+    rel: String,
+    hash: String,
+    size: u64,
+    mtime_ms: u64,
+    dest: String,
+    manifest: FileManifest,
+    have: Vec<bool>,
+    last_req_ms: u64,
     attempts: u32,
 }
 
@@ -211,6 +251,147 @@ pub fn conflict_name(rel: &str, ts: u64) -> String {
     format!("{dir}{tagged}")
 }
 
+
+// ---------------------------------------------------------------------------
+// 块级 rsync 增量：清单 / 块缓存 / 组装（纯函数，可单测）
+// ---------------------------------------------------------------------------
+
+pub fn blake3_hex(data: &[u8]) -> String {
+    blake3::hash(data).to_hex().to_string()
+}
+
+/// 本地块缓存目录：`<同步目录>/.stardust/blocks`（`.stardust` 已在忽略列表，不会被同步）。
+pub fn block_cache_dir(root: &std::path::Path) -> std::path::PathBuf {
+    root.join(".stardust").join("blocks")
+}
+
+pub fn block_cache_path(root: &std::path::Path, hash: &str) -> std::path::PathBuf {
+    block_cache_dir(root).join(hash)
+}
+
+/// 读取已有文件的块哈希清单；文件不存在返回 None。
+pub fn manifest_of_file(path: &std::path::Path, block_size: usize) -> std::io::Result<FileManifest> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut blocks = Vec::new();
+    let mut whole = blake3::Hasher::new();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; block_size.max(1)];
+    loop {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = f.read(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        size += filled as u64;
+        whole.update(&buf[..filled]);
+        blocks.push(blake3_hex(&buf[..filled]));
+        if filled < buf.len() {
+            break;
+        }
+    }
+    Ok(FileManifest { hash: whole.finalize().to_hex().to_string(), size, block_size: block_size as u64, blocks })
+}
+
+/// 读取指定块；索引越界返回 None。返回 (原始字节, blake3 hex)。
+pub fn read_block(path: &std::path::Path, block_size: usize, index: usize) -> Option<(Vec<u8>, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start((index as u64) * block_size as u64)).ok()?;
+    let mut buf = vec![0u8; block_size];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = f.read(&mut buf[filled..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    if filled == 0 {
+        return None;
+    }
+    buf.truncate(filled);
+    let h = blake3_hex(&buf);
+    Some((buf, h))
+}
+
+/// 计算本地已有哪些块（块缓存命中或现有本地文件对应块哈希一致），返回缺失下标。
+pub fn missing_blocks(root: &std::path::Path, rel: &str, manifest: &FileManifest) -> Vec<usize> {
+    let bs = manifest.block_size.max(1) as usize;
+    let abs = root.join(rel);
+    let mut missing = Vec::new();
+    let local_manifest = if abs.is_file() { manifest_of_file(&abs, bs).ok() } else { None };
+    for (i, h) in manifest.blocks.iter().enumerate() {
+        if block_cache_path(root, h).is_file() {
+            continue;
+        }
+        if let Some(lm) = local_manifest.as_ref() {
+            if lm.blocks.get(i).map(|x| x == h).unwrap_or(false) {
+                continue;
+            }
+        }
+        missing.push(i);
+    }
+    missing
+}
+
+/// 将本地现有文件中哈希匹配的块复制进块缓存（rsync 增量：未变化的块不传输）。
+pub fn seed_cache_from_local(root: &std::path::Path, rel: &str, manifest: &FileManifest) {
+    let bs = manifest.block_size.max(1) as usize;
+    let abs = root.join(rel);
+    if !abs.is_file() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(block_cache_dir(root));
+    for (i, h) in manifest.blocks.iter().enumerate() {
+        let cache = block_cache_path(root, h);
+        if cache.is_file() {
+            continue;
+        }
+        let Some((bytes, bh)) = read_block(&abs, bs, i) else { continue };
+        if bh == *h {
+            let _ = std::fs::write(&cache, &bytes);
+        }
+    }
+}
+
+/// 从块缓存组装目标文件：先写 `.stardust/<tmp>`，再原子 rename 到目标路径。
+pub fn assemble_from_cache(root: &std::path::Path, dest: &std::path::Path, manifest: &FileManifest) -> Result<(), String> {
+    use std::io::Write;
+    let tmp_dir = root.join(".stardust");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = tmp_dir.join(format!("assemble-{}.part", blake3_hex(format!("{:?}", std::time::SystemTime::now()).as_bytes())));
+    let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut whole = blake3::Hasher::new();
+    for h in &manifest.blocks {
+        let data = std::fs::read(block_cache_path(root, h)).map_err(|e| format!("缺少块 {h}: {e}"))?;
+        if blake3_hex(&data) != *h {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("块校验失败 {h}"));
+        }
+        whole.update(&data);
+        out.write_all(&data).map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    drop(out);
+    let got = whole.finalize().to_hex().to_string();
+    if got != manifest.hash {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("组装后整文件校验失败: {got} != {}", manifest.hash));
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// 把索引条目按 JSON 体积分片。
 pub fn chunk_entries(entries: &[(String, Entry)], max_bytes: usize) -> Vec<Vec<(String, Entry)>> {
     let mut chunks: Vec<Vec<(String, Entry)>> = Vec::new();
@@ -301,6 +482,10 @@ pub struct SyncPlugin {
     tick: u64,
     /// 已广播索引的签名（folder_id -> 上次广播的 entries 摘要），避免重复广播
     last_sent_sig: BTreeMap<String, u64>,
+    /// 块级增量：等待对端文件清单的下载（key = folder|rel|hash）
+    block_wait: BTreeMap<String, BlockWait>,
+    /// 块级增量：进行中的块下载（key = folder|rel|hash）
+    block_downloads: BTreeMap<String, BlockDownload>,
 }
 
 fn fnv1a(s: &str) -> u64 {
@@ -449,6 +634,55 @@ impl SyncPlugin {
         })
     }
 
+
+    /// 扫描同步目录中的冲突副本（`*.conflict-<ts>.*`），用于 UI 冲突可视化。
+    fn conflicts_of(&self, f: &Folder) -> Vec<Value> {
+        let root = std::path::Path::new(&f.path);
+        let mut out = Vec::new();
+        if !root.is_dir() {
+            return out;
+        }
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for ent in rd.flatten() {
+                let path = ent.path();
+                let name = ent.file_name().to_string_lossy().to_string();
+                if path.is_dir() {
+                    if !IGNORE_DIRS.contains(&name.as_str()) {
+                        stack.push(path);
+                    }
+                } else if name.contains(".conflict-") {
+                    if let Some(rel) = to_rel(root, &path) {
+                        let md = std::fs::metadata(&path).ok();
+                        out.push(json!({
+                            "rel": rel,
+                            "size": md.as_ref().map(|m| m.len()).unwrap_or(0),
+                            "mtime_ms": md.as_ref().and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0),
+                        }));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a["rel"].as_str().cmp(&b["rel"].as_str()));
+        out
+    }
+
+    fn cmd_conflicts(&self, args: &[String]) -> Value {
+        let only: Option<String> = args.first().filter(|a| !a.starts_with("--")).cloned();
+        let mut all = Vec::new();
+        for f in self.folders.iter().filter(|f| only.as_ref().map(|o| *o == f.id).unwrap_or(true)) {
+            for mut c in self.conflicts_of(f) {
+                if let Some(o) = c.as_object_mut() {
+                    o.insert("id".into(), json!(f.id));
+                }
+                all.push(c);
+            }
+        }
+        json!({"conflicts": all, "count": all.len()})
+    }
+
     fn cmd_status(&self, args: &[String]) -> Value {
         let only: Option<String> = args.first().filter(|a| !a.starts_with("--")).cloned();
         let now = self.host.now_ms();
@@ -466,6 +700,7 @@ impl SyncPlugin {
                     "peers_online": f.peers.iter().filter(|(_, t)| now.saturating_sub(**t) < PEER_TTL_MS).map(|(k, _)| k.clone()).collect::<Vec<_>>(),
                     "last_scan_ms": f.last_scan_ms,
                     "waiting_downloads": self.pending_downloads.values().filter(|p| p.folder_id == f.id).count(),
+                    "conflicts": self.conflicts_of(f),
                 })
             })
             .collect();
@@ -767,12 +1002,24 @@ impl SyncPlugin {
                             // 冲突副本作为新的本地文件，下一轮扫描会上传
                         }
                     }
-                    let req_id = format!("dl-{}", self.host.random_hex(8));
-                    self.pending_downloads.insert(
-                        req_id.clone(),
-                        PendingDownload { folder_id: folder_id.to_string(), rel: rel.clone(), hash: remote.hash.clone(), size: remote.size, mtime_ms: remote.mtime_ms, dest: abs.to_string_lossy().to_string(), attempts: 0 },
-                    );
-                    cx.effect(eff_blob_download(&req_id, &remote.hash, &abs.to_string_lossy()));
+                    if remote.size >= BLOCK_MIN_FILE && remote.hash.len() == 64 {
+                        // 块级 rsync 增量：先向对端请求清单，只拉缺失块；超时回退整文件 blob 下载。
+                        let key = format!("{folder_id}|{rel}|{}", remote.hash);
+                        self.block_wait.insert(key, BlockWait {
+                            folder_id: folder_id.to_string(), rel: rel.clone(), hash: remote.hash.clone(),
+                            size: remote.size, mtime_ms: remote.mtime_ms, dest: abs.to_string_lossy().to_string(), first_req_ms: now,
+                        });
+                        if folder.enabled {
+                            cx.effect(eff_gossip_send(&folder.topic, json!({"t": "man_req", "folder": folder_id, "rel": rel, "hash": remote.hash, "device": self.node_id()})));
+                        }
+                    } else {
+                        let req_id = format!("dl-{}", self.host.random_hex(8));
+                        self.pending_downloads.insert(
+                            req_id.clone(),
+                            PendingDownload { folder_id: folder_id.to_string(), rel: rel.clone(), hash: remote.hash.clone(), size: remote.size, mtime_ms: remote.mtime_ms, dest: abs.to_string_lossy().to_string(), attempts: 0 },
+                        );
+                        cx.effect(eff_blob_download(&req_id, &remote.hash, &abs.to_string_lossy()));
+                    }
                 }
             }
         }
@@ -844,9 +1091,192 @@ impl SyncPlugin {
         cx.effect(eff_notify("sync/event", json!({"action": "downloaded", "folder": p.folder_id, "path": p.rel, "size": p.size})));
     }
 
+
+    // -----------------------------------------------------------------------
+    // 块级 rsync 增量：清单请求/响应、块请求/响应、组装完成
+    // -----------------------------------------------------------------------
+
+    fn send_blk_req(&mut self, folder: &Folder, key: &str, now: u64, cx: &mut Ctx) {
+        let Some(d) = self.block_downloads.get(key).cloned() else { return };
+        let miss: Vec<usize> = d.have.iter().enumerate().filter(|(_, h)| !**h).map(|(i, _)| i).take(4).collect();
+        if miss.is_empty() { return; }
+        if let Some(dd) = self.block_downloads.get_mut(key) { dd.last_req_ms = now; dd.attempts = dd.attempts.saturating_add(1); }
+        cx.effect(eff_gossip_send(&folder.topic, json!({"t": "blk_req", "folder": d.folder_id, "rel": d.rel, "hash": d.hash, "blocks": miss, "to": self.node_id(), "device": self.node_id()})));
+    }
+
+    fn on_man_req(&mut self, from: &str, folder: &Folder, data: &Value, cx: &mut Ctx) {
+        let Some(rel) = data.get("rel").and_then(Value::as_str).and_then(|r| safe_rel(r).ok()) else { return };
+        let Some(hash) = data.get("hash").and_then(Value::as_str).filter(|h| h.len() == 64) else { return };
+        let abs = std::path::Path::new(&folder.path).join(&rel);
+        let Ok(mf) = manifest_of_file(&abs, BLOCK_SIZE) else { return };
+        if mf.hash != hash { return; }
+        self.host.log("info", &format!("[sync] 发送 {} 清单（{} 块）给 {}", rel, mf.blocks.len(), from));
+        cx.effect(eff_gossip_send(&folder.topic, json!({"t": "man", "folder": folder.id, "rel": rel, "hash": hash, "manifest": mf, "to": from, "device": self.node_id()})));
+    }
+
+    fn on_man(&mut self, _from: &str, folder: &Folder, data: &Value, cx: &mut Ctx) {
+        if let Some(to) = data.get("to").and_then(Value::as_str) {
+            if to != self.node_id() { return; }
+        }
+        let Some(rel) = data.get("rel").and_then(Value::as_str).and_then(|r| safe_rel(r).ok()) else { return };
+        let Some(hash) = data.get("hash").and_then(Value::as_str).filter(|h| h.len() == 64) else { return };
+        let Ok(mf) = serde_json::from_value::<FileManifest>(data.get("manifest").cloned().unwrap_or(Value::Null)) else { return };
+        if mf.hash != hash || mf.block_size == 0 || mf.block_size > (16 * 1024 * 1024) || mf.blocks.is_empty() || mf.blocks.len() > 100_000 {
+            return;
+        }
+        let expect = ((mf.size + mf.block_size - 1) / mf.block_size) as usize;
+        if expect != mf.blocks.len() || mf.blocks.iter().any(|h| h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit())) {
+            return;
+        }
+        let key = format!("{}|{}|{}", folder.id, rel, hash);
+        let Some(w) = self.block_wait.remove(&key) else { return };
+        let root = std::path::PathBuf::from(&folder.path);
+        let missing = missing_blocks(&root, &rel, &mf);
+        if missing.is_empty() {
+            // 本地文件已具备全部块：直接按清单组装/确认，无需传输
+            let abs = root.join(&rel);
+            if manifest_of_file(&abs, mf.block_size as usize).map(|m| m.hash == hash).unwrap_or(false) {
+                self.finish_block_download(&w.folder_id, &w.rel, &hash, w.size, w.mtime_ms, &w.dest, cx);
+            } else {
+                let req_id = format!("dl-{}", self.host.random_hex(8));
+                self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms, dest: w.dest.clone(), attempts: 0 });
+                cx.effect(eff_blob_download(&req_id, &hash, &w.dest));
+            }
+            return;
+        }
+        let mut have = vec![true; mf.blocks.len()];
+        for i in &missing { have[*i] = false; }
+        self.host.log("info", &format!("[sync] {} 清单 {} 块，本地缺 {} 块，开始块增量下载", rel, mf.blocks.len(), missing.len()));
+        self.block_downloads.insert(key.clone(), BlockDownload {
+            folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms,
+            dest: w.dest, manifest: mf, have, last_req_ms: 0, attempts: 0,
+        });
+        self.send_blk_req(folder, &key, self.host.now_ms(), cx);
+    }
+
+    fn on_blk_req(&mut self, from: &str, folder: &Folder, data: &Value, cx: &mut Ctx) {
+        let Some(rel) = data.get("rel").and_then(Value::as_str).and_then(|r| safe_rel(r).ok()) else { return };
+        let Some(hash) = data.get("hash").and_then(Value::as_str).filter(|h| h.len() == 64) else { return };
+        let to = data.get("to").and_then(Value::as_str).unwrap_or(from);
+        let abs = std::path::Path::new(&folder.path).join(&rel);
+        let Ok(mf) = manifest_of_file(&abs, BLOCK_SIZE) else { return };
+        if mf.hash != hash { return; }
+        let Some(req) = data.get("blocks").and_then(Value::as_array) else { return };
+        for (n, idx) in req.iter().filter_map(Value::as_u64).enumerate() {
+            if n >= 8 { break; }
+            let i = idx as usize;
+            if i >= mf.blocks.len() { continue; }
+            let Some((bytes, bh)) = read_block(&abs, BLOCK_SIZE, i) else { continue };
+            if bh != mf.blocks[i] { continue; }
+            cx.effect(eff_gossip_send(&folder.topic, json!({
+                "t": "blk", "folder": folder.id, "rel": rel, "hash": hash, "index": i,
+                "data": b64_encode(&bytes), "to": to, "device": self.node_id(),
+            })));
+        }
+    }
+
+    fn on_blk(&mut self, _from: &str, folder: &Folder, data: &Value, cx: &mut Ctx) {
+        if let Some(to) = data.get("to").and_then(Value::as_str) {
+            if to != self.node_id() { return; }
+        }
+        let Some(rel) = data.get("rel").and_then(Value::as_str) else { return };
+        let Some(hash) = data.get("hash").and_then(Value::as_str) else { return };
+        let Some(index) = data.get("index").and_then(Value::as_u64).map(|v| v as usize) else { return };
+        let Some(b64) = data.get("data").and_then(Value::as_str) else { return };
+        let Some(bytes) = b64_decode(b64) else { return };
+        let key = format!("{}|{}|{}", folder.id, rel, hash);
+        let Some(d) = self.block_downloads.get(&key).cloned() else { return };
+        if index >= d.manifest.blocks.len() { return; }
+        let expect = &d.manifest.blocks[index];
+        if blake3_hex(&bytes) != *expect {
+            self.host.log("warn", &format!("[sync] 块校验失败 {rel} #{index}，丢弃并重试"));
+            let root = std::path::PathBuf::from(&folder.path);
+            let _ = std::fs::remove_file(block_cache_path(&root, expect));
+            return;
+        }
+        let root = std::path::PathBuf::from(&folder.path);
+        let cache = block_cache_path(&root, expect);
+        if let Some(parent) = cache.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = cache.with_extension("part");
+        if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &cache).is_err() {
+            return;
+        }
+        let done = if let Some(dd) = self.block_downloads.get_mut(&key) {
+            dd.have[index] = true;
+            dd.have.iter().all(|x| *x)
+        } else { false };
+        if done {
+            let dd = self.block_downloads.remove(&key).unwrap();
+            seed_cache_from_local(&root, &dd.rel, &dd.manifest);
+            match assemble_from_cache(&root, std::path::Path::new(&dd.dest), &dd.manifest) {
+                Ok(()) => {
+                    self.host.log("info", &format!("[sync] 块增量组装完成 {}（{} 块）", dd.rel, dd.manifest.blocks.len()));
+                    self.finish_block_download(&dd.folder_id, &dd.rel, &dd.hash, dd.size, dd.mtime_ms, &dd.dest, cx);
+                }
+                Err(e) => {
+                    self.host.log("warn", &format!("[sync] 块组装失败 {}: {e}，回退整文件下载", dd.rel));
+                    let req_id = format!("dl-{}", self.host.random_hex(8));
+                    let h = dd.hash.clone();
+                    let dest = dd.dest.clone();
+                    self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: dd.folder_id, rel: dd.rel, hash: dd.hash, size: dd.size, mtime_ms: dd.mtime_ms, dest: dd.dest, attempts: 0 });
+                    cx.effect(eff_blob_download(&req_id, &h, &dest));
+                }
+            }
+        } else {
+            self.send_blk_req(folder, &key, self.host.now_ms(), cx);
+        }
+    }
+
+    fn finish_block_download(&mut self, folder_id: &str, rel: &str, hash: &str, size: u64, mtime_ms: u64, dest: &str, cx: &mut Ctx) {
+        if let Some(t) = std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(mtime_ms)) {
+            let _ = set_mtime(std::path::Path::new(dest), t);
+        }
+        let mut idx = self.indexes.get(folder_id).cloned().unwrap_or_default();
+        idx.files.insert(rel.to_string(), Entry { size, mtime_ms, hash: hash.to_string(), deleted: false });
+        idx.clock += 1;
+        self.indexes.insert(folder_id.to_string(), idx.clone());
+        self.save_index(folder_id);
+        self.hash_cache.insert(format!("{rel}|{size}|{mtime_ms}"), hash.to_string());
+        self.save_hash_cache();
+        cx.effect(eff_notify("sync/event", json!({"action": "downloaded", "folder": folder_id, "path": rel, "size": size, "mode": "block_delta"})));
+    }
+
     fn tick(&mut self, cx: &mut Ctx) {
         self.tick += 1;
         let now = self.host.now_ms();
+        // 块级增量：等待清单超时回退整文件 blob；未完成块请求定时重发
+        let wait_keys: Vec<String> = self.block_wait.keys().cloned().collect();
+        for key in wait_keys {
+            let Some(w) = self.block_wait.get(&key).cloned() else { continue };
+            if now.saturating_sub(w.first_req_ms) >= MANIFEST_WAIT_MS {
+                // 已进入块下载则移除等待项
+                if self.block_downloads.contains_key(&key) {
+                    self.block_wait.remove(&key);
+                    continue;
+                }
+                self.block_wait.remove(&key);
+                if let Ok(md) = std::fs::metadata(&w.dest) {
+                    if md.len() == w.size { continue; }
+                }
+                self.host.log("info", &format!("[sync] 未收到 {}/{} 清单，回退整文件下载", w.folder_id, w.rel));
+                let req_id = format!("dl-{}", self.host.random_hex(8));
+                let dest = w.dest.clone();
+                let hash = w.hash.clone();
+                self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms, dest: w.dest, attempts: 0 });
+                cx.effect(eff_blob_download(&req_id, &hash, &dest));
+            }
+        }
+        let retry_keys: Vec<String> = self.block_downloads.keys().cloned().collect();
+        for key in retry_keys {
+            let Some(d) = self.block_downloads.get(&key).cloned() else { continue };
+            if now.saturating_sub(d.last_req_ms) < BLOCK_RETRY_MS { continue; }
+            let Some(folder) = self.folder(&d.folder_id).cloned() else { continue };
+            if !folder.enabled { continue; }
+            if d.have.iter().all(|x| *x) { continue; }
+            self.send_blk_req(&folder, &key, now, cx);
+        }
         // 失败下载重试
         if !self.retry_downloads.is_empty() {
             let mut due_now = Vec::new();
@@ -923,6 +1353,10 @@ impl SyncPlugin {
                     }
                 }
             }
+            Some("man_req") => self.on_man_req(from, &folder, data, cx),
+            Some("man") => self.on_man(from, &folder, data, cx),
+            Some("blk_req") => self.on_blk_req(from, &folder, data, cx),
+            Some("blk") => self.on_blk(from, &folder, data, cx),
             Some("idx") => {
                 // 收到索引但尚未记录对端（可能它的 hi 丢了）：记下来，并回播一次本机索引（非空时）
                 let known = self.folders.iter().find(|f| f.id == folder.id).map(|f| f.peers.contains_key(from)).unwrap_or(false);
@@ -964,6 +1398,8 @@ impl Plugin for SyncPlugin {
             indexes,
             hash_cache,
             pending_downloads: BTreeMap::new(),
+            block_wait: BTreeMap::new(),
+            block_downloads: BTreeMap::new(),
             retry_downloads: Vec::new(),
             pending_uploads: BTreeMap::new(),
             upload_done: BTreeSet::new(),
@@ -992,6 +1428,7 @@ impl Plugin for SyncPlugin {
             "remove" | "rm" => self.cmd_remove(args, cx),
             "list" | "ls" => Ok(self.cmd_list()),
             "status" => Ok(self.cmd_status(args)),
+            "conflicts" => Ok(self.cmd_conflicts(args)),
             "pause" => self.cmd_pause(args, cx, true),
             "resume" => self.cmd_pause(args, cx, false),
             "now" | "sync" => {
@@ -1009,7 +1446,7 @@ impl Plugin for SyncPlugin {
                 }
                 Ok(json!({"results": results}))
             }
-            other => Err(format!("未知命令: {other}（可用: add, remove, list, status, pause, resume, now）")),
+            other => Err(format!("未知命令: {other}（可用: add, remove, list, status, conflicts, pause, resume, now）")),
         }
     }
 
@@ -1123,6 +1560,46 @@ mod tests {
             let s = serde_json::to_string(&c).unwrap();
             assert!(s.len() <= 2000 + 200, "chunk too big: {}", s.len());
         }
+    }
+
+
+    #[test]
+    fn block_delta_only_transfers_changed_blocks() {
+        let root = std::env::temp_dir().join(format!("sd-sync-blk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // 源文件：3 块（700KB，块大小 256KB）
+        let src: Vec<u8> = (0..700 * 1024).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let src_path = root.join("source.bin");
+        std::fs::write(&src_path, &src).unwrap();
+        let mf = manifest_of_file(&src_path, BLOCK_SIZE).unwrap();
+        assert_eq!(mf.blocks.len(), 3);
+        assert_eq!(mf.hash, blake3_hex(&src));
+        // 本地已有第 0 块一致、第 1/2 块不同
+        let mut local = src.clone();
+        for b in &mut local[BLOCK_SIZE..] { *b ^= 0xFF; }
+        std::fs::create_dir_all(block_cache_dir(&root)).unwrap();
+        std::fs::write(root.join("dest.bin"), &local).unwrap();
+        let missing = missing_blocks(&root, "dest.bin", &mf);
+        assert_eq!(missing, vec![1, 2]);
+        // 只缓存缺失的 1、2 块，然后组装
+        for i in missing {
+            let (bytes, h) = read_block(&src_path, BLOCK_SIZE, i).unwrap();
+            assert_eq!(h, mf.blocks[i]);
+            std::fs::write(block_cache_path(&root, &h), &bytes).unwrap();
+        }
+        seed_cache_from_local(&root, "dest.bin", &mf);
+        let dest = root.join("out").join("dest.bin");
+        assemble_from_cache(&root, &dest, &mf).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), src);
+        // 篡改块缓存会被组装拒绝
+        let (bad,) = {
+            let (_, h) = read_block(&src_path, BLOCK_SIZE, 1).unwrap();
+            (block_cache_path(&root, &h),)
+        };
+        std::fs::write(&bad, b"corrupted").unwrap();
+        assert!(assemble_from_cache(&root, &dest, &mf).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

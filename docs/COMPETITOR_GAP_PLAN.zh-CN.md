@@ -112,3 +112,11 @@
 - **频道日志游标**：`Channel` 新增持久化 `cursor_ts` / `cursor_id`；`hist_req` 携带 `since_ts/since_id`，服务端 `history_items` 只返回游标之后的新消息（按 ts_ms + id 字典序）；收到 `hist` 后推进本地游标并落盘。空历史也回包，便于请求方推进。
 - **assist 剪贴板**、**tunnel 流量统计** 与字段扩展已在 v5 落地。
 - 仍需后续：优质节点加密信箱（离线存储转发）、TCP/KCP/ICMP/WSS 数据承载、assist WebRTC/H.264 与文件传输、sync 块级增量/FSEvents/inotify/冲突可视化。
+
+
+## 9. v7 增量（2026-12-28）
+
+- **sync 块级 rsync 增量**：新增清单（`man_req/man`）、块请求（`blk_req/blk`）、`.stardust/blocks` 块缓存、缺失块计算、块级校验与原子组装；≥512KB 的文件先协商清单，只拉缺失块，4 秒未收到清单自动回退整文件 blob 下载。单元测试覆盖“只传变化块 + 篡改块拒绝”。
+- **sync 冲突可视化**：`status` 返回每个目录的 `conflicts[]`（相对路径、大小、mtime），新增 `sync conflicts [id]` 命令；UI 展示冲突副本数量与路径。
+- **assist 文件传输**：helper 新增 `GET /file`（列出/下载）与 `POST /file?name=`（流式上传到 `STARDUST_ASSIST_DIR` 或 `~/Downloads/StardustAssist`，1GiB 上限、路径强制 basename、临时文件原子改名）；查看器新增文件选择、发送、刷新、下载按钮。
+- 仍 ❌ 未实现：优质节点加密信箱、TCP/KCP/ICMP/WSS 数据承载、assist WebRTC/H.264、FSEvents/inotify 原生事件 watcher（当前仍是 4 秒轮询扫描）。

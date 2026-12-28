@@ -615,3 +615,12 @@ docker network create --subnet 10.10.3.0/24 vlan30
 
 - 频道历史同步升级为日志游标模式：持久化 `cursor_ts/cursor_id`，增量请求/回包，避免重复传输旧消息。
 - 未实现项保持标注：优质节点加密信箱、TCP/KCP/ICMP/WSS 数据承载、assist WebRTC/H.264 与文件传输、sync 块级增量/事件 watcher/冲突可视化。
+
+
+---
+
+## 11. v7 增量（2026-12-28）
+
+- sync 落地块级增量传输（256KB 块、缺失块按需拉取、块缓存与原子组装）与冲突可视化。
+- assist 落地文件传输（上传/列表/下载，限制大小并防止路径穿越）。
+- 仍未完成：优质节点加密信箱、TCP/KCP/ICMP/WSS 数据承载、WebRTC/H.264、原生 FSEvents/inotify watcher。

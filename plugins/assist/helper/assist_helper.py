@@ -32,6 +32,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 SYS = platform.system()
 LOCK = threading.Lock()
 LAST_FRAME = {"jpeg": b"", "w": 0, "h": 0, "ts": 0.0}
+XFER_DIR = os.environ.get("STARDUST_ASSIST_DIR") or os.path.join(os.path.expanduser("~"), "Downloads", "StardustAssist")
+MAX_XFER_BYTES = 1024 * 1024 * 1024
+
+
+def xfer_dir():
+    os.makedirs(XFER_DIR, exist_ok=True)
+    return XFER_DIR
+
+
+def safe_xfer_name(name):
+    raw = str(name or "").replace("\\", "/").split("/")[-1].strip()
+    if not raw or raw in (".", "..") or "\x00" in raw:
+        return None
+    if len(raw.encode("utf-8")) > 240:
+        return None
+    return raw
 # 精度/帧率可调：默认 8 FPS、原始分辨率；可通过环境变量或 URL 参数降低分辨率/帧率以节省带宽。
 CFG = {
     "max_width": int(os.environ.get("STARDUST_ASSIST_MAX_WIDTH", "0") or "0"),
@@ -51,12 +67,15 @@ header b{font-size:14px}.dot{width:8px;height:8px;border-radius:50%;background:#
 #kb{padding:8px 12px;display:flex;gap:8px;align-items:center;background:#121829;border-top:1px solid #26304a;flex:none}
 #kb input{flex:1;min-width:0;background:#0b0f1a;border:1px solid #26304a;border-radius:8px;color:#e8ebf5;padding:7px 9px;font-size:13px}
 #kb button{background:#4a3fd6;border:none;color:#fff;border-radius:8px;padding:7px 14px;cursor:pointer}
+#kb select{background:#0b0f1a;border:1px solid #26304a;border-radius:8px;color:#e8ebf5;padding:7px 9px;font-size:13px}
+a{color:#8ea8ff}
 .hint{color:#8b96b0;font-size:12px}
 </style></head><body>
 <header><b>星尘之网 · 远程协助</b><span class="dot" id="dot"></span><span class="hint" id="state">正在连接画面…</span><span style="margin-left:auto" class="hint">左键点击 / 双击 / 右键；下方输入框发送键盘文字</span></header>
 <div id="stage"><img id="screen" alt="" draggable="false"><div id="msg">等待对方画面…</div></div>
 <div id="kb"><span class="hint">键盘输入：</span><input id="text" placeholder="输入文字后回车发送到对方系统"><button onclick="sendText()">发送</button><button onclick="sendSpecial('enter')">回车</button><button onclick="sendSpecial('esc')">Esc</button></div>
 <div id="kb" style="border-top:none"><span class="hint">剪贴板：</span><input id="clip" placeholder="读取/发送文本到对方剪贴板"><button onclick="getClip()">读取对方</button><button onclick="setClip()">发送到对方</button></div>
+<div id="kb" style="border-top:none"><span class="hint">文件传输：</span><input id="file" type="file" style="flex:0 1 260px"><button onclick="sendFile()">发送到对方</button><select id="remoteFiles" style="flex:1;min-width:80px"><option value="">对方文件（点击刷新）</option></select><button onclick="listFiles()">刷新</button><button onclick="getFile()">下载所选</button></div>
 <script>
 const img=document.getElementById('screen');
 const dot=document.getElementById('dot'), st=document.getElementById('state'), msg=document.getElementById('msg');
@@ -72,6 +91,9 @@ let mv=0; img.addEventListener('mousemove',e=>{ const now=Date.now(); if(now-mv<
 function sendText(){ const el=document.getElementById('text'); const v=el.value; if(!v) return; send({type:'type',text:v}); el.value=''; }
 function sendSpecial(k){ send({type:'key',key:k}); }
 async function getClip(){ try{ const r=await fetch('/clipboard').then(x=>x.json()); if(r.ok){ document.getElementById('clip').value=r.text||''; try{ await navigator.clipboard.writeText(r.text||''); }catch(e){} st.textContent='已读取对方剪贴板（并尝试写入本地剪贴板）'; }else st.textContent='读取失败: '+(r.error||''); }catch(e){ st.textContent='读取失败'; } }
+async function listFiles(){ try{ const r=await fetch('/file').then(x=>x.json()); const sel=document.getElementById('remoteFiles'); sel.innerHTML='<option value="">对方文件（点击刷新）</option>'; (r.files||[]).forEach(f=>{ const o=document.createElement('option'); o.value=f.name; o.textContent=f.name+' ('+Math.ceil(f.size/1024)+' KB)'; sel.appendChild(o); }); st.textContent='对方文件 '+(r.files||[]).length+' 个'; }catch(e){ st.textContent='刷新失败'; } }
+function getFile(){ const v=document.getElementById('remoteFiles').value; if(!v){ st.textContent='请先刷新并选择文件'; return; } const a=document.createElement('a'); a.href='/file?name='+encodeURIComponent(v); a.download=v; document.body.appendChild(a); a.click(); a.remove(); st.textContent='已开始下载 '+v; }
+async function sendFile(){ const f=document.getElementById('file').files[0]; if(!f){ st.textContent='请先选择本地文件'; return; } st.textContent='正在发送 '+f.name+' …'; try{ const r=await fetch('/file?name='+encodeURIComponent(f.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f}).then(x=>x.json()); st.textContent=r.ok?('已发送 '+f.name+' 到对方'):('发送失败: '+(r.error||'')); if(r.ok) listFiles(); }catch(e){ st.textContent='发送失败'; } }
 async function setClip(){ const v=document.getElementById('clip').value; try{ const r=await fetch('/clipboard',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})}).then(x=>x.json()); st.textContent=r.ok?'已发送到对方剪贴板':'发送失败: '+(r.error||''); }catch(e){ st.textContent='发送失败'; } }
 document.getElementById('text').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); sendText(); } });
 </script></body></html>"""
@@ -360,6 +382,49 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps({"ok": ok, "text": text if ok else "", "error": "" if ok else text}).encode("utf-8")
             self._send(200 if ok else 500, "application/json", body)
             return
+        if path == "/file":
+            qs = {}
+            if "?" in self.path:
+                for kv in self.path.split("?", 1)[1].split("&"):
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        from urllib.parse import unquote
+                        qs[unquote(k)] = unquote(v)
+            name = qs.get("name", "")
+            if not name:
+                files = []
+                try:
+                    for n in os.listdir(xfer_dir()):
+                        fp = os.path.join(xfer_dir(), n)
+                        if os.path.isfile(fp):
+                            files.append({"name": n, "size": os.path.getsize(fp), "mtime": int(os.path.getmtime(fp) * 1000)})
+                except Exception:
+                    pass
+                files.sort(key=lambda x: x["name"])
+                self._send(200, "application/json", json.dumps({"ok": True, "dir": xfer_dir(), "files": files}).encode("utf-8"))
+                return
+            safe = safe_xfer_name(name)
+            fp = os.path.join(xfer_dir(), safe) if safe else None
+            if not fp or not os.path.isfile(fp):
+                self._send(404, "application/json", b'{"ok":false,"error":"file not found"}')
+                return
+            try:
+                size = os.path.getsize(fp)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + __import__("urllib.parse").parse.quote(safe))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                with open(fp, "rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except Exception:
+                pass
+            return
         if path == "/health":
             self._send(200, "application/json", json.dumps({"ok": True, "platform": SYS}).encode())
             return
@@ -411,6 +476,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        if path == "/file":
+            qs = {}
+            if "?" in self.path:
+                for kv in self.path.split("?", 1)[1].split("&"):
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        from urllib.parse import unquote
+                        qs[unquote(k)] = unquote(v)
+            safe = safe_xfer_name(qs.get("name", ""))
+            if not safe:
+                self._send(400, "application/json", b'{"ok":false,"error":"invalid file name"}')
+                return
+            try:
+                n = int(self.headers.get("Content-Length", "0") or 0)
+                if n < 0 or n > MAX_XFER_BYTES:
+                    raise ValueError("file too large")
+                tmp = os.path.join(xfer_dir(), ".upload-" + __import__("secrets").token_hex(8) + ".part")
+                got = 0
+                with open(tmp, "wb") as out:
+                    while got < n:
+                        chunk = self.rfile.read(min(65536, n - got))
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        got += len(chunk)
+                if got != n:
+                    raise ValueError("incomplete upload")
+                dest = os.path.join(xfer_dir(), safe)
+                os.replace(tmp, dest)
+                self._send(200, "application/json", json.dumps({"ok": True, "name": safe, "size": got}).encode("utf-8"))
+            except Exception as e:
+                try:
+                    if 'tmp' in locals() and os.path.exists(tmp):
+                        os.remove(tmp)
+                except Exception:
+                    pass
+                self._send(500, "application/json", json.dumps({"ok": False, "error": str(e)}).encode("utf-8"))
+            return
         if path == "/clipboard":
             try:
                 n = int(self.headers.get("Content-Length", "0") or 0)
