@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>星尘之网 · 移动端 / 手机访问</title>
+<meta name="theme-color" content="#0b0e17">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="星尘之网">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<style>
+:root{--bg:#0b0e17;--panel:#141927;--panel2:#1a2032;--line:#232b40;--text:#e7ecf7;--muted:#8b96b0;--violet:#7c6cff;--cyan:#35d0e0;--green:#3ddc97;--red:#ff5d6c}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;min-height:100%}
+body{background:radial-gradient(900px 480px at 80% -10%,#1b2140 0%,var(--bg) 55%,#070910 100%);color:var(--text);font:15px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue","Microsoft YaHei",sans-serif;padding:max(18px,env(safe-area-inset-top)) 16px max(24px,env(safe-area-inset-bottom))}
+.wrap{max-width:520px;margin:0 auto}
+.hero{display:flex;align-items:center;gap:12px;margin:4px 0 18px}
+.logo{width:46px;height:46px;border-radius:13px;background:radial-gradient(circle at 30% 30%,#b7a8ff,#5b4bff 55%,#2a1f8f);box-shadow:0 0 22px rgba(124,108,255,.55);position:relative;flex:none}
+.logo:after{content:"";position:absolute;inset:11px;border-radius:50%;border:1.5px dashed rgba(255,255,255,.75)}
+.hero b{display:block;font-size:18px;letter-spacing:.5px}
+.hero span{display:block;font-size:12px;color:var(--muted)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:14px;box-shadow:0 10px 30px rgba(0,0,0,.35)}
+.card h3{margin:0 0 10px;font-size:15px;display:flex;align-items:center;gap:8px}
+.card h3 i{font-style:normal;width:22px;height:22px;border-radius:7px;background:var(--violet);display:grid;place-items:center;font-size:12px;color:#fff;flex:none}
+label{display:block;font-size:12px;color:var(--muted);margin:10px 0 5px}
+input{width:100%;height:46px;border-radius:11px;border:1px solid var(--line);background:var(--bg2,#10141f);color:var(--text);padding:0 12px;font-size:16px;outline:none}
+input:focus{border-color:var(--violet);box-shadow:0 0 0 3px rgba(124,108,255,.22)}
+.btn{display:block;width:100%;height:48px;border:0;border-radius:12px;font-size:16px;font-weight:600;margin-top:14px;cursor:pointer;color:#fff;background:linear-gradient(90deg,var(--violet),#5b4bff);box-shadow:0 8px 20px rgba(91,75,255,.35)}
+.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--text);box-shadow:none;font-weight:500}
+.btn:active{transform:translateY(1px)}
+.hint{font-size:12px;color:var(--muted);line-height:1.7;margin-top:10px}
+.steps{display:grid;gap:8px}
+.step{display:flex;gap:10px;align-items:flex-start;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-size:13px}
+.step b{flex:none;width:22px;height:22px;border-radius:50%;background:rgba(124,108,255,.25);color:#cfc4ff;display:grid;place-items:center;font-size:12px}
+.step span{color:var(--muted)}
+.err{display:none;margin-top:10px;padding:9px 12px;border-radius:10px;background:rgba(255,93,108,.14);border:1px solid rgba(255,93,108,.4);color:#ffb3ba;font-size:13px}
+.ok{display:none;margin-top:10px;padding:9px 12px;border-radius:10px;background:rgba(61,220,151,.12);border:1px solid rgba(61,220,151,.35);color:#9ef0c7;font-size:13px}
+.muted{color:var(--muted);font-size:12px;text-align:center;margin-top:14px}
+a{color:#b7a8ff}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div class="logo"></div>
+    <div><b id="t-title">星尘之网</b><span id="t-sub">移动端 · 内网 Web 控制台</span></div>
+  </div>
+
+  <div class="card">
+    <h3><i>1</i><span id="t-connect">连接到你的星尘之网节点</span></h3>
+    <label for="srv" id="t-srv">服务器地址（电脑或内网 Web 版的地址）</label>
+    <input id="srv" type="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://192.168.1.10:9787">
+    <label for="tok" id="t-tok">访问令牌（管理员或个人令牌）</label>
+    <input id="tok" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sd… 或启动时打印的 token">
+    <button class="btn" id="btn-go">连接并进入</button>
+    <button class="btn ghost" id="btn-clear" style="display:none">清除已保存的连接</button>
+    <div class="err" id="err"></div>
+    <div class="ok" id="ok"></div>
+    <div class="hint" id="t-token-hint">令牌从哪来？桌面版：首次启动时浏览器地址栏里的 <code>?token=…</code>；内网 Web 版 / Docker：管理员在服务端执行 <code>stardust web-user add 你的名字</code> 获取个人令牌。令牌只保存在本机浏览器里，不会上传到任何服务器。</div>
+  </div>
+
+  <div class="card">
+    <h3><i>2</i><span id="t-install">添加到主屏幕（像 App 一样使用）</span></h3>
+    <div class="steps">
+      <div class="step"><b>iOS</b><span id="t-ios">在 Safari 中打开本页 → 点底部「分享」→「添加到主屏幕」。之后从主屏幕图标打开即全屏运行。</span></div>
+      <div class="step"><b>Android</b><span id="t-android">在 Chrome / Edge 中打开本页 → 右上角菜单 →「添加到主屏幕」或「安装应用」。</span></div>
+      <div class="step"><b>PC</b><span id="t-pc">用桌面浏览器打开控制台，地址栏右侧出现「安装」图标，安装后作为独立窗口运行。</span></div>
+    </div>
+    <div class="hint" id="t-tls">提示：纯内网 HTTP 访问时 iOS 可全屏运行、Android 以快捷方式运行；若想使用完整的离线外壳（Service Worker），请通过 HTTPS（例如 nginx + 内网证书）访问控制台。</div>
+    <div class="hint" id="t-share">把节点地址和令牌发给同事，对方在手机上打开本页即可连接——同一内网 Web 实例（Docker 单实例多用户）里，每个人用自己的令牌，各自看到自己的权限。</div>
+  </div>
+
+  <div class="muted" id="t-foot">星尘之网 · 去中心化、匿名、加密的 P2P 办公协作</div>
+</div>
+<script>
+(function(){
+  var zh = (navigator.language || 'zh').toLowerCase().indexOf('zh') === 0;
+  var T = {
+    zh: {
+      title:'星尘之网', sub:'移动端 · 内网 Web 控制台',
+      connect:'连接到你的星尘之网节点',
+      srv:'服务器地址（电脑或内网 Web 版的地址）',
+      tok:'访问令牌（管理员或个人令牌）',
+      go:'连接并进入', clear:'清除已保存的连接',
+      tokenHint:'令牌从哪来？桌面版：首次启动时浏览器地址栏里的 ?token=…；内网 Web 版 / Docker：管理员在服务端执行 stardust web-user add 你的名字 获取个人令牌。令牌只保存在本机浏览器里，不会上传到任何服务器。',
+      install:'添加到主屏幕（像 App 一样使用）',
+      ios:'在 Safari 中打开本页 → 点底部「分享」→「添加到主屏幕」。之后从主屏幕图标打开即全屏运行。',
+      android:'在 Chrome / Edge 中打开本页 → 右上角菜单 →「添加到主屏幕」或「安装应用」。',
+      pc:'用桌面浏览器打开控制台，地址栏右侧出现「安装」图标，安装后作为独立窗口运行。',
+      tls:'提示：纯内网 HTTP 访问时 iOS 可全屏运行、Android 以快捷方式运行；若想使用完整的离线外壳（Service Worker），请通过 HTTPS（例如 nginx + 内网证书）访问控制台。',
+      share:'把节点地址和令牌发给同事，对方在手机上打开本页即可连接——同一内网 Web 实例（Docker 单实例多用户）里，每个人用自己的令牌，各自看到自己的权限。',
+      foot:'星尘之网 · 去中心化、匿名、加密的 P2P 办公协作',
+      errSrv:'服务器地址格式不对，例如 http://192.168.1.10:9787',
+      errTok:'请输入访问令牌（至少 8 个字符）',
+      ok:'已连接：正在进入控制台…', reset:'已清除已保存的连接'
+    },
+    en: {
+      title:'Stardust Net', sub:'Mobile · Intranet Web Console',
+      connect:'Connect to your Stardust Net node',
+      srv:'Server address (desktop or intranet web edition)',
+      tok:'Access token (admin or personal token)',
+      go:'Connect & open', clear:'Forget saved connection',
+      tokenHint:'Where is the token? Desktop: the ?token=… printed in the browser address bar on first launch. Intranet web / Docker: the admin runs stardust web-user add <name> on the server to issue a personal token. The token stays in this browser only and is never uploaded.',
+      install:'Add to Home Screen (use it like an app)',
+      ios:'Open this page in Safari → tap Share → Add to Home Screen. It then opens full-screen from the home icon.',
+      android:'Open this page in Chrome / Edge → menu → Add to Home screen / Install app.',
+      pc:'Open the console in a desktop browser and use the Install icon in the address bar to run it in its own window.',
+      tls:'Note: over plain intranet HTTP, iOS runs full-screen and Android creates a shortcut. For the full offline shell (Service Worker), serve the console over HTTPS (e.g. nginx with an internal certificate).',
+      share:'Share the node address and a token with a colleague — they open this page on their phone and connect. On one shared intranet instance (Docker, single instance many users) everyone uses their own token and sees their own permissions.',
+      foot:'Stardust Net · decentralized, anonymous, encrypted P2P collaboration',
+      errSrv:'Invalid server address, e.g. http://192.168.1.10:9787',
+      errTok:'Enter the access token (at least 8 characters)',
+      ok:'Connected: opening the console…', reset:'Saved connection cleared'
+    }
+  }[zh ? 'zh' : 'en'];
+  function $(id){ return document.getElementById(id); }
+  $('t-title').textContent = T.title; $('t-sub').textContent = T.sub;
+  $('t-connect').textContent = T.connect; $('t-srv').textContent = T.srv; $('t-tok').textContent = T.tok;
+  $('btn-go').textContent = T.go; $('btn-clear').textContent = T.clear;
+  $('t-token-hint').textContent = T.tokenHint;
+  $('t-install').textContent = T.install; $('t-ios').textContent = T.ios; $('t-android').textContent = T.android;
+  $('t-pc').textContent = T.pc; $('t-tls').textContent = T.tls; $('t-share').textContent = T.share; $('t-foot').textContent = T.foot;
+
+  var servedFromNode = location.protocol.indexOf('http') === 0 && /^\/(m|mobile)(\.html)?$/.test(location.pathname);
+  function load(k){ try { return localStorage.getItem(k) || ''; } catch(e){ return ''; } }
+  function save(k, v){ try { localStorage.setItem(k, v); } catch(e){} }
+  function drop(k){ try { localStorage.removeItem(k); } catch(e){} }
+
+  var defSrv = load('sd_server') || (servedFromNode ? location.origin : (location.hostname ? 'http://' + location.hostname + ':9787' : 'http://192.168.1.10:9787'));
+  $('srv').value = defSrv;
+  $('tok').value = load('sd_token') || '';
+
+  var qs = new URLSearchParams(location.search);
+  // Auto-resume when opened as an installed app (start_url) and a connection is saved.
+  var savedTok = load('sd_token');
+  if (!qs.has('stay') && savedTok && (servedFromNode || load('sd_server'))) {
+    var base = servedFromNode ? location.origin : load('sd_server').replace(/\/+$/, '');
+    if (/^https?:\/\//i.test(base)) {
+      location.replace(base + '/?token=' + encodeURIComponent(savedTok));
+      return;
+    }
+  }
+  $('btn-clear').style.display = (load('sd_token') || load('sd_server')) ? 'block' : 'none';
+  $('btn-go').onclick = function(){
+    var srv = ($('srv').value || '').trim().replace(/\/+$/, '');
+    var tok = ($('tok').value || '').trim();
+    $('err').style.display = 'none'; $('ok').style.display = 'none';
+    if (!/^https?:\/\/[^\s/]+/i.test(srv)) { $('err').textContent = T.errSrv; $('err').style.display = 'block'; return; }
+    if (tok.length < 8) { $('err').textContent = T.errTok; $('err').style.display = 'block'; return; }
+    save('sd_server', srv); save('sd_token', tok);
+    $('ok').textContent = T.ok; $('ok').style.display = 'block'; $('btn-clear').style.display = 'block';
+    location.href = srv + '/?token=' + encodeURIComponent(tok);
+  };
+  $('btn-clear').onclick = function(){
+    drop('sd_server'); drop('sd_token'); drop('sd_token');
+    $('tok').value = ''; $('ok').style.display = 'none'; $('btn-clear').style.display = 'none';
+    $('err').textContent = T.reset; $('err').style.display = 'block';
+  };
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+    navigator.serviceWorker.register('sw.js').catch(function(){});
+  }
+})();
+</script>
+</body>
+</html>

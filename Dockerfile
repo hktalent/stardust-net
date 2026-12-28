@@ -1,6 +1,10 @@
 # syntax=docker/dockerfile:1
 # ---------------------------------------------------------------------------
-# Stardust Net — Docker image (demo instance AND LAN multi-user shared instance)
+# Stardust Net — Docker image (Intranet Web edition: single instance, many LAN
+# users; also used for the public demo https://sdn.51pwn.com)
+#
+# Editions: Desktop (Windows/macOS/Linux) · Intranet Web (this image + native
+# launcher packages) · Mobile (mobile web / PWA served by every node at /mobile)
 #
 #   builder : Debian bookworm + Rust (installed through rsproxy mirror) compiles
 #             the core binary and the four submodule cdylibs for linux/<arch>.
@@ -66,7 +70,8 @@ COPY --from=builder /src/target/release/libstardust_plugin_rcm.so /opt/stardust/
 COPY --from=builder /src/target/release/libstardust_plugin_mplay.so /opt/stardust/plugins/
 COPY --from=builder /src/target/release/libstardust_plugin_assist.so /opt/stardust/plugins/
 COPY deploy/demo/entrypoint.sh /usr/local/bin/stardust-entrypoint
-RUN chmod 0755 /usr/local/bin/stardust-entrypoint
+RUN chmod 0755 /usr/local/bin/stardust-entrypoint \
+ && ln -sf /opt/stardust/stardust /usr/local/bin/stardust
 
 USER stardust
 ENV STARDUST_DATA_DIR=/data

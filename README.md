@@ -491,17 +491,29 @@ git tag v0.1.0 && git push origin v0.1.0     # triggers the workflow
 | Job | Runner | What it does |
 | --- | --- | --- |
 | `resolve` | ubuntu-22.04 | Derives `version` (`v0.1.0` → `0.1.0`), `tag`, `major.minor` from the tag |
-| `build` (matrix) | ubuntu-22.04, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-latest | `cargo build --release --workspace --target <triple>`, packages CLI + desktop editions and canonical update assets, smoke-tests the binary, uploads artifacts |
-| `docker` | ubuntu-22.04 + QEMU/Buildx | Builds `linux/amd64` + `linux/arm64` image from `Dockerfile` and pushes to `ghcr.io/<owner>/<repo>` with tags `<version>`, `<major.minor>`, `latest` (also Docker Hub when `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN` secrets exist) |
-| `release` | ubuntu-22.04 | Downloads every platform artifact, writes the aggregated `checksums.json` (schema 1, sha256 + blake3, 5 platforms × core + 4 submodules = 25 entries), optionally signs it, and publishes the GitHub Release with all assets |
+| `build` (matrix) | ubuntu-22.04, ubuntu-24.04-arm, macos-15-intel, macos-15, windows-latest | `cargo build --release --workspace --target <triple>`, packages **CLI + Desktop + Intranet Web** editions (`scripts/ci-package.sh`) and canonical update assets, smoke-tests the binary, uploads artifacts |
+| `mobile` | ubuntu-22.04 | Packages the **Mobile edition** (mobile web / PWA bundle `stardust-net-mobile-<version>.zip`, `scripts/ci-package-mobile.sh`) |
+| `docker` | ubuntu-22.04 + QEMU/Buildx | Builds `linux/amd64` + `linux/arm64` image from `Dockerfile` and pushes to `ghcr.io/<owner>/<repo>` with tags `<version>`, `<major.minor>`, `latest` (also Docker Hub when `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN` secrets exist); additionally exports an **offline Intranet Web Docker bundle** (`docker save` image + compose + `load-and-run.sh`) as `stardust-net-intranet-web-docker-<version>.tar.gz` |
+| `release` | ubuntu-22.04 | Downloads every artifact, verifies that all editions (CLI / Desktop / Intranet Web / Mobile / Intranet Web Docker) are present, writes the aggregated `checksums.json` (schema 1, sha256 + blake3, 5 platforms × core + 7 submodules), optionally signs it, and publishes the GitHub Release with all assets |
+
+**Supported editions**
+
+| Edition | Systems | Artifact |
+| --- | --- | --- |
+| Desktop | Windows / macOS (Intel + Apple silicon) / Linux (x86_64 + arm64) | `stardust-net-desktop-<platform>.app.zip / .tar.gz / .zip` |
+| Intranet Web (single instance, many LAN users) | native launcher on all 5 platforms + Docker (linux/amd64 + arm64) | `stardust-net-intranet-web-<platform>.tar.gz|.zip` (run `./start-intranet-web.sh` or `Start Intranet Web.bat`, listens on `0.0.0.0:9787 --lan`), `stardust-net-intranet-web-docker-<version>.tar.gz` (offline `docker load` bundle), or `ghcr.io/hktalent/stardust-net:<version>` |
+| Mobile (mobile web / PWA) | iOS Safari, Android Chrome/Edge (add to home screen), any mobile browser | served by every node at `http://<node>:9787/mobile` (plus `/manifest.webmanifest`, `/sw.js`, `/icons/*`); standalone bundle `stardust-net-mobile-<version>.zip` |
+| CLI | all 5 platforms | `stardust-net-cli-<platform>.tar.gz|.zip` |
 
 **Platforms and assets**
 
-| Platform (`<platform>` in asset names) | Builds | CLI archive | Desktop archive |
-| --- | --- | --- | --- |
-| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | CLI + desktop | `stardust-net-cli-<platform>.tar.gz` (`stardust`, `libstardust_plugin_*.so`, READMEs) | `stardust-net-desktop-<platform>.tar.gz` (`stardust-net-desktop` launcher, `stardust-net.desktop`, `install.sh` → adds menu entry + `~/.local/bin/stardust-net-desktop`) |
-| `x86_64-apple-darwin`, `aarch64-apple-darwin` | CLI + desktop | `stardust-net-cli-<platform>.tar.gz` | `stardust-net-desktop-<platform>.app.zip` (self-contained `星尘之网.app` built by `scripts/make-macos-app.sh`) |
-| `x86_64-pc-windows-msvc` | CLI + desktop | `stardust-net-cli-<platform>.zip` (`stardust.exe`, `stardust_plugin_*.dll`, READMEs) | `stardust-net-desktop-<platform>.zip` (`StardustNet/` with `stardust.exe`, DLLs and `Stardust Net.bat` launcher) |
+| Platform (`<platform>` in asset names) | Builds | CLI archive | Desktop archive | Intranet Web archive |
+| --- | --- | --- | --- | --- |
+| `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | CLI + desktop + intranet web | `stardust-net-cli-<platform>.tar.gz` (`stardust`, `libstardust_plugin_*.so`, READMEs) | `stardust-net-desktop-<platform>.tar.gz` (`stardust-net-desktop` launcher, `stardust-net.desktop`, `install.sh` → adds menu entry + `~/.local/bin/stardust-net-desktop`) | `stardust-net-intranet-web-<platform>.tar.gz` (`start-intranet-web.sh`, `README-intranet-web.txt`, `mobile/` PWA assets) |
+| `x86_64-apple-darwin`, `aarch64-apple-darwin` | CLI + desktop + intranet web | `stardust-net-cli-<platform>.tar.gz` | `stardust-net-desktop-<platform>.app.zip` (self-contained `星尘之网.app` built by `scripts/make-macos-app.sh`) | `stardust-net-intranet-web-<platform>.tar.gz` (`start-intranet-web.sh`, `mobile/`) |
+| `x86_64-pc-windows-msvc` | CLI + desktop + intranet web | `stardust-net-cli-<platform>.zip` (`stardust.exe`, `stardust_plugin_*.dll`, READMEs) | `stardust-net-desktop-<platform>.zip` (`StardustNet/` with `stardust.exe`, DLLs and `Stardust Net.bat` launcher) | `stardust-net-intranet-web-<platform>.zip` (`Start Intranet Web.bat`, `mobile/`) |
+
+**Mobile / PWA details.** Every node serves the mobile guide at `/mobile` (`/m`), the PWA manifest at `/manifest.webmanifest`, the shell-only service worker at `/sw.js` (never caches `/api/*`) and the icons at `/icons/*` + `/apple-touch-icon.png`. The console UI itself is responsive (off-canvas drawer for the sidebar, single-column cards, touch-friendly controls, safe-area padding) and declares `apple-mobile-web-app-capable` / `theme-color` so "Add to Home Screen" launches it full-screen on iOS. Over plain intranet HTTP, iOS runs full-screen and Android creates a shortcut; the full offline shell (Service Worker) activates over HTTPS or localhost. See `docs/PACKAGING.zh-CN.md` for all editions and the artifact matrix.
 
 Every platform job also emits the canonical update assets consumed by self-upgrade and by `checksums.json`: `stardust-<platform>` (Windows: `.exe`) and `libstardust_plugin_<name>-<platform>.<so|dylib|dll>` for `social`, `tunnel`, `sync`, `dedup`, `rcm`. The release job refuses to continue unless all five core platforms and all five submodules per platform are present (30 manifest entries).
 
@@ -523,7 +535,9 @@ It refuses to run on a dirty tree, off `main`, or when GitHub Releases already e
 - macOS bundles in this workflow are ad-hoc (unsigned / not notarized). If Gatekeeper quarantines the downloaded app: `xattr -dr com.apple.quarantine "/Applications/星尘之网.app"` (or right-click → Open).
 - Linux desktop: unpack, run `./install.sh`, then launch "Stardust Net" from the application menu (starts the local console at `127.0.0.1:9787` and opens the browser).
 - Windows desktop: unpack `StardustNet/` and double-click `Stardust Net.bat` (initialises the data directory on first run, then starts the console).
-- Docker LAN shared instance: `deploy/docker/docker-compose.yml` pulls `ghcr.io/hktalent/stardust-net:${STARDUST_VERSION:-latest}`.
+- Docker LAN shared instance: `deploy/docker/docker-compose.yml` pulls `ghcr.io/hktalent/stardust-net:${STARDUST_VERSION:-latest}`; for air-gapped LANs download `stardust-net-intranet-web-docker-<version>.tar.gz`, unpack and run `STARDUST_WEB_TOKEN='<strong-admin-token>' ./load-and-run.sh` (see `deploy/docker/README.zh-CN.md`).
+- Intranet web archive: unpack, run `./start-intranet-web.sh` (Windows: `Start Intranet Web.bat`); it initialises `./data`, generates an admin token in `data/intranet-web-admin.token`, listens on `0.0.0.0:9787` with `--lan`, and prints the admin console URL and the `/mobile` phone URL. Per-user tokens: `stardust --data-dir ./data web-user add <name>`.
+- Mobile: open `http://<node-ip>:9787/mobile` on the phone, enter the node address + a token, then "Add to Home Screen".
 
 **Secrets used:** `GITHUB_TOKEN` (built-in, for GHCR + Release), optional `STARDUST_RELEASE_KEY`, optional `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`.
 

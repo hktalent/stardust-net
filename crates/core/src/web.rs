@@ -19,6 +19,18 @@ use tokio::net::{TcpListener, TcpStream};
 const INDEX_HTML: &str = include_str!("web_ui.html");
 /// 公共页脚脚本：由 `site-links/sync.py` 从 `site-links/links.json` 生成（勿手改）。
 const FOOTER_JS: &str = include_str!("web_footer.js");
+/// 移动端 / PWA 静态资源（内嵌，随二进制分发；也供「内网 Web 版」「移动端」发行包复用）：
+/// - `assets/mobile.html`：手机端连接引导页（`/mobile`），输入服务器地址 + 令牌即可进入控制台，并可「添加到主屏幕」；
+/// - `assets/manifest.webmanifest`、`assets/sw.js`：PWA 清单与离线外壳 Service Worker（只缓存静态外壳，绝不缓存 `/api/*`）；
+/// - 图标 PNG/SVG：主屏幕图标 / maskable 图标 / apple-touch-icon。
+const MOBILE_HTML: &str = include_str!("assets/mobile.html");
+const MANIFEST_JSON: &str = include_str!("assets/manifest.webmanifest");
+const SW_JS: &str = include_str!("assets/sw.js");
+const ICON_SVG: &[u8] = include_bytes!("assets/icon.svg");
+const ICON_192_PNG: &[u8] = include_bytes!("assets/icon-192.png");
+const ICON_512_PNG: &[u8] = include_bytes!("assets/icon-512.png");
+const ICON_MASKABLE_512_PNG: &[u8] = include_bytes!("assets/icon-maskable-512.png");
+const APPLE_TOUCH_ICON_PNG: &[u8] = include_bytes!("assets/apple-touch-icon.png");
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// 上传硬上限（策略里的 max_attachment_bytes 会再校验一次）。
@@ -320,6 +332,28 @@ async fn handle_conn(stream: TcpStream, paths: Paths, token: String) -> std::io:
         ("GET", "/footer.js") => {
             respond(&mut wr, 200, "application/javascript; charset=utf-8", FOOTER_JS.as_bytes()).await
         }
+        // ---- Mobile / PWA (mobile web edition): static shell, no token required ----
+        ("GET", "/mobile") | ("GET", "/mobile.html") | ("GET", "/m") => {
+            respond(&mut wr, 200, "text/html; charset=utf-8", MOBILE_HTML.as_bytes()).await
+        }
+        ("GET", "/manifest.webmanifest") => {
+            respond(&mut wr, 200, "application/manifest+json; charset=utf-8", MANIFEST_JSON.as_bytes()).await
+        }
+        ("GET", "/sw.js") => {
+            // 版本号写进缓存名，升级后新 SW 会清掉旧外壳缓存；Service-Worker-Allowed 允许作用域覆盖整站。
+            let body = SW_JS.replace("__VERSION__", env!("CARGO_PKG_VERSION"));
+            respond_extra_headers(
+                &mut wr, 200, "application/javascript; charset=utf-8",
+                "Cache-Control: no-cache
+Service-Worker-Allowed: /",
+                body.as_bytes(),
+            ).await
+        }
+        ("GET", "/icons/icon.svg") => respond_img(&mut wr, "image/svg+xml", ICON_SVG).await,
+        ("GET", "/icons/icon-192.png") => respond_img(&mut wr, "image/png", ICON_192_PNG).await,
+        ("GET", "/icons/icon-512.png") => respond_img(&mut wr, "image/png", ICON_512_PNG).await,
+        ("GET", "/icons/icon-maskable-512.png") => respond_img(&mut wr, "image/png", ICON_MASKABLE_512_PNG).await,
+        ("GET", "/apple-touch-icon.png") | ("GET", "/apple-touch-icon-precomposed.png") => respond_img(&mut wr, "image/png", APPLE_TOUCH_ICON_PNG).await,
         ("GET", "/favicon.ico") => respond(&mut wr, 204, "image/x-icon", b"").await,
         ("GET", "/api/health") => {
             let data = json!({"ok": true, "app": "stardust-web", "version": env!("CARGO_PKG_VERSION")});
@@ -367,7 +401,17 @@ async fn handle_conn(stream: TcpStream, paths: Paths, token: String) -> std::io:
     }
 }
 
+async fn respond_img<W: AsyncWriteExt + Unpin>(wr: &mut W, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+    respond_extra_headers(wr, 200, content_type, "Cache-Control: public, max-age=86400", body).await
+}
+
 async fn respond<W: AsyncWriteExt + Unpin>(wr: &mut W, status: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+    respond_extra_headers(wr, status, content_type, "Cache-Control: no-store", body).await
+}
+
+async fn respond_extra_headers<W: AsyncWriteExt + Unpin>(
+    wr: &mut W, status: u16, content_type: &str, cache_header: &str, body: &[u8],
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         204 => "No Content",
@@ -381,7 +425,7 @@ async fn respond<W: AsyncWriteExt + Unpin>(wr: &mut W, status: u16, content_type
         _ => "OK",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cache_header}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
         body.len()
     );
     wr.write_all(head.as_bytes()).await?;

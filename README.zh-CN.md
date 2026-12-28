@@ -497,9 +497,20 @@ git tag v0.1.0 && git push origin v0.1.0     # 触发工作流
 
 | 平台（资产名里的 `<platform>`） | 构建内容 | 命令行版归档 | 桌面版归档 |
 | --- | --- | --- | --- |
-| `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu` | 命令行 + 桌面 | `stardust-net-cli-<platform>.tar.gz`（`stardust`、`libstardust_plugin_*.so`、README） | `stardust-net-desktop-<platform>.tar.gz`（`stardust-net-desktop` 启动器、`stardust-net.desktop`、`install.sh`：装到应用菜单 + `~/.local/bin/stardust-net-desktop`） |
-| `x86_64-apple-darwin`、`aarch64-apple-darwin` | 命令行 + 桌面 | `stardust-net-cli-<platform>.tar.gz` | `stardust-net-desktop-<platform>.app.zip`（`scripts/make-macos-app.sh` 生成的自包含 `星尘之网.app`） |
-| `x86_64-pc-windows-msvc` | 命令行 + 桌面 | `stardust-net-cli-<platform>.zip`（`stardust.exe`、`stardust_plugin_*.dll`、README） | `stardust-net-desktop-<platform>.zip`（`StardustNet/`，含 `stardust.exe`、DLL 与 `Stardust Net.bat` 启动器） |
+| 版本 | 支持的系统 | 发行产物 |
+| --- | --- | --- |
+| 桌面版 | Windows / macOS（Intel + Apple 芯片）/ Linux（x86_64 + arm64） | `stardust-net-desktop-<platform>.app.zip / .tar.gz / .zip` |
+| 内网 Web 版（单实例多用户共用） | 5 个平台原生启动包 + Docker（linux/amd64 + arm64） | `stardust-net-intranet-web-<platform>.tar.gz|.zip`（`start-intranet-web.sh` / `Start Intranet Web.bat`，监听 `0.0.0.0:9787 --lan`）；`stardust-net-intranet-web-docker-<version>.tar.gz`（离线 `docker load` + compose 包）；或 `ghcr.io/hktalent/stardust-net:<版本>` |
+| 移动端（移动 Web / PWA） | iOS Safari、Android Chrome/Edge（添加到主屏幕）、任意手机浏览器 | 每个节点自带 `http://<节点>:9787/mobile`（含 `/manifest.webmanifest`、`/sw.js`、`/icons/*`）；另有独立静态包 `stardust-net-mobile-<version>.zip` |
+| 命令行版 | 5 个平台 | `stardust-net-cli-<platform>.tar.gz|.zip` |
+
+| Platform（`<platform>`） | 构建内容 | 命令行归档 | 桌面归档 | 内网 Web 归档 |
+| --- | --- | --- | --- | --- |
+| `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu` | 命令行 + 桌面 + 内网 Web | `stardust-net-cli-<platform>.tar.gz`（`stardust`、`libstardust_plugin_*.so`、README） | `stardust-net-desktop-<platform>.tar.gz`（`stardust-net-desktop` 启动器、`stardust-net.desktop`、`install.sh`：装到应用菜单 + `~/.local/bin/stardust-net-desktop`） | `stardust-net-intranet-web-<platform>.tar.gz`（`start-intranet-web.sh`、`README-intranet-web.txt`、`mobile/` PWA 资源） |
+| `x86_64-apple-darwin`、`aarch64-apple-darwin` | 命令行 + 桌面 + 内网 Web | `stardust-net-cli-<platform>.tar.gz` | `stardust-net-desktop-<platform>.app.zip`（`scripts/make-macos-app.sh` 生成的自包含 `星尘之网.app`） | `stardust-net-intranet-web-<platform>.tar.gz`（`start-intranet-web.sh`、`mobile/`） |
+| `x86_64-pc-windows-msvc` | 命令行 + 桌面 + 内网 Web | `stardust-net-cli-<platform>.zip`（`stardust.exe`、`stardust_plugin_*.dll`、README） | `stardust-net-desktop-<platform>.zip`（`StardustNet/`，含 `stardust.exe`、DLL 与 `Stardust Net.bat` 启动器） | `stardust-net-intranet-web-<platform>.zip`（`Start Intranet Web.bat`、`mobile/`） |
+
+**移动端 / PWA 说明**：每个节点都提供 `/mobile`（`/m`）手机访问引导页、`/manifest.webmanifest`、`/sw.js`（只缓存静态外壳，绝不缓存 `/api/*`）以及 `/icons/*`、`/apple-touch-icon.png`；控制台本身已做移动端响应式（侧边栏收起为抽屉 + ☰ 按钮、单列卡片、触控尺寸、安全区适配），并带 `apple-mobile-web-app-capable` / `theme-color`，iOS「添加到主屏幕」后全屏运行。纯内网 HTTP 下 iOS 可全屏、Android 为快捷方式；完整离线外壳（Service Worker）需 HTTPS 或 localhost。完整版本矩阵见 `docs/PACKAGING.zh-CN.md`。
 
 每个平台任务同时输出自升级与 `checksums.json` 使用的规范产物：`stardust-<platform>`（Windows 带 `.exe`）以及 `libstardust_plugin_<name>-<platform>.<so|dylib|dll>`（`social`、`tunnel`、`sync`、`dedup`、`rcm`）。发布任务会校验 5 个平台的主程序和每平台 5 个子程序全部齐全（30 条清单），否则中止。
 

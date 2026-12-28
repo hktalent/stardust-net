@@ -2,8 +2,16 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>星尘之网 · 控制台</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#0b0e17">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="星尘之网">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <style>
 :root{
   --bg:#0b0e17; --bg2:#10141f; --panel:#141927; --panel2:#1a2032; --line:#232b40;
@@ -132,11 +140,42 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
 .detail-head .fb-close{background:none;border:none;font-size:18px;padding:2px 8px}
 .users-body p{margin:6px 0;color:var(--muted);font-size:13px}
 @media (max-width:1100px){.g4{grid-template-columns:repeat(2,1fr)}.g3{grid-template-columns:1fr 1fr}}
+/* ---- Mobile edition (responsive shell + touch friendly + PWA standalone) ---- */
+.menu-btn{display:none;align-items:center;justify-content:center;font-size:18px;line-height:1;padding:7px 11px}
+.side-mask{display:none;position:fixed;inset:0;z-index:125;background:rgba(0,0,0,.5)}
+@media (max-width:860px){
+  .app{grid-template-columns:1fr;height:100dvh;height:calc(100dvh - var(--footer-h,40px))}
+  .side{position:fixed;top:0;bottom:0;left:0;width:min(280px,82vw);z-index:130;transform:translateX(-106%);transition:transform .22s ease;padding-top:max(18px,env(safe-area-inset-top));overflow:auto}
+  body.nav-open .side{transform:none;box-shadow:12px 0 40px rgba(0,0,0,.55)}
+  body.nav-open .side-mask{display:block}
+  .menu-btn{display:inline-flex}
+  .topbar{height:auto;min-height:52px;padding:8px 10px;gap:6px;flex-wrap:wrap}
+  .topbar h1{font-size:15px;flex:1 1 100%;order:-1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .topbar .chip{font-size:11px;padding:2px 8px}
+  .content{padding:12px 10px calc(84px + env(safe-area-inset-bottom))}
+  .g2,.g3,.g4{grid-template-columns:1fr}
+  .grid{gap:12px}
+  .card{padding:13px 13px;border-radius:12px}
+  .row{gap:8px}
+  .row > input[type=text],.row > input[type=password],.row > input[type=number],.row > select,.row > textarea{flex:1 1 100% !important;min-width:0;width:100%}
+  .row > button{flex:1 1 auto}
+  input[type=text],input[type=password],input[type=number],select,textarea{font-size:16px;min-height:40px}
+  button{padding:10px 14px}
+  button.sm{padding:8px 11px;font-size:13px}
+  .content table{display:block;overflow-x:auto;max-width:100%;white-space:nowrap}
+  .log{max-height:180px}
+  footer.app-footer{min-height:34px;font-size:11px;padding:0 8px;gap:6px;padding-bottom:env(safe-area-inset-bottom)}
+  footer.app-footer .foot-links{flex-wrap:nowrap;overflow-x:auto;padding:4px 0;-webkit-overflow-scrolling:touch}
+  footer.app-footer .foot-extras{padding:2px 0}
+  .toast-wrap{left:10px;right:10px;bottom:calc(var(--footer-h,40px) + 10px);align-items:stretch}
+  .ctx-menu{max-width:calc(100vw - 16px)}
+  .mask,.detail-panel{max-width:calc(100vw - 16px)}
+}
 </style>
 </head>
 <body>
 <div class="app">
-  <aside class="side">
+  <aside class="side" id="side">
     <div class="brand">
       <div class="logo"></div>
       <div><b data-i="brand.name">星尘之网</b><span data-i="brand.sub">Stardust Net · 去中心化 P2P</span></div>
@@ -155,9 +194,11 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       <div class="mono dim" id="side-node" style="margin-top:6px"></div>
     </div>
   </aside>
+  <div class="side-mask" id="side-mask" onclick="toggleNav(false)"></div>
 
   <div class="main">
     <header class="topbar">
+      <button class="menu-btn sm ghost" id="btn-menu" onclick="toggleNav()" aria-label="菜单 / Menu" title="菜单 / Menu">☰</button>
       <h1 id="page-title">仪表盘</h1>
       <span class="chip" id="chip-peers"></span>
       <span class="chip" id="chip-relay"></span>
@@ -1110,7 +1151,17 @@ document.addEventListener('keydown', e => { if(e.key === 'Escape') hideCtxMenu()
 
 /* ---------------- 导航（核心 + 应用动态注入） ---------------- */
 const CORE_VIEWS = ['dash','policy','config','net'];
-$('nav').addEventListener('click', e => { const it = e.target.closest('.nav-item'); if (it && it.dataset.view) nav(it.dataset.view); });
+$('nav').addEventListener('click', e => { const it = e.target.closest('.nav-item'); if (it && it.dataset.view) { nav(it.dataset.view); if (window.innerWidth <= 860) toggleNav(false); } });
+/* 移动端侧边抽屉：手机窄屏下侧边栏收起为抽屉，点 ☰ 展开，选完菜单/点遮罩自动收起 */
+function toggleNav(force){
+  const open = typeof force === 'boolean' ? force : !document.body.classList.contains('nav-open');
+  document.body.classList.toggle('nav-open', open);
+}
+window.toggleNav = toggleNav;
+/* PWA：HTTPS 或 localhost 下注册离线外壳 Service Worker（仅缓存静态外壳，不缓存 /api）；HTTP 内网访问时静默跳过 */
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+  window.addEventListener('load', () => { navigator.serviceWorker.register('/sw.js').catch(() => {}); });
+}
 
 function nav(v){
   if (STANDALONE) v = STANDALONE;   // 新窗口只承载单一应用

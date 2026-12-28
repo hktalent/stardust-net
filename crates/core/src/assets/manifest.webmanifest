@@ -1,0 +1,27 @@
+{
+  "name": "星尘之网 · Stardust Net",
+  "short_name": "星尘之网",
+  "description": "去中心化、匿名、加密的 P2P 办公协作控制台（内网 Web 版 / 移动端）",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0b0e17",
+  "theme_color": "#0b0e17",
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "categories": ["productivity", "social", "business"],
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ],
+  "shortcuts": [
+    { "name": "社交聊天", "short_name": "聊天", "url": "/standalone?standalone=social", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }] },
+    { "name": "工作成果同步", "short_name": "同步", "url": "/standalone?standalone=sync", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }] },
+    { "name": "远程协助", "short_name": "协助", "url": "/standalone?standalone=assist", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }] }
+  ]
+}

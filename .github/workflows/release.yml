@@ -3,18 +3,30 @@
 #
 # Trigger: pushing a version tag (v*), or manual dispatch with a version.
 #
+# Supported editions / 支持的系统版本
+#   Desktop      : Windows / macOS (Intel + Apple silicon) / Linux (x86_64 + arm64)
+#   Intranet Web : 单实例多用户共用的内网 Web 版 — 原生启动包（每平台）+
+#                  Docker 镜像包（docker save 离线包 + compose，局域网多用户共用 1 个实例）
+#   Mobile       : 移动端（移动 Web / PWA）— 每个节点自带 /mobile 引导页 + PWA 清单/图标/离线外壳，
+#                  另有独立静态 PWA 发行包 stardust-net-mobile-<version>.zip
+#   CLI          : 命令行版（stardust + 插件动态库）
+#
 # Jobs
 #   build   : Windows / macOS (x86_64 + arm64) / Linux (x86_64 + arm64)
-#             compiles core + all submodules and packages BOTH:
-#               * CLI edition        (stardust + plugin libraries + README)
-#               * Desktop edition    (.app on macOS, launcher/.desktop/install.sh
-#                                     on Linux, .bat launcher on Windows)
+#             compiles core + all submodules and packages:
+#               * CLI edition          (stardust + plugin libraries + README)
+#               * Desktop edition      (.app on macOS, launcher/.desktop/install.sh
+#                                       on Linux, .bat launcher on Windows)
+#               * Intranet Web edition (start-intranet-web.sh / Start Intranet Web.bat
+#                                       + mobile/ PWA assets, LAN multi-user single instance)
 #             plus canonical update assets (stardust-<platform>,
 #             libstardust_plugin_<name>-<platform>.<ext>) for self-upgrade.
+#   mobile  : mobile edition (mobile web / PWA) static bundle
+#             stardust-net-mobile-<version>.zip (index.html guide, manifest, sw.js, icons).
 #   docker  : multi-arch (linux/amd64 + linux/arm64) image pushed to GHCR
-#             (ghcr.io/<owner>/<repo>); the image is also the LAN shared-instance
-#             image: deploy/docker/docker-compose.yml exposes 9787 to the LAN
-#             with --lan multi-user tokens (admin + per-user tokens).
+#             (ghcr.io/<owner>/<repo>) and Docker Hub (optional); plus an offline
+#             Intranet Web bundle (docker save image tar + compose + load-and-run.sh)
+#             for air-gapped LANs: `stardust-net-intranet-web-docker-<version>.tar.gz`.
 #   release : collects all artifacts, writes checksums.json (schema 1, sha256 +
 #             blake3) — optionally signs it with Ed25519 when the
 #             STARDUST_RELEASE_KEY secret is present — and publishes the GitHub
@@ -119,7 +131,7 @@ jobs:
         run: |
           cargo build --release --workspace --target ${{ matrix.target }}
 
-      - name: Package CLI + desktop + canonical assets
+      - name: Package CLI + desktop + intranet-web + canonical assets
         shell: bash
         env:
           STARDUST_VERSION: ${{ needs.resolve.outputs.version }}
@@ -148,6 +160,25 @@ jobs:
         with:
           name: release-${{ matrix.platform }}
           path: dist-stage/*
+          if-no-files-found: error
+          retention-days: 7
+
+  mobile:
+    needs: resolve
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Package mobile edition (mobile web / PWA)
+        run: |
+          bash scripts/ci-package-mobile.sh "${{ needs.resolve.outputs.version }}" "dist-mobile"
+          ls -la dist-mobile
+
+      - name: Upload mobile artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-mobile
+          path: dist-mobile/*
           if-no-files-found: error
           retention-days: 7
 
@@ -190,6 +221,30 @@ jobs:
             org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
+      - name: Build offline Intranet Web Docker bundle (docker save + compose)
+        run: |
+          V="${{ needs.resolve.outputs.version }}"
+          # single-arch (linux/amd64) image loaded into the local docker daemon for `docker save`
+          docker buildx build --platform linux/amd64 -f Dockerfile --target runtime \
+            --load -t "stardust-net:${V}" \
+            --label "org.opencontainers.image.version=${V}" .
+          mkdir -p "docker-bundle/stardust-net-intranet-web-docker"
+          B="docker-bundle/stardust-net-intranet-web-docker"
+          docker save "stardust-net:${V}" | gzip -9 > "$B/stardust-net-image-${V}.tar.gz"
+          cp deploy/docker/docker-compose.yml deploy/docker/.env.example deploy/docker/README.zh-CN.md deploy/docker/load-and-run.sh "$B/"
+          chmod +x "$B/load-and-run.sh"
+          mkdir -p dist-docker
+          tar -czf "dist-docker/stardust-net-intranet-web-docker-${V}.tar.gz" -C docker-bundle stardust-net-intranet-web-docker
+          ls -la dist-docker
+
+      - name: Upload offline intranet-web Docker bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-intranet-web-docker
+          path: dist-docker/*
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Log in to Docker Hub (optional)
         if: env.DOCKERHUB_TOKEN != '' && env.DOCKERHUB_USERNAME != ''
         uses: docker/login-action@v3
@@ -212,7 +267,7 @@ jobs:
             ${{ env.DOCKERHUB_USERNAME }}/stardust-net:latest
 
   release:
-    needs: [resolve, build, docker]
+    needs: [resolve, build, mobile, docker]
     runs-on: ubuntu-22.04
     env:
       STARDUST_RELEASE_KEY: ${{ secrets.STARDUST_RELEASE_KEY }}
@@ -303,6 +358,19 @@ jobs:
         run: |
           ls -la release
           test -f release/checksums.json
+          # every supported edition must be present in the release assets
+          for f in \
+            stardust-net-cli-x86_64-unknown-linux-gnu.tar.gz \
+            stardust-net-desktop-x86_64-unknown-linux-gnu.tar.gz \
+            stardust-net-desktop-aarch64-apple-darwin.app.zip \
+            stardust-net-desktop-x86_64-pc-windows-msvc.zip \
+            stardust-net-intranet-web-x86_64-unknown-linux-gnu.tar.gz \
+            stardust-net-intranet-web-aarch64-apple-darwin.tar.gz \
+            stardust-net-intranet-web-x86_64-pc-windows-msvc.zip \
+            "stardust-net-mobile-${{ needs.resolve.outputs.version }}.zip" \
+            "stardust-net-intranet-web-docker-${{ needs.resolve.outputs.version }}.tar.gz"; do
+            test -f "release/$f" || { echo "missing release asset: $f" >&2; exit 1; }
+          done
           python3 - <<'PY'
           import json
           m = json.load(open("release/checksums.json"))
