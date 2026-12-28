@@ -234,3 +234,23 @@
 - **frp/Cloudflare Tunnel**：tunnel 现在具备 QUIC→TCP carrier 的身份认证自动回退，但仅对 tunnel 生效；仍无公网域名/证书/限速/审计。
 - **RustDesk/ToDesk**：assist 现在具备真实 WebRTC 视频（SDP/ICE/STUN/TURN 可配）与 MSE 回退，不再是“仅 MJPEG/HTTP”；仍缺音频、硬编码、多屏、权限确认与真实浏览器端回归。
 - **Signal/Matrix/SimpleX**：加密信箱已接入 Gossip 中继闭环（发送→优质节点缓存/ACK→收件人拉取→私钥解密），但缺双棘轮/多设备/群组密钥/过期回收，且发信入口未接 UI/CLI。
+
+## 13. v10 增量（2026-12-28）：WSS / KCP + P2P（NAT）打洞接入 tunnel 回退链
+
+### 13.1 回退链（tunnel）
+QUIC 直连/relay 均失败时按顺序尝试，全部失败返回聚合错误：
+1. **TCP carrier**：SDC2 身份握手（Ed25519→X25519 双向挑战），gossip `hello.carrier` 交换地址。
+2. **WSS carrier**：自签 TLS（rcgen）+ WebSocket `/carrier` + SDC2 握手 + 每帧 MAC/XOR；客户端用 gossip `hello.wss_fp` 固定证书 SHA-256 指纹（不依赖 CA），`hello.wss` 交换 URL。监听 `transport.carrier_wss_listen`（默认 `0.0.0.0:46501`，冲突回退临时端口）。
+3. **UDP 打洞 + KCP**：监听 `transport.carrier_udp_listen`（默认 `0.0.0.0:0`）；启动时用 STUN Binding Request（`transport.stun_server`，默认 `stun.l.google.com:19302`）获取公网 `ip:port` 映射，失败则通告本地地址；`hello.udp` 交换地址。访问方用 `SDPU` 打洞包双向确认后，在**同一 UDP 套接字**上用 KCP 风格可靠帧发送带 Ed25519 签名的 tunnel 请求（时间戳 120 秒防重放），服务端验签 + `tunnel resolve` 授权（白名单/访问密钥/节点 ID）后桥接。`KcpConn` 支持共享套接字、ACK、DATA 缓存与重传。
+
+### 13.2 测试
+- `carrier::tests::udp_punch_then_kcp_conn_roundtrip`：双向 UDP 打洞成功，并在同一套接字上完成 KCP 可靠往返。
+- `carrier::tests::wss_carrier_pinned_cert_roundtrip`：自签 TLS + 证书指纹固定 + WebSocket Upgrade + SDC2 握手 + 数据帧往返；错误指纹 TLS 必须失败。
+- 全量 `cargo test --workspace` 通过（core 52 项）。
+
+### 13.3 诚实边界
+- **NAT 打洞适用范围**：当前为锥形 NAT（full-cone / restricted-cone）设计；双方均为对称 NAT 时会失败（需端口预测或 TURN/relay，尚未实现）。STUN 只用于发现自身映射，未内置公网 STUN/TURN 服务。
+- **KCP 并发**：UDP carrier 入站当前一次只接受一个活动 KCP 会话（`active` 互斥），其他节点同时回退会等待/失败；未做多会话 demux。
+- **WSS 无公网 CA 依赖**：自签证书靠 gossip 指纹固定；若 gossip `hello` 未到达则无法回退 WSS。`hello` 本身经 iroh QUIC 认证，指纹不通过明文网络裸传。
+- **ICMP 仍未接入 tunnel 业务面**（仅 16 字节控制载荷）。
+- 单机双节点测试时 WSS 默认端口冲突会回退临时端口，实际跨机部署每节点独立主机不受影响。

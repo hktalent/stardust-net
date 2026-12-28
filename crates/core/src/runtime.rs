@@ -924,6 +924,12 @@ pub async fn run_daemon(
         bridge_conns: AtomicU64::new(0),
         carrier_addr: std::sync::Mutex::new(None),
         carrier_addrs: std::sync::Mutex::new(HashMap::new()),
+        wss_url: std::sync::Mutex::new(None),
+        wss_fp: std::sync::Mutex::new(None),
+        peer_wss: std::sync::Mutex::new(HashMap::new()),
+        udp_addr: std::sync::Mutex::new(None),
+        peer_udp_addrs: std::sync::Mutex::new(HashMap::new()),
+        carrier_udp: std::sync::Mutex::new(None),
         mailbox_relay: std::sync::Mutex::new(crate::mailbox::MailboxStore::load(&paths.root.join("mailbox_relay.json"))),
         mailbox_inbox: std::sync::Mutex::new(crate::mailbox::MailboxStore::load(&paths.root.join("mailbox_inbox.json"))),
         mailbox_outgoing: std::sync::Mutex::new(Vec::new()),
@@ -970,6 +976,24 @@ pub async fn run_daemon(
             if let Err(e2) = crate::carrier_bridge::start_carrier_listener(shared.clone(), plugin_host.clone(), "127.0.0.1:0") {
                 crate::log_line("warn", &format!("TCP carrier 未启动（tunnel 将只走 QUIC）: {e2}"));
             }
+        }
+    }
+
+    // 6b2. WSS carrier（自签 TLS + 证书指纹固定；WebSocket 二进制帧承载 SDC2 握手与流帧）
+    if let Some(listen) = cfg.transport.carrier_wss_listen.clone() {
+        if let Err(e) = crate::carrier_bridge::start_wss_carrier(shared.clone(), plugin_host.clone(), &listen) {
+            crate::log_line("warn", &format!("{e}；回退到 127.0.0.1:0 临时端口"));
+            if let Err(e2) = crate::carrier_bridge::start_wss_carrier(shared.clone(), plugin_host.clone(), "127.0.0.1:0") {
+                crate::log_line("warn", &format!("WSS carrier 未启动: {e2}"));
+            }
+        }
+    }
+
+    // 6c. UDP carrier（KCP + NAT 打洞）：绑定套接字、STUN 发现公网映射、监听打洞与 KCP 请求
+    if let Some(listen) = cfg.transport.carrier_udp_listen.clone() {
+        let stun = cfg.transport.stun_server.clone();
+        if let Err(e) = crate::carrier_bridge::start_udp_carrier(shared.clone(), plugin_host.clone(), &listen, stun.as_deref()).await {
+            crate::log_line("warn", &format!("UDP carrier 未启动（KCP/NAT 打洞不可用）: {e}"));
         }
     }
 
@@ -1064,6 +1088,12 @@ pub async fn run_daemon(
                             let addr = shared.endpoint.addr();
                             let mut hello = json!({"t": "hello", "addr": addr});
                 if let Some(c) = shared.carrier_addr() { hello["carrier"] = json!(c); }
+                if let Some(u) = shared.udp_addr() { hello["udp"] = json!(u); }
+                {
+                    let (wurl, wfp) = shared.wss();
+                    if let Some(u) = wurl { hello["wss"] = json!(u); }
+                    if let Some(f) = wfp { hello["wss_fp"] = json!(f); }
+                }
                 let _ = hub.send(&discovery, &hello).await;
                             if let Ok(id) = peer.parse::<iroh::EndpointId>() {
                                 hub.join_peer_everywhere(id).await;
@@ -1137,6 +1167,12 @@ pub async fn run_daemon(
                     let addr = shared.endpoint.addr();
                     let mut hello = json!({"t": "hello", "addr": addr});
                 if let Some(c) = shared.carrier_addr() { hello["carrier"] = json!(c); }
+                if let Some(u) = shared.udp_addr() { hello["udp"] = json!(u); }
+                {
+                    let (wurl, wfp) = shared.wss();
+                    if let Some(u) = wurl { hello["wss"] = json!(u); }
+                    if let Some(f) = wfp { hello["wss_fp"] = json!(f); }
+                }
                 let _ = hub.send(&discovery, &hello).await;
                     if tick % 15 == 0 {
                         hub.rejoin_all().await;
@@ -1279,6 +1315,16 @@ async fn handle_discovery_hello(shared: &Arc<Shared>, hub: &Arc<GossipHub>, from
         // 仅接受 host:port 形式，防止把任意字符串当连接地址
         if c.len() <= 128 && c.rsplit_once(':').map(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok()).unwrap_or(false) {
             shared.set_peer_carrier_addr(from, c);
+        }
+    }
+    if let Some(u) = body.get("udp").and_then(Value::as_str) {
+        if u.len() <= 128 && u.rsplit_once(':').map(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok()).unwrap_or(false) {
+            shared.set_peer_udp_addr(from, u);
+        }
+    }
+    if let (Some(w), Some(fp)) = (body.get("wss").and_then(Value::as_str), body.get("wss_fp").and_then(Value::as_str)) {
+        if w.starts_with("wss://") && w.len() <= 256 && fp.len() == 64 && fp.chars().all(|c| c.is_ascii_hexdigit()) {
+            shared.set_peer_wss(from, w, fp);
         }
     }
     let is_new = shared.touch_peer(from, Some(addr_to_ticket(&addr)));

@@ -73,6 +73,17 @@ pub struct Shared {
     pub carrier_addr: Mutex<Option<String>>,
     /// 通过 discovery hello 交换得到的对端 carrier 地址：节点 ID -> `ip:port`。
     pub carrier_addrs: Mutex<HashMap<String, String>>,
+    /// 本节点 UDP carrier / NAT 打洞对外通告地址（`ip:port`）。
+    pub udp_addr: Mutex<Option<String>>,
+    /// 通过 discovery hello 交换得到的对端 UDP 地址：节点 ID -> `ip:port`。
+    pub peer_udp_addrs: Mutex<HashMap<String, String>>,
+    /// 本节点 WSS carrier 对外 URL 与自签证书 SHA-256 指纹（hex）。
+    pub wss_url: Mutex<Option<String>>,
+    pub wss_fp: Mutex<Option<String>>,
+    /// 对端 WSS URL 与证书指纹：节点 ID -> (url, fp)。
+    pub peer_wss: Mutex<HashMap<String, (String, String)>>,
+    /// UDP carrier 共享监听套接字（NAT 打洞与 KCP 会话复用）。
+    pub carrier_udp: Mutex<Option<std::sync::Arc<tokio::net::UdpSocket>>>,
     /// 优质节点角色：缓存转发给其他节点的加密信箱信封（密文，无法读取内容）。
     pub mailbox_relay: Mutex<crate::mailbox::MailboxStore>,
     /// 本节点收件箱（密文，只有本节点私钥可解密）。
@@ -125,6 +136,14 @@ impl Shared {
     pub fn peer_carrier_addr(&self, node_id: &str) -> Option<String> {
         self.carrier_addrs.lock().unwrap().get(node_id).cloned()
     }
+    pub fn set_udp_addr(&self, addr: Option<String>) { *self.udp_addr.lock().unwrap() = addr; }
+    pub fn udp_addr(&self) -> Option<String> { self.udp_addr.lock().unwrap().clone() }
+    pub fn set_peer_udp_addr(&self, node_id: &str, addr: &str) { self.peer_udp_addrs.lock().unwrap().insert(node_id.to_string(), addr.to_string()); }
+    pub fn peer_udp_addr(&self, node_id: &str) -> Option<String> { self.peer_udp_addrs.lock().unwrap().get(node_id).cloned() }
+    pub fn set_wss(&self, url: Option<String>, fp: Option<String>) { *self.wss_url.lock().unwrap() = url; *self.wss_fp.lock().unwrap() = fp; }
+    pub fn wss(&self) -> (Option<String>, Option<String>) { (self.wss_url.lock().unwrap().clone(), self.wss_fp.lock().unwrap().clone()) }
+    pub fn set_peer_wss(&self, node_id: &str, url: &str, fp: &str) { self.peer_wss.lock().unwrap().insert(node_id.to_string(), (url.to_string(), fp.to_string())); }
+    pub fn peer_wss(&self, node_id: &str) -> Option<(String, String)> { self.peer_wss.lock().unwrap().get(node_id).cloned() }
 
     pub fn peers_snapshot(&self) -> Vec<Value> {
         let now = now_ms();

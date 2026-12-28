@@ -41,6 +41,8 @@ stardust-sdk = { workspace = true }
 tokio = { version = "1.55", features = ["full"] }
 tokio-rustls = "0.26"
 webpki-roots = "1"
+# WSS carrier 自签证书（仅用于传输层加密，身份由 SDC2 握手与证书指纹固定保证）
+rcgen = "0.14"
 
 [target.'cfg(unix)'.dependencies]
 # 读取磁盘剩余空间（优质节点存储条件）

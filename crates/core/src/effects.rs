@@ -277,9 +277,10 @@ async fn bridge_one(shared: Arc<Shared>, tcp: TcpStream, peer: EndpointId, plugi
         Err(e) => {
             // 自动回退：QUIC 直连/relay 均失败时，若已通过 Gossip 地址交换得到对端 TCP carrier 地址，
             // 改走 SDC2 身份认证 + 帧混淆的 TCP carrier 链路（tunnel 入站由 carrier_bridge 接管）。
-            if shared.peer_carrier_addr(&peer_s).is_some() {
-                crate::log_line("warn", &format!("QUIC 链路失败（{e}），自动回退 TCP carrier -> {peer_s} ({plugin}/{proto})"));
-                crate::carrier_bridge::open_carrier_tunnel(shared.clone(), tcp, &peer_s, plugin, proto, meta).await?;
+            if shared.peer_carrier_addr(&peer_s).is_some() || shared.peer_udp_addr(&peer_s).is_some() {
+                crate::log_line("warn", &format!("QUIC 链路失败（{e}），进入 carrier 自动回退链（TCP → UDP 打洞/KCP）-> {peer_s} ({plugin}/{proto})"));
+                let kind = crate::carrier_bridge::try_carrier_fallbacks(shared.clone(), tcp, &peer_s, plugin, proto, meta).await?;
+                crate::log_line("info", &format!("carrier 回退成功：{kind} -> {peer_s}"));
                 return Ok(());
             }
             return Err(e);

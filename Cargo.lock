@@ -3517,6 +3517,7 @@ dependencies = [
  "iroh-tickets",
  "libc",
  "libloading",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",

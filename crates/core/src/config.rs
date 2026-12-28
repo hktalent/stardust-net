@@ -172,12 +172,24 @@ pub struct TransportConfig {
     /// TCP carrier 监听地址（tunnel 在 QUIC 不可用时的自动回退通道）；设为 null 可关闭。
     #[serde(default = "default_carrier_listen")]
     pub carrier_tcp_listen: Option<String>,
+    /// WSS carrier 监听地址（自签 TLS + 证书指纹固定）；null 关闭。
+    #[serde(default = "default_carrier_wss_listen")]
+    pub carrier_wss_listen: Option<String>,
+    /// UDP carrier（KCP + NAT 打洞）监听地址；null 关闭。
+    #[serde(default = "default_carrier_udp_listen")]
+    pub carrier_udp_listen: Option<String>,
+    /// STUN 服务器（用于发现本机 UDP 公网映射地址）；null 只用本地地址。
+    #[serde(default = "default_stun_server")]
+    pub stun_server: Option<String>,
 }
+fn default_carrier_wss_listen() -> Option<String> { Some("0.0.0.0:46501".to_string()) }
+fn default_carrier_udp_listen() -> Option<String> { Some("0.0.0.0:0".to_string()) }
+fn default_stun_server() -> Option<String> { Some("stun.l.google.com:19302".to_string()) }
 fn default_carrier_listen() -> Option<String> { Some("0.0.0.0:46500".to_string()) }
 fn default_race_timeout_ms() -> u64 { 2500 }
 fn default_slow_ms() -> u64 { 800 }
 impl Default for TransportConfig {
-    fn default() -> Self { Self { race_direct_relay: true, race_timeout_ms: default_race_timeout_ms(), slow_threshold_ms: default_slow_ms(), probe_targets: Vec::new(), carrier_tcp_listen: default_carrier_listen() } }
+    fn default() -> Self { Self { race_direct_relay: true, race_timeout_ms: default_race_timeout_ms(), slow_threshold_ms: default_slow_ms(), probe_targets: Vec::new(), carrier_tcp_listen: default_carrier_listen(), carrier_wss_listen: default_carrier_wss_listen(), carrier_udp_listen: default_carrier_udp_listen(), stun_server: default_stun_server() } }
 }
 
 /// 优质节点（Quality Node）与路由相关配置。
