@@ -6,6 +6,8 @@
 - GET /              浏览器查看器（全屏画面 + 鼠标/键盘操作）
 - GET /stream        MJPEG 实时画面流
 - POST /input        注入鼠标/键盘事件
+- GET /clipboard     读取被协助机器剪贴板文本（仅经加密 P2P 会话访问）
+- POST /clipboard    写入被协助机器剪贴板文本
 - GET /health        就绪探测
 
 画面与输入注入按平台尽力而为（不依赖第三方 Python 包）：
@@ -54,6 +56,7 @@ header b{font-size:14px}.dot{width:8px;height:8px;border-radius:50%;background:#
 <header><b>星尘之网 · 远程协助</b><span class="dot" id="dot"></span><span class="hint" id="state">正在连接画面…</span><span style="margin-left:auto" class="hint">左键点击 / 双击 / 右键；下方输入框发送键盘文字</span></header>
 <div id="stage"><img id="screen" alt="" draggable="false"><div id="msg">等待对方画面…</div></div>
 <div id="kb"><span class="hint">键盘输入：</span><input id="text" placeholder="输入文字后回车发送到对方系统"><button onclick="sendText()">发送</button><button onclick="sendSpecial('enter')">回车</button><button onclick="sendSpecial('esc')">Esc</button></div>
+<div id="kb" style="border-top:none"><span class="hint">剪贴板：</span><input id="clip" placeholder="读取/发送文本到对方剪贴板"><button onclick="getClip()">读取对方</button><button onclick="setClip()">发送到对方</button></div>
 <script>
 const img=document.getElementById('screen');
 const dot=document.getElementById('dot'), st=document.getElementById('state'), msg=document.getElementById('msg');
@@ -68,6 +71,8 @@ img.addEventListener('contextmenu',e=>{ e.preventDefault(); const p=norm(e); sen
 let mv=0; img.addEventListener('mousemove',e=>{ const now=Date.now(); if(now-mv<120) return; mv=now; const p=norm(e); send({type:'move',x:p.x,y:p.y}); });
 function sendText(){ const el=document.getElementById('text'); const v=el.value; if(!v) return; send({type:'type',text:v}); el.value=''; }
 function sendSpecial(k){ send({type:'key',key:k}); }
+async function getClip(){ try{ const r=await fetch('/clipboard').then(x=>x.json()); if(r.ok){ document.getElementById('clip').value=r.text||''; try{ await navigator.clipboard.writeText(r.text||''); }catch(e){} st.textContent='已读取对方剪贴板（并尝试写入本地剪贴板）'; }else st.textContent='读取失败: '+(r.error||''); }catch(e){ st.textContent='读取失败'; } }
+async function setClip(){ const v=document.getElementById('clip').value; try{ const r=await fetch('/clipboard',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})}).then(x=>x.json()); st.textContent=r.ok?'已发送到对方剪贴板':'发送失败: '+(r.error||''); }catch(e){ st.textContent='发送失败'; } }
 document.getElementById('text').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); sendText(); } });
 </script></body></html>"""
 
@@ -289,6 +294,45 @@ def inject_text(text):
     return False, "不支持的平台"
 
 
+def get_clipboard():
+    try:
+        if SYS == "Darwin":
+            rc, out = run(["pbpaste"], timeout=2)
+            return (rc == 0), out.decode("utf-8", errors="replace")[:65536]
+        if SYS == "Windows":
+            rc, out = run(["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"], timeout=3)
+            return (rc == 0), out.decode("utf-8", errors="replace")[:65536]
+        for cmd in (["wl-paste", "-n"], ["xclip", "-selection", "clipboard", "-o"], ["xsel", "--clipboard", "--output"]):
+            if shutil.which(cmd[0]):
+                rc, out = run(cmd, timeout=2)
+                if rc == 0:
+                    return True, out.decode("utf-8", errors="replace")[:65536]
+        return False, "未找到可用的剪贴板读取工具（xclip/xsel/wl-paste）"
+    except Exception as e:
+        return False, str(e)
+
+
+def set_clipboard(text):
+    data = text[:65536].encode("utf-8", errors="replace")
+    try:
+        if SYS == "Darwin":
+            rc, _ = run(["pbcopy"], timeout=2, input_bytes=data)
+            return rc == 0, "" if rc == 0 else "pbcopy 失败"
+        if SYS == "Windows":
+            # 通过 stdin 传给 Set-Clipboard，避免命令行转义问题
+            ps = "Set-Clipboard -Value ([Console]::In.ReadToEnd())"
+            rc, _ = run(["powershell", "-NoProfile", "-Command", ps], timeout=3, input_bytes=data)
+            return rc == 0, "" if rc == 0 else "Set-Clipboard 失败"
+        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard", "-i"], ["xsel", "--clipboard", "--input"]):
+            if shutil.which(cmd[0]):
+                rc, _ = run(cmd, timeout=2, input_bytes=data)
+                if rc == 0:
+                    return True, ""
+        return False, "未找到可用的剪贴板写入工具（xclip/xsel/wl-copy）"
+    except Exception as e:
+        return False, str(e)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -311,6 +355,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path == "/clipboard":
+            ok, text = get_clipboard()
+            body = json.dumps({"ok": ok, "text": text if ok else "", "error": "" if ok else text}).encode("utf-8")
+            self._send(200 if ok else 500, "application/json", body)
+            return
         if path == "/health":
             self._send(200, "application/json", json.dumps({"ok": True, "platform": SYS}).encode())
             return
@@ -361,7 +410,19 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, "application/json", b'{"ok":false,"error":"not found"}')
 
     def do_POST(self):
-        if self.path.split("?", 1)[0] != "/input":
+        path = self.path.split("?", 1)[0]
+        if path == "/clipboard":
+            try:
+                n = int(self.headers.get("Content-Length", "0") or 0)
+                if n <= 0 or n > 262144:
+                    raise ValueError("bad length")
+                ev = json.loads(self.rfile.read(n).decode("utf-8", errors="replace"))
+                ok, err = set_clipboard(str(ev.get("text", "")))
+            except Exception as e:
+                ok, err = False, str(e)
+            self._send(200 if ok else 500, "application/json", json.dumps({"ok": ok, "error": err}).encode("utf-8"))
+            return
+        if path != "/input":
             self._send(404, "application/json", b'{"ok":false,"error":"not found"}')
             return
         try:

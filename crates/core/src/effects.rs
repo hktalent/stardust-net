@@ -109,14 +109,16 @@ fn header_bytes(plugin: &str, proto: &str, meta: &Value) -> Vec<u8> {
 // TCP <-> P2P 流管道
 // ---------------------------------------------------------------------------
 
-async fn pipe_tcp_to_quic(tcp: TcpStream, mut send: SendStream, mut recv: RecvStream) {
+async fn pipe_tcp_to_quic(shared: Arc<Shared>, tcp: TcpStream, mut send: SendStream, mut recv: RecvStream) {
     let (mut tr, mut tw) = tcp.into_split();
+    let up_shared = shared.clone();
     let up = tokio::spawn(async move {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             match tr.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    up_shared.bridge_bytes_up.fetch_add(n as u64, Ordering::Relaxed);
                     if send.write_all(&buf[..n]).await.is_err() {
                         break;
                     }
@@ -129,6 +131,7 @@ async fn pipe_tcp_to_quic(tcp: TcpStream, mut send: SendStream, mut recv: RecvSt
     loop {
         match recv.read(&mut buf).await {
             Ok(Some(n)) => {
+                shared.bridge_bytes_down.fetch_add(n as u64, Ordering::Relaxed);
                 if tw.write_all(&buf[..n]).await.is_err() {
                     break;
                 }
@@ -140,13 +143,15 @@ async fn pipe_tcp_to_quic(tcp: TcpStream, mut send: SendStream, mut recv: RecvSt
     let _ = up.await;
 }
 
-async fn pipe_stream_to_tcp(mut recv: RecvStream, writer_tx: mpsc::UnboundedSender<WriterMsg>, tcp: TcpStream) {
+async fn pipe_stream_to_tcp(shared: Arc<Shared>, mut recv: RecvStream, writer_tx: mpsc::UnboundedSender<WriterMsg>, tcp: TcpStream) {
     let (mut tr, mut tw) = tcp.into_split();
+    let down_shared = shared.clone();
     let down = tokio::spawn(async move {
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             match recv.read(&mut buf).await {
                 Ok(Some(n)) => {
+                    down_shared.bridge_bytes_down.fetch_add(n as u64, Ordering::Relaxed);
                     if tw.write_all(&buf[..n]).await.is_err() {
                         break;
                     }
@@ -161,6 +166,7 @@ async fn pipe_stream_to_tcp(mut recv: RecvStream, writer_tx: mpsc::UnboundedSend
         match tr.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                shared.bridge_bytes_up.fetch_add(n as u64, Ordering::Relaxed);
                 if writer_tx.send(WriterMsg::Data(buf[..n].to_vec())).is_err() {
                     break;
                 }
@@ -269,7 +275,8 @@ async fn bridge_one(shared: Arc<Shared>, tcp: TcpStream, peer: EndpointId, plugi
     crate::log_line("info", &format!("P2P 链路选中 {path_kind} -> {peer} ({plugin}/{proto})"));
     let (mut send, recv) = conn.open_bi().await.map_err(|e| format!("打开双向流失败: {e}"))?;
     send.write_all(&header_bytes(plugin, proto, meta)).await.map_err(|e| format!("写流头部失败: {e}"))?;
-    pipe_tcp_to_quic(tcp, send, recv).await;
+    shared.bridge_conns.fetch_add(1, Ordering::Relaxed);
+    pipe_tcp_to_quic(shared.clone(), tcp, send, recv).await;
     conn.close(VarInt::from_u32(0), b"done");
     Ok(())
 }
@@ -411,7 +418,7 @@ pub async fn handle_effect(ctx: EffectCtx, plugin: String, eff: Value) {
                 match tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&target)).await {
                     Ok(Ok(tcp)) => {
                         crate::log_line("info", &format!("P2P 流 #{handle}（{peer}）已接通本地目标 {target}"));
-                        pipe_stream_to_tcp(recv, entry.writer_tx, tcp).await;
+                        pipe_stream_to_tcp(shared.clone(), recv, entry.writer_tx, tcp).await;
                     }
                     Ok(Err(e)) => {
                         crate::log_line("warn", &format!("P2P 流 #{handle} 连接本地目标 {target} 失败: {e}"));

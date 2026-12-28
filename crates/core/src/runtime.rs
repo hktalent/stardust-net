@@ -18,7 +18,7 @@ use iroh_blobs::BlobsProtocol;
 use iroh_gossip::Gossip;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -271,6 +271,11 @@ impl RuntimeHandle {
                     "site_seed": NodeConfig::load(&self.shared.paths.config()).site_seed,
                     "lan_discovery": NodeConfig::load(&self.shared.paths.config()).lan_discovery,
                     "transport": self.shared.transport.view(),
+                    "bridge_traffic": {
+                        "bytes_up": self.shared.bridge_bytes_up.load(Ordering::Relaxed),
+                        "bytes_down": self.shared.bridge_bytes_down.load(Ordering::Relaxed),
+                        "connections": self.shared.bridge_conns.load(Ordering::Relaxed),
+                    },
                     "ticket": iroh_tickets::endpoint::EndpointTicket::new(self.shared.endpoint.addr()).to_string(),
                     "addr": self.shared.endpoint.addr(),
                     "peers_total": peers.len(),
@@ -904,6 +909,9 @@ pub async fn run_daemon(
         lan_recv: AtomicU64::new(0),
         lan_error: std::sync::Mutex::new(None),
         transport: crate::transport::TransportState::load(&paths.root.join("transport.json")),
+        bridge_bytes_up: AtomicU64::new(0),
+        bridge_bytes_down: AtomicU64::new(0),
+        bridge_conns: AtomicU64::new(0),
     });
     // 优质节点状态（first_seen / 目录缓存 / 最新版本缓存）从 quality.json 恢复
     *shared.quality.lock().unwrap() = crate::quality::QualityState::load(&shared);

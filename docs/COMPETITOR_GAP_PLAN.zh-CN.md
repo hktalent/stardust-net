@@ -8,8 +8,8 @@
 | --- | --- | --- | --- | --- |
 | P2P 传输 | Tailscale / ZeroTier / frp / clash 系 | 多协议（TCP/UDP/QUIC/WebSocket/WSS/HTTP/ICMP/KCP）自动回退与成熟打洞 | 无账号、去中心、插件按需分发、业务与传输一体 | 建 `transport` 抽象层；`quic_direct` / `quic_relay` 并发竞速 + RTT 统计 + 慢路径自动降权；新增 `stardust net probe` 对 `tcp/tls/ws/wss/icmp` 做真实端口与握手探测（`tcp/kcp/icmp/wss` 数据承载后端仍为预留，不冒充可用） |
 | 社交 IM | Signal / Matrix / SimpleX / 微信 | 可靠投递（离线队列、存储转发、端到端应用层加密、多设备、音视频） | 匿名频道、TTL 自动删除、零服务器、聊天内右键协助/同步 | 已落地消息 ID + ACK + outbox 重试 + 历史补发；下一步做优质节点加密信箱与频道日志游标 |
-| 内网穿透 tunnel | frp / Cloudflare Tunnel / ngrok | 公网域名/TLS/ACL/审计/限速/断线重连 | 纯 P2P、服务名即入口、与聊天/协助一体 | 已补按服务访问密钥 + `--allow` 节点白名单；每条本地连接独立重连并由 QUIC 双流并发承载（多路复用）；流量统计待做 |
-| 远程协助 assist | RustDesk / ToDesk / 向日葵 | WebRTC/H.264 硬编码、低延迟、文件/剪贴板/多屏 | 聊天头像右键即发起、无需公网服务器 | 已做分辨率/帧率/JPEG 质量与静态帧去重；下一步切 WebRTC/H.264、剪贴板与文件传输 |
+| 内网穿透 tunnel | frp / Cloudflare Tunnel / ngrok | 公网域名/TLS/ACL/审计/限速/断线重连 | 纯 P2P、服务名即入口、与聊天/协助一体 | 已补按服务访问密钥 + `--allow` 节点白名单；每条本地连接独立重连并由 QUIC 双流并发承载（多路复用）；新增应用流上下行字节/连接数流量统计（`status.bridge_traffic`） |
+| 远程协助 assist | RustDesk / ToDesk / 向日葵 | WebRTC/H.264 硬编码、低延迟、文件/剪贴板/多屏 | 聊天头像右键即发起、无需公网服务器 | 已做分辨率/帧率/JPEG 质量与静态帧去重、剪贴板双向读取/写入（`/clipboard`，经加密 P2P 会话）；WebRTC/H.264 与文件传输未做 |
 | 同步 sync | Syncthing / Resilio | 块级增量、事件 watcher、版本历史、选择性同步、限速 | 与聊天/协助共享一个身份与连接 | 已具备 4 秒轮询；下一步块级 rsync 增量 + FSEvents/inotify + 冲突可视化 |
 | 隐私与界面 | 商业产品 | 字段默认隐藏、按需展示、扩展不冲突 | 节点 ID/票据默认隐藏，字段动作由子模块注册 | 已落地 `SD.core.fields.register` / `render` 多提供者注册表，并已推广到 `node_id/node_ticket/peer/channel/session/service` 字段 |
 
@@ -91,3 +91,17 @@
 | tunnel 访问控制 | ✅ 基础闭环 | `--require-key/--key` + `--allow <node_id,...>`（基于 QUIC 认证身份，不信任可伪造 IP）；每条连接重连 + 多路复用 |
 | TCP/KCP/ICMP/WSS **数据承载** | ❌ 未实现 | 只有探测能力，不是传输通道；不得在状态中标记为 available |
 | 加密信箱、sync 块级增量、assist WebRTC、流量统计 | ❌ 未实现 | 仍属后续版本 |
+
+
+## 7. v5 落地复核（2026-12-28）
+
+| 项目 | 状态 | 说明 |
+| --- | --- | --- |
+| peer/channel/session/service 标识字段推广 | ✅ 已完成 | `SD.core.fields.render` 已接入 peers 表、social 频道、assist 会话/对端、tunnel 服务/对端 |
+| tunnel 流量统计 | ✅ 已实现 | `Shared.bridge_bytes_up/down`、`bridge_conns`；`stardust status --json` 输出 `bridge_traffic` |
+| tunnel ACL / 断线重连 / 多路复用 | ✅ 基础闭环 | `--allow` 节点白名单 + 访问密钥；每条本地连接独立重连；每连接独立 QUIC 双向流并发；IP 层白名单与公网审计未做 |
+| assist 剪贴板 | ✅ 已实现 | helper 新增 `GET/POST /clipboard`（macOS pbpaste/pbcopy、Linux wl/xclip/xsel、Windows powershell）；查看器新增“读取对方/发送到对方” |
+| assist WebRTC/H.264、文件传输 | ❌ 未实现 | 仍为 MJPEG 查看器 + 键鼠/剪贴板 |
+| TCP/KCP/ICMP/WSS 数据承载 | ❌ 未实现 | 仍只有探测；传输数据面继续走 iroh QUIC |
+| 优质节点加密信箱与频道日志游标 | ❌ 未实现 | 当前为 ACK + outbox 重试 + 历史补发 |
+| sync 块级增量 + FSEvents/inotify + 冲突可视化 | ❌ 未实现 | 当前为 4 秒轮询 + 全文件 blob 同步 + 冲突副本 |

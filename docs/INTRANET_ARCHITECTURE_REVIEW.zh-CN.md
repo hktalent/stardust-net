@@ -597,3 +597,13 @@ docker network create --subnet 10.10.3.0/24 vlan30
 - 字段扩展：`SD.core.fields.render(field, value)` 支持动态列表，已覆盖 `node_id/node_ticket/peer/channel/session/service`。
 - tunnel：`--allow <node_id,...>` 节点白名单（基于 QUIC 认证身份）。
 - 仍未实现：TCP/KCP/ICMP/WSS 数据承载、加密信箱、sync 块级增量、assist WebRTC、流量统计。
+
+
+---
+
+## 9. v5 增量（2026-12-28）
+
+- tunnel：`status.bridge_traffic` 输出上行/下行字节与连接数；`--allow` 节点白名单。
+- assist helper：`GET/POST /clipboard` 双向剪贴板（系统工具适配 macOS/Linux/Windows），查看器新增读取/发送按钮。
+- 字段扩展完成 peer/channel/session/service 覆盖。
+- 未实现：TCP/KCP/ICMP/WSS 数据承载、优质节点加密信箱与频道日志游标、WebRTC/H.264 与协助文件传输、sync 块级增量/FSEvents/inotify/冲突可视化。

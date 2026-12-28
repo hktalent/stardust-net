@@ -64,6 +64,11 @@ pub struct Shared {
     pub lan_error: Mutex<Option<String>>,
     /// 可扩展传输选路统计（quic_direct / quic_relay / 预留 tcp/kcp/icmp）。
     pub transport: crate::transport::TransportState,
+    /// 应用流转发流量统计：本地上行（TCP → P2P）与下行（P2P → TCP）字节数。
+    pub bridge_bytes_up: AtomicU64,
+    pub bridge_bytes_down: AtomicU64,
+    /// 累计建立的 P2P 应用流连接数。
+    pub bridge_conns: AtomicU64,
 }
 
 impl Shared {
