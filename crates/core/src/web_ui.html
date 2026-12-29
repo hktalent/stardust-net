@@ -212,10 +212,10 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       <!-- ============ Dashboard ============ -->
       <section class="view active" id="view-dash">
         <div class="grid g4" style="margin-bottom:16px">
-          <div class="card metric" id="card-node" hidden><div class="k" aria-hidden="true">🪪</div><div class="field-actions" data-field="node_id" id="m-node"></div></div>
-          <div class="card metric" id="card-peers" title=""><div class="k" aria-hidden="true">👥</div><div class="v" id="m-peers">–</div></div>
-          <div class="card metric" id="card-plugins" title=""><div class="k" aria-hidden="true">🧩</div><div class="v" id="m-plugins">–</div></div>
-          <div class="card metric" id="card-streams" title=""><div class="k" aria-hidden="true">🔀</div><div class="v" id="m-streams">–</div></div>
+          <div class="card metric" id="card-node" hidden><div class="k" data-i="dash.nodeId" title="">设备号</div><div class="field-actions" data-field="node_id" id="m-node"></div></div>
+          <div class="card metric" id="card-peers" title=""><div class="k" data-i="dash.peersMetric">在线节点 / 已知</div><div class="v" id="m-peers">–</div></div>
+          <div class="card metric" id="card-plugins" title=""><div class="k" data-i="dash.loaded">已加载子模块</div><div class="v" id="m-plugins">–</div></div>
+          <div class="card metric" id="card-streams" title=""><div class="k" data-i="dash.streams">转发监听 / 应用流</div><div class="v" id="m-streams">–</div></div>
         </div>
 
         <div class="card" style="margin-bottom:16px">
@@ -454,25 +454,25 @@ const I18N = {
   "side.checking": "后台服务：检查中…",
   "side.running": "后台服务：运行中",
   "side.stopped": "后台服务：未运行",
-  "top.peers": "在线联系人",
+  "top.peers": "在线",
   "top.peersTip": "在线节点（联系人）/ 已知：当前在线 {online} 个，已知 {total} 个。添加联系人后经发现主题互认。",
-  "top.relay": "网络模式",
+  "top.relay": "网络",
   "relay.on": "公共 relay",
   "relay.off": "仅直连",
   "top.relayTipOn": "网络模式：公共 relay（经公共中继与地址发现建立连接，适合跨网络/跨城市）",
   "top.relayTipOff": "网络模式：仅直连（不使用公共中继；需要完整邀请链接或局域网可达）",
-  "top.plugins": "已启用应用",
-  "top.pluginsTip": "已启用的应用（子模块）：{list}。可在左侧「应用」菜单启用或停用。",
+  "top.plugins": "模块",
+  "top.pluginsTip": "已加载子模块：{list}。可在左侧「应用」菜单启用或停用。",
   "top.none": "无",
   "btn.refresh": "刷新",
   "btn.copy": "复制",
   "dash.ticketHiddenHint": "邀请链接默认隐藏；启用并注册了复制扩展的应用后会在此显示图标与使用说明。",
   "dash.nodeId": "设备号",
   "dash.nodeIdTip": "设备号（本机节点 ID）：仅当已启用的应用注册了复制/使用说明扩展时显示，普通使用无需关心",
-  "dash.peersMetric": "在线联系人 / 已知",
-  "dash.peersTip": "在线联系人（在线节点）/ 已知联系人：{online} / {total}",
-  "dash.loaded": "已启用应用",
-  "dash.loadedTip": "已启用的应用（子模块）：{n} 个（{list}）",
+  "dash.peersMetric": "在线节点 / 已知",
+  "dash.peersTip": "在线节点 / 已知节点：{online} / {total}",
+  "dash.loaded": "已加载子模块",
+  "dash.loadedTip": "已加载子模块：{n} 个（{list}）",
   "dash.streams": "转发监听 / 应用流",
   "dash.streamsTip": "转发监听 / 应用流：{b} 个本地监听端口，{o} 条活跃应用连接",
   "dash.ticket": "邀请链接",
@@ -723,25 +723,25 @@ const I18N = {
   "side.checking": "Background service: checking…",
   "side.running": "Background service: running",
   "side.stopped": "Background service: not running",
-  "top.peers": "Online contacts",
-  "top.peersTip": "Online nodes (contacts) / known: {online} online, {total} known. Contacts meet through the discovery topic.",
-  "top.relay": "Network",
+  "top.peers": "online",
+  "top.peersTip": "Online nodes / known: {online} online, {total} known. Contacts meet through the discovery topic.",
+  "top.relay": "network",
   "relay.on": "Public relay",
   "relay.off": "Direct only",
   "top.relayTipOn": "Network mode: public relay (connect through the public relay and address discovery; works across networks/cities)",
   "top.relayTipOff": "Network mode: direct only (no public relay; a full invite link or a reachable LAN is required)",
-  "top.plugins": "Enabled apps",
-  "top.pluginsTip": "Enabled apps (sub-modules): {list}. Enable or disable them in the APPS menu on the left.",
+  "top.plugins": "sub-modules",
+  "top.pluginsTip": "Loaded sub-modules: {list}. Enable or disable them in the APPS menu on the left.",
   "top.none": "none",
   "btn.refresh": "Refresh",
   "btn.copy": "Copy",
   "dash.ticketHiddenHint": "Invite link is hidden by default; copy icons and tooltips appear here when a app registers field extensions.",
-  "dash.nodeId": "Device ID",
+  "dash.nodeId": "ID",
   "dash.nodeIdTip": "Device ID (this node's ID): shown only when an enabled app registers a copy/help extension; ordinary use does not require it",
-  "dash.peersMetric": "Online / known contacts",
-  "dash.peersTip": "Online contacts (online nodes) / known contacts: {online} / {total}",
-  "dash.loaded": "Enabled apps",
-  "dash.loadedTip": "Enabled apps (sub-modules): {n} ({list})",
+  "dash.peersMetric": "online / known",
+  "dash.peersTip": "Online nodes / known nodes: {online} / {total}",
+  "dash.loaded": "sub-modules",
+  "dash.loadedTip": "Loaded sub-modules: {n} ({list})",
   "dash.streams": "Bridges / open streams",
   "dash.streamsTip": "Forwarding listeners / app streams: {b} local listening ports, {o} open app connections",
   "dash.ticket": "Invite link",
@@ -1309,25 +1309,25 @@ async function refreshPluginUi(){
 function renderTop(){
   const s = state.status; if(!s) return;
   const names = (s.plugins||[]).map(p=>p.name);
-  // 顶栏状态：只显示「有意义图标 + 关键数值/状态」，完整含义放到鼠标悬停 title 里
+  // 顶栏状态：简洁文字标签 + 关键数值/状态，完整含义保留在鼠标悬停 title 里
   const cp = $('chip-peers');
-  cp.innerHTML = `<span aria-hidden="true">👥</span><b>${s.peers_online}/${s.peers_total}</b>`;
+  cp.innerHTML = `${t('top.peers')} <b>${s.peers_online}/${s.peers_total}</b>`;
   cp.title = t('top.peersTip', { online: s.peers_online, total: s.peers_total });
   cp.setAttribute('aria-label', cp.title);
   const cr = $('chip-relay');
-  cr.innerHTML = `<span aria-hidden="true">🌐</span><b>${s.use_relay ? t('relay.on') : t('relay.off')}</b>`;
+  cr.innerHTML = `${t('top.relay')} <b>${s.use_relay ? t('relay.on') : t('relay.off')}</b>`;
   cr.title = s.use_relay ? t('top.relayTipOn') : t('top.relayTipOff');
   cr.setAttribute('aria-label', cr.title);
   const cg = $('chip-plugins');
-  cg.innerHTML = `<span aria-hidden="true">🧩</span><b>${names.length}</b>`;
+  cg.innerHTML = `${t('top.plugins')} <b>${names.length ? names.join(', ') : t('top.none')}</b>`;
   cg.title = t('top.pluginsTip', { list: names.length ? names.join(', ') : t('top.none') });
   cg.setAttribute('aria-label', cg.title);
   $('side-state').textContent = t('side.running');
   $('side-dot').classList.remove('off');
   $('side-node').textContent = state.lang==='zh' ? '设备已就绪' : 'node ready';
-  // 仪表盘指标卡：只显示图标 + 数字，鼠标悬停说明含义
+  // 仪表盘指标卡：简洁文字标签 + 数字，鼠标悬停说明完整含义
   $('m-peers').textContent = `${s.peers_online} / ${s.peers_total}`;
-  $('m-plugins').textContent = String(names.length);
+  $('m-plugins').textContent = state.lang==='zh' ? `${names.length} 个` : String(names.length);
   $('m-streams').textContent = `${s.bridges} / ${s.open_streams}`;
   const pcard = $('card-peers');
   if (pcard) { pcard.title = t('dash.peersTip', { online: s.peers_online, total: s.peers_total }); pcard.setAttribute('aria-label', pcard.title); }
