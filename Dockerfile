@@ -40,6 +40,7 @@ ENV PATH=/usr/local/cargo/bin:$PATH
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --release \
       -p stardust-net \
       -p stardust-plugin-social \

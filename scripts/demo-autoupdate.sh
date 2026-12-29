@@ -23,6 +23,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# launchd starts with a minimal PATH; make sure the host Rust toolchain (for build-demo.sh) is visible.
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 STATE_DIR="$ROOT/deploy/demo/.autoupdate"
 MARK_SHA="$STATE_DIR/deployed-sha"
 FAIL_FILE="$STATE_DIR/failed"
