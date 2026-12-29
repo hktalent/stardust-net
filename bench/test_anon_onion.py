@@ -86,6 +86,25 @@ def main():
         ok(relay_inbox == 0, '中继收件箱为空：中继无法读取内容')
         e_inbox_after = rpc(dirs[4], {'cmd': 'anon_inbox'})['output']['count']
         ok(e_inbox_after == 0, 'E 收件箱已排空')
+        # v21：第一跳中继在传输层看到的应是每电路临时 ID，而不是发起者 A 的真实节点 ID
+        all_ids = {st[n]['node_id'] for n in 'abcde'}
+        relay_peers = []
+        for i in (1, 2, 3):
+            relay_peers += (rpc(dirs[i], {'cmd': 'anon_status'})['output'].get('relay_peers') or [])
+        ok(id_a not in relay_peers, '中继在传输层从未看到发起者 A 的真实节点 ID（relay_peers=%d 条）' % len(relay_peers))
+        ephemeral = [p for p in relay_peers if p not in all_ids]
+        ok(len(ephemeral) >= 1, '第一跳看到的是每电路临时 ID（非 5 个稳定 ID 的条目 %d 条）' % len(ephemeral))
+        # 同一节点连续两次发送使用不同临时 ID（不可跨电路关联）
+        r_ep1 = rpc(dirs[0], {'cmd': 'anon_send', 'to': id_e, 'text': 'synthetic-ephemeral-check-1', 'hops': 3, 'timeout_ms': 20000})
+        r_ep2 = rpc(dirs[0], {'cmd': 'anon_send', 'to': id_e, 'text': 'synthetic-ephemeral-check-2', 'hops': 3, 'timeout_ms': 20000})
+        rpc(dirs[4], {'cmd': 'anon_inbox', 'drain': True})
+        relay_peers2 = []
+        for i in (1, 2, 3):
+            relay_peers2 += (rpc(dirs[i], {'cmd': 'anon_status'})['output'].get('relay_peers') or [])
+        ok(r_ep1.get('ok') is True and r_ep2.get('ok') is True, '两次连续匿名发送均成功')
+        ok(id_a not in relay_peers2, '第二次发送后中继仍未看到 A 的真实节点 ID')
+        eph2 = [p for p in relay_peers2 if p not in all_ids]
+        ok(len(eph2) >= len(ephemeral) + 2, '每次电路使用新的临时 ID（临时 ID 条目 %d -> %d）' % (len(ephemeral), len(eph2)))
         # 匿名 gossip 投递
         r2 = rpc(dirs[0], {'cmd': 'anon_send', 'to': id_e, 'topic': 'anon-test-topic', 'body': {'kind': 'chat', 'text': 'hidden-gossip-002'}, 'hops': 2, 'timeout_ms': 20000})
         ok(r2.get('ok') is True and ((r2.get('output') or {}).get('reply') or {}).get('delivered') is True, '匿名 gossip 投递返回 delivered=true: %s' % (r2.get('error') or r2.get('output')))

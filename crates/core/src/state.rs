@@ -113,6 +113,8 @@ pub struct Shared {
     pub anon_deliver_cache: Mutex<HashMap<String, (Value, u64)>>,
     /// 重放/重试命中幂等缓存次数。
     pub anon_replay_hits: AtomicU64,
+    /// 中继在传输层看到的调用方节点 ID 列表（最多 64 个，v21 起应为每电路临时 ID）。
+    pub anon_relay_peers: Mutex<Vec<String>>,
 }
 
 impl Shared {

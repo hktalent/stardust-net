@@ -284,7 +284,8 @@ impl RuntimeHandle {
                 let pending = self.shared.anon_inbox.lock().unwrap_or_else(|e| e.into_inner()).len();
                 let active = self.shared.anon_relay_active.load(std::sync::atomic::Ordering::Relaxed);
                 let replay_hits = self.shared.anon_replay_hits.load(std::sync::atomic::Ordering::Relaxed);
-                json!({"ok": true, "output": {"forwarded": forwarded, "received": received, "inbox": pending, "active_relays": active, "replay_hits": replay_hits, "padding": crate::anonymity::PAD_BUCKETS, "jitter_ms": crate::anonymity::RELAY_JITTER_MS, "default_hops": 3, "protocols": ["__anon/onion", "__anon/deliver"]}})
+                let relay_peers = self.shared.anon_relay_peers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                json!({"ok": true, "output": {"forwarded": forwarded, "received": received, "inbox": pending, "active_relays": active, "replay_hits": replay_hits, "relay_peers": relay_peers, "padding": crate::anonymity::PAD_BUCKETS, "jitter_ms": crate::anonymity::RELAY_JITTER_MS, "default_hops": 3, "protocols": ["__anon/onion", "__anon/deliver"]}})
             }
             "net_doctor" => {
                 let cfg = NodeConfig::load(&self.shared.paths.config());
@@ -1062,6 +1063,7 @@ pub async fn run_daemon(
         anon_relay_active: AtomicU64::new(0),
         anon_deliver_cache: std::sync::Mutex::new(HashMap::new()),
         anon_replay_hits: AtomicU64::new(0),
+        anon_relay_peers: std::sync::Mutex::new(Vec::new()),
     });
     // 优质节点状态（first_seen / 目录缓存 / 最新版本缓存）从 quality.json 恢复
     *shared.quality.lock().unwrap() = crate::quality::QualityState::load(&shared);

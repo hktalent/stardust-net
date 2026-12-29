@@ -339,6 +339,30 @@ pub struct AnonResult {
     pub reply: Value,
 }
 
+/// 为单次洋葱电路创建一个**临时传输身份**端点（v21）：
+/// - 新随机 Ed25519 密钥，仅用于这条电路的 QUIC/TLS 握手；电路结束即关闭丢弃，与长期节点 ID 无任何关联；
+/// - 中继在传输层只看到这个一次性 ID（不再是发起者的真实节点 ID），无法按长期身份记录/封禁/串联电路；
+/// - 不开启任何地址发现/发布（不写 peers 表、不写 DHT/Pkarr），只沿用主端点的 relay 配置以便 NAT 后仍可经 relay 建链。
+pub async fn ephemeral_endpoint(shared: &Arc<Shared>) -> Result<iroh::Endpoint, String> {
+    use iroh::endpoint::presets;
+    use iroh::{RelayMap, RelayMode};
+    let cfg = crate::config::NodeConfig::load(&shared.paths.config());
+    let custom: Vec<&str> = cfg.relay_url.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let builder = if !cfg.use_relay {
+        iroh::Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+    } else if !custom.is_empty() {
+        let map = RelayMap::try_from_iter(custom).map_err(|e| format!("relay_url 无效: {e}"))?;
+        iroh::Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Custom(map))
+    } else {
+        iroh::Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Default)
+    };
+    builder
+        .secret_key(iroh::SecretKey::generate())
+        .bind()
+        .await
+        .map_err(|e| format!("创建临时匿名端点失败: {e}"))
+}
+
 async fn connect_app(shared: &Arc<Shared>, peer: &str) -> Result<iroh::endpoint::Connection, String> {
     let addr: iroh::EndpointAddr = shared.peer_addr(peer).ok_or_else(|| format!("未知对等端: {peer}"))?;
     let conn = tokio::time::timeout(std::time::Duration::from_secs(15), shared.endpoint.connect(addr, shared.app_alpn()))
@@ -440,7 +464,16 @@ async fn send_anon_inner(
     }
     let first = relays[0].clone();
     let fut = async {
-        let conn = connect_app(shared, &first).await?;
+        // v21：电路出站连接使用每电路独立的临时端点身份，第一跳中继在传输层看不到真实节点 ID
+        let ep = ephemeral_endpoint(shared).await?;
+        let addr = shared.peer_addr(&first).ok_or_else(|| format!("未知对等端: {first}"))?;
+        let conn = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            ep.connect(addr, shared.app_alpn()),
+        )
+        .await
+        .map_err(|_| "连接中继超时".to_string())?
+        .map_err(|e| format!("连接中继失败: {e}"))?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| format!("打开流失败: {e}"))?;
         write_app_header(&mut send, PLUGIN_RESERVED, "onion").await?;
         send.write_all(&inner).await.map_err(|e| format!("写请求失败: {e}"))?;
@@ -457,6 +490,9 @@ async fn send_anon_inner(
         }
         let reply_plain = e2e_reply_open(reply_key, &data)?;
         let reply: Value = serde_json::from_slice(&reply_plain).map_err(|e| format!("回复不是合法 JSON: {e}"))?;
+        // 立即关闭临时身份端点：该临时 ID 随电路一起消失，不可复用、不可关联
+        conn.close(iroh::endpoint::VarInt::from_u32(0), b"anon-done");
+        ep.close().await;
         Ok::<Value, String>(reply)
     };
     let reply = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms.max(1000)), fut)
@@ -520,6 +556,17 @@ impl Drop for ActiveGuard {
 }
 
 pub async fn handle_relay_stream(shared: Arc<Shared>, peer: String, mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoint::RecvStream) {
+    // 观测：记录中继在传输层看到的调用方 ID（v21 起应为每电路临时 ID，而非发起者真实节点 ID）
+    {
+        let mut seen = shared.anon_relay_peers.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.iter().any(|p| p == &peer) {
+            seen.push(peer.clone());
+            if seen.len() > 64 {
+                let drop_n = seen.len() - 64;
+                seen.drain(0..drop_n);
+            }
+        }
+    }
     // 并发闸门：先占位再检查，避免竞态；离开作用域自动释放
     let cur = shared.anon_relay_active.fetch_add(1, Ordering::Relaxed) + 1;
     let _guard = ActiveGuard(shared.clone());
