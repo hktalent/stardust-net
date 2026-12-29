@@ -248,6 +248,19 @@ stardust tunnel unexpose xnxbbhsf.482913
 - Remote desktop (phase-2 mini service): planned integration with [dchapyshev/aspia](https://github.com/dchapyshev/aspia) for RDP/VNC; phase 1 already forwards `--kind rdp` (port 3389).
 - `txxx://` scheme: CLI entry points `stardust tunnel open txxx://...` / `stardust tunnel browse txxx://...`; OS-level scheme registration (clicking `txxx://` links in a browser) is shown in `scripts/register-txxx-macos.sh` (example script, adapt as needed).
 
+#### Quick configuration (v17): `-L` / `-F` and INI files
+
+```bash
+# One-liner: publish local port 22 as port 2222 on the forwarding server SERVER_IP:8080
+stardust tunnel quick -L "tcp://127.0.0.1:22" -F "rtcp://SERVER_IP:8080" --remote-port 2222 --token '<token>'
+stardust tunnel serve --listen 0.0.0.0:8080 --token '<token>' --allow-ports 2000-9000   # built-in forwarding server
+stardust tunnel config -c ./tunnel.ini    # validate INI ([common] server_addr/server_port/token + per-rule type/local_ip/local_port/remote_port)
+stardust tunnel run -c ./tunnel.ini       # start all rules; rolls back if any rule fails
+stardust tunnel quick-status              # list active forwards; quick-stop [id]
+```
+
+Details: `docs/RELIABLE_SYNC_TUNNEL_v17.zh-CN.md`.
+
 ### 5.3 `sync` — Work sync (with version history & rollback)
 
 ```bash
@@ -285,6 +298,8 @@ stardust sync discover work on / stardust sync relay work on / stardust sync dis
 - Local deletions create tombstones and sync to peers; when both sides modify the same file, the local copy is saved as `<name>.conflict-<timestamp>` and keeps syncing.
 - Ignore rules: `.git`, `node_modules`, `__pycache__`, `.DS_Store`, `*.tmp`, `*.swp`, `~$*` etc. are skipped by default; `--ignore '*.log,cache/'` adds more.
 - Path safety: absolute paths, `..`, drive letters, backslashes and control characters are rejected; every written path must stay inside the sync folder.
+
+- v17 sync additions: native real-time watcher (FSEvents / inotify / ReadDirectoryChangesW, 200 ms debounce); content-defined chunking (CDC 64 KB–512 KB, 256 KB average) so a mid-file edit only transfers the affected block; preserves permission bits, mtime, owner uid:gid, xattrs (including Linux ACLs) and symlinks; no false tombstones while a remote version is being applied. Stress test: `python3 bench/bench_sync_10k.py --files 10000 --md docs/BENCH_SYNC_STRESS.md`.
 
 ### 5.4 `dedup` — Duplicate / empty / temp file cleanup
 

@@ -14,4 +14,5 @@ stardust-sdk = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 blake3 = "1"
+libc = "0.2"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }

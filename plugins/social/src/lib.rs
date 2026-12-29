@@ -292,6 +292,31 @@ pub struct OutboxEntry {
     pub created_ms: u64,
     pub last_send_ms: u64,
     pub attempts: u32,
+    /// 状态机：pending（Gossip 重试中）→ mailbox（已转入优质节点加密信箱离线投递）→ 确认后移出；
+    /// 无法投递时保留为 failed 供排查/重发。
+    #[serde(default = "default_outbox_state")]
+    pub state: String,
+    #[serde(default)]
+    pub acked_ms: u64,
+    #[serde(default)]
+    pub via: String,
+    #[serde(default)]
+    pub last_error: String,
+}
+fn default_outbox_state() -> String { "pending".to_string() }
+
+/// 可靠消息层 SLA 统计（持久化到 kv `reliable_stats`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReliableStats {
+    pub sent_total: u64,
+    pub acked_total: u64,
+    pub acked_gossip: u64,
+    pub acked_mailbox: u64,
+    pub failed_total: u64,
+    pub mailbox_queued: u64,
+    pub retries_total: u64,
+    pub latency_sum_ms: u64,
+    pub latency_max_ms: u64,
 }
 
 /// 历史同步单条消息（gossip JSON）。
@@ -490,6 +515,12 @@ pub struct SocialPlugin {
     hist_reply_ms: BTreeMap<String, u64>,
     /// 频道历史同步重试截止时间：channel name -> ms（新加入/重启后 20 秒内周期重发 hist_req，直到收到历史或见到成员）。
     hist_req_until: BTreeMap<String, u64>,
+    /// 离线信箱：尚未加入的频道收到的离线消息，待加入频道后补投（持久化 kv `mailbox_deferred`）。
+    mailbox_deferred: BTreeMap<String, Vec<Value>>,
+    /// 可靠消息层 SLA 统计。
+    rel_stats: ReliableStats,
+    /// 上一次轮询加密信箱的时间。
+    mailbox_poll_ms: u64,
 }
 
 impl SocialPlugin {
@@ -1583,6 +1614,14 @@ impl SocialPlugin {
         self.host.kv_set("outbox", &json!(self.outbox));
     }
 
+    fn save_rel_stats(&self) {
+        self.host.kv_set("reliable_stats", &json!(self.rel_stats));
+    }
+
+    fn save_mailbox_deferred(&self) {
+        self.host.kv_set("mailbox_deferred", &json!(self.mailbox_deferred));
+    }
+
     fn wire_ch(ch: &Channel) -> &str {
         if ch.anon { "" } else { ch.name.as_str() }
     }
@@ -1599,17 +1638,107 @@ impl SocialPlugin {
                 created_ms: now,
                 last_send_ms: now,
                 attempts: 1,
+                state: "pending".to_string(),
+                acked_ms: 0,
+                via: String::new(),
+                last_error: String::new(),
             },
         );
+        self.rel_stats.sent_total += 1;
         self.save_outbox();
+        self.save_rel_stats();
     }
 
-    /// 收到 ACK：移出 outbox；返回是否确实移除了（用于去重通知）。
-    fn handle_ack(&mut self, id: &str, from: &str, cx: &mut Ctx) -> bool {
+    /// 收到 ACK：移出 outbox并记录 SLA 统计（延迟、通道、重试次数）。
+    fn handle_ack(&mut self, id: &str, from: &str, cx: &mut Ctx, via: &str) -> bool {
         let Some(e) = self.outbox.remove(id) else { return false };
+        let now = self.host.now_ms();
+        let latency = now.saturating_sub(e.created_ms);
+        self.rel_stats.acked_total += 1;
+        if via == "mailbox" { self.rel_stats.acked_mailbox += 1; } else { self.rel_stats.acked_gossip += 1; }
+        self.rel_stats.latency_sum_ms += latency;
+        if latency > self.rel_stats.latency_max_ms { self.rel_stats.latency_max_ms = latency; }
         self.save_outbox();
-        cx.effect(eff_notify("social/ack", json!({"channel": e.channel, "id": id, "by": from, "attempts": e.attempts})));
+        self.save_rel_stats();
+        cx.effect(eff_notify("social/ack", json!({"channel": e.channel, "id": id, "by": from, "attempts": e.attempts, "via": via, "latency_ms": latency})));
         true
+    }
+
+    /// 可靠消息层状态与 SLA 摘要。
+    fn reliable_status(&self) -> Value {
+        let now = self.host.now_ms();
+        let mut pending = 0u64;
+        let mut mailbox = 0u64;
+        let mut failed = 0u64;
+        let mut oldest_pending_ms = 0u64;
+        for e in self.outbox.values() {
+            match e.state.as_str() {
+                "pending" => { pending += 1; oldest_pending_ms = oldest_pending_ms.max(now.saturating_sub(e.created_ms)); }
+                "mailbox" => mailbox += 1,
+                "failed" => failed += 1,
+                _ => {}
+            }
+        }
+        let acked = self.rel_stats.acked_total.max(1);
+        json!({
+            "sent_total": self.rel_stats.sent_total,
+            "acked_total": self.rel_stats.acked_total,
+            "acked_gossip": self.rel_stats.acked_gossip,
+            "acked_mailbox": self.rel_stats.acked_mailbox,
+            "failed_total": self.rel_stats.failed_total,
+            "mailbox_queued_total": self.rel_stats.mailbox_queued,
+            "retries_total": self.rel_stats.retries_total,
+            "ack_rate": (self.rel_stats.acked_total as f64 / self.rel_stats.sent_total.max(1) as f64 * 1000.0).round() / 1000.0,
+            "avg_latency_ms": self.rel_stats.latency_sum_ms / acked,
+            "max_latency_ms": self.rel_stats.latency_max_ms,
+            "outbox_pending": pending,
+            "outbox_mailbox": mailbox,
+            "outbox_failed": failed,
+            "oldest_pending_ms": oldest_pending_ms,
+            "deferred_channels": self.mailbox_deferred.keys().cloned().collect::<Vec<_>>(),
+            "sla": {
+                "gossip_retry_interval_ms": 2000,
+                "gossip_ack_deadline_ms": 30000,
+                "gossip_max_attempts": 8,
+                "mailbox_ttl_ms": 7u64 * 24 * 3600 * 1000,
+                "guarantee": "在线：Gossip 每 2s 重试直到 ACK（≤30s/8 次）；仍未确认自动转入优质节点加密信箱离线投递（≤7 天），对方上线解密后回 ACK 并清空发件箱",
+            },
+            "mailbox": self.host.call(json!({"op": "mailbox_stats"})).get("data").cloned().unwrap_or(Value::Null),
+            "outbox": self.outbox.values().cloned().collect::<Vec<_>>(),
+        })
+    }
+
+    /// 发送方离线兜底：把收件人列表逐一下发给加密信箱（优质节点存储转发）。
+    fn queue_mailbox_fallback(&mut self, ch: &Channel, body: &Value) -> (usize, String) {
+        let me = self.node_id();
+        let mut recipients: Vec<String> = Vec::new();
+        for k in ch.members.keys() { recipients.push(k.clone()); }
+        for r in &ch.roster { if r.status == "approved" { recipients.push(r.node_id.clone()); } }
+        if !ch.owner_id.is_empty() { recipients.push(ch.owner_id.clone()); }
+        // 没有已知成员时，退回到当前已知在线联系人（对方若已加入频道即可解密投递）
+        if recipients.is_empty() {
+            if let Some(arr) = self.host.call(json!({"op": "peers"})).get("data").and_then(Value::as_array) {
+                for p in arr.iter().take(16) {
+                    if let Some(id) = p.get("node_id").and_then(Value::as_str) { recipients.push(id.to_string()); }
+                }
+            }
+        }
+        recipients.sort();
+        recipients.dedup();
+        recipients.retain(|r| r.len() == 64 && r.chars().all(|c| c.is_ascii_hexdigit()) && r != &me);
+        recipients.truncate(64);
+        if recipients.is_empty() {
+            return (0, "没有可投递的收件人节点（频道尚无成员且无已知联系人）".into());
+        }
+        let payload = json!({"k": "social_msg", "ch": ch.name, "body": body}).to_string();
+        let mut ok_n = 0usize;
+        let mut last_err = String::new();
+        for rid in &recipients {
+            let resp = self.host.call(json!({"op": "mailbox_send", "to": rid, "text": payload}));
+            if resp.get("ok").and_then(Value::as_bool) == Some(true) { ok_n += 1; }
+            else { last_err = resp.get("error").and_then(Value::as_str).unwrap_or("mailbox_send 失败").to_string(); }
+        }
+        (ok_n, last_err)
     }
 
     /// 历史消息负载：只取当前仍保留且未超过自动删除 TTL 的消息（自动删除开启时不会补发已过期消息）。
@@ -2215,7 +2344,7 @@ impl SocialPlugin {
                 if to.is_empty() && from == self.node_id() {
                     return;
                 }
-                self.handle_ack(id, from, cx);
+                self.handle_ack(id, from, cx, "gossip");
             }
             Some("hist_req") => {
                 if !Self::can_participate(&ch, from) {
@@ -2396,84 +2525,160 @@ impl SocialPlugin {
                 if from.is_empty() || from == self.node_id() {
                     return;
                 }
-                // 频道校验：公开频道必须携带正确频道名；匿名频道不携带
-                let wire_ch = data.get("ch").and_then(Value::as_str).unwrap_or("");
-                if !ch.anon && wire_ch != ch.name {
-                    return;
-                }
-                if ch.anon && !wire_ch.is_empty() {
-                    return;
-                }
-                // 企业频道：未通过审批 / 被拉黑 / 公告模式下普通成员的消息一律丢弃
-                if !Self::sender_allowed(&ch, from) {
-                    return;
-                }
-                let mut text = data.get("text").and_then(Value::as_str).unwrap_or("").to_string();
-                if text.chars().count() > 64 * 1024 {
-                    text = text.chars().take(64 * 1024).collect();
-                }
-                let nick = if ch.anon {
-                    data.get("nick").and_then(Value::as_str).map(String::from).unwrap_or_else(|| pseudonym(&self.host, topic, from))
-                } else {
-                    data.get("nick").and_then(Value::as_str).unwrap_or("").to_string()
-                };
-                // 刷新成员在线状态
-                if let Some(c) = self.channels.iter_mut().find(|c| c.topic == topic) {
-                    if let Some(m) = c.members.get_mut(from) {
-                        m.last_seen_ms = now;
-                    } else {
-                        c.members.insert(from.to_string(), Member { node_id: from.to_string(), nickname: nick.clone(), gender: "n".into(), avatar_hash: None, last_seen_ms: now });
-                    }
-                    c.alone_since_ms = 0;
-                }
-                let msg_ts = data.get("ts").and_then(Value::as_u64).unwrap_or(now);
-                let msg_id = data
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("legacy-{from}-{msg_ts}"));
-                let mut atts: Vec<Attachment> = Vec::new();
-                let raw_atts: Vec<Attachment> = data
-                    .get("att")
-                    .and_then(|v| serde_json::from_value::<Vec<Attachment>>(v.clone()).ok())
-                    .unwrap_or_default();
-                let reply_dir = format!("{}/{}", self.set_download_dir(), sanitize_file_name(&ch.name));
-                let existing = self.messages.get(&ch.name).map(|v| v.as_slice()).unwrap_or(&[]);
-                let duplicate = has_message(existing, &msg_id, from, msg_ts, &text);
-                if !duplicate {
-                    for mut a in raw_atts.into_iter().take(16) {
-                        if a.hash.len() != 64 || !a.hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                            continue;
-                        }
-                        a.name = sanitize_file_name(&a.name);
-                        if !["image", "video", "audio", "file"].contains(&a.kind.as_str()) {
-                            a.kind = kind_from_name(&a.name).to_string();
-                        }
-                        if !ch.receive.allows(&a.kind) {
-                            self.host.log("info", &format!("[social] 频道 {} 已设置不接收 {} 类型附件，跳过 {}", ch.name, a.kind, a.name));
-                            continue;
-                        }
-                        let dest = format!("{}/{}", reply_dir, format!("{}-{}", &from.chars().take(6).collect::<String>(), a.name));
-                        let req_id = format!("dl-{}", self.host.random_hex(8));
-                        self.pending_downloads.insert(req_id.clone(), (ch.name.clone(), a.clone(), from.to_string()));
-                        cx.effect(eff_blob_download(&req_id, &a.hash, &dest));
-                        atts.push(a);
-                    }
-                    let msg = Message { id: msg_id.clone(), ts_ms: msg_ts, from: from.to_string(), nickname: nick.clone(), mine: false, text: text.clone(), attachments: atts.clone(), received_ms: 0, client_id: String::new() };
-                    self.push_message(&ch.name, msg);
-                    cx.effect(eff_notify(
-                        "social/message",
-                        json!({"channel": ch.name, "from": from, "nickname": nick, "text": text, "ts_ms": msg_ts, "id": msg_id, "attachments": atts.iter().map(|a| json!({"name": a.name, "kind": a.kind, "size": a.size, "hash": a.hash})).collect::<Vec<_>>()}),
+                let msg_id = self.ingest_channel_msg(&ch, from, data, cx);
+                // 无论是否重复投递都回 ACK（重复包也要让发送方停止重试）
+                if !msg_id.is_empty() {
+                    cx.effect(eff_gossip_send(
+                        &ch.topic,
+                        json!({"t": "ack", "id": msg_id, "ch": Self::wire_ch(&ch), "to": from, "ts": now}),
                     ));
                 }
-                // 无论是否重复投递都回 ACK（重复包也要让发送方停止重试）
-                cx.effect(eff_gossip_send(
-                    &ch.topic,
-                    json!({"t": "ack", "id": msg_id, "ch": Self::wire_ch(&ch), "to": from, "ts": now}),
-                ));
             }
             _ => {}
+        }
+    }
+
+    /// 统一的消息入库逻辑（Gossip 实时消息与离线信箱补投共用）：
+    /// 校验频道/权限、去重、下载附件、写入消息库并发出通知；返回消息 id（无效/被拒返回空串）。
+    fn ingest_channel_msg(&mut self, ch: &Channel, from: &str, data: &Value, cx: &mut Ctx) -> String {
+        if from.is_empty() || from == self.node_id() {
+            return String::new();
+        }
+        let now = self.host.now_ms();
+        let wire_ch = data.get("ch").and_then(Value::as_str).unwrap_or("");
+        if !ch.anon && wire_ch != ch.name {
+            return String::new();
+        }
+        if ch.anon && !wire_ch.is_empty() {
+            return String::new();
+        }
+        if !Self::sender_allowed(ch, from) {
+            return String::new();
+        }
+        let mut text = data.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+        if text.chars().count() > 64 * 1024 {
+            text = text.chars().take(64 * 1024).collect();
+        }
+        let nick = if ch.anon {
+            data.get("nick").and_then(Value::as_str).map(String::from).unwrap_or_else(|| pseudonym(&self.host, &ch.topic, from))
+        } else {
+            data.get("nick").and_then(Value::as_str).unwrap_or("").to_string()
+        };
+        if let Some(c) = self.channels.iter_mut().find(|c| c.topic == ch.topic) {
+            if let Some(m) = c.members.get_mut(from) {
+                m.last_seen_ms = now;
+            } else {
+                c.members.insert(from.to_string(), Member { node_id: from.to_string(), nickname: nick.clone(), gender: "n".into(), avatar_hash: None, last_seen_ms: now });
+            }
+            c.alone_since_ms = 0;
+        }
+        let msg_ts = data.get("ts").and_then(Value::as_u64).unwrap_or(now);
+        let msg_id = data
+            .get("id")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("legacy-{from}-{msg_ts}"));
+        let mut atts: Vec<Attachment> = Vec::new();
+        let raw_atts: Vec<Attachment> = data
+            .get("att")
+            .and_then(|v| serde_json::from_value::<Vec<Attachment>>(v.clone()).ok())
+            .unwrap_or_default();
+        let reply_dir = format!("{}/{}", self.set_download_dir(), sanitize_file_name(&ch.name));
+        let existing = self.messages.get(&ch.name).map(|v| v.as_slice()).unwrap_or(&[]);
+        let duplicate = has_message(existing, &msg_id, from, msg_ts, &text);
+        if !duplicate {
+            for mut a in raw_atts.into_iter().take(16) {
+                if a.hash.len() != 64 || !a.hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                    continue;
+                }
+                a.name = sanitize_file_name(&a.name);
+                if !["image", "video", "audio", "file"].contains(&a.kind.as_str()) {
+                    a.kind = kind_from_name(&a.name).to_string();
+                }
+                if !ch.receive.allows(&a.kind) {
+                    self.host.log("info", &format!("[social] 频道 {} 已设置不接收 {} 类型附件，跳过 {}", ch.name, a.kind, a.name));
+                    continue;
+                }
+                let dest = format!("{}/{}", reply_dir, format!("{}-{}", &from.chars().take(6).collect::<String>(), a.name));
+                let req_id = format!("dl-{}", self.host.random_hex(8));
+                self.pending_downloads.insert(req_id.clone(), (ch.name.clone(), a.clone(), from.to_string()));
+                cx.effect(eff_blob_download(&req_id, &a.hash, &dest));
+                atts.push(a);
+            }
+            let msg = Message { id: msg_id.clone(), ts_ms: msg_ts, from: from.to_string(), nickname: nick.clone(), mine: false, text: text.clone(), attachments: atts.clone(), received_ms: 0, client_id: String::new() };
+            self.push_message(&ch.name, msg);
+            cx.effect(eff_notify(
+                "social/message",
+                json!({"channel": ch.name, "from": from, "nickname": nick, "text": text, "ts_ms": msg_ts, "id": msg_id, "attachments": atts.iter().map(|a| json!({"name": a.name, "kind": a.kind, "size": a.size, "hash": a.hash})).collect::<Vec<_>>()}),
+            ));
+        }
+        msg_id
+    }
+
+    /// 轮询加密信箱：解密发给自己且由 social 发出的离线消息/回执并处理。
+    fn poll_mailbox(&mut self, cx: &mut Ctx) {
+        let now = self.host.now_ms();
+        if now.saturating_sub(self.mailbox_poll_ms) < 3000 {
+            return;
+        }
+        self.mailbox_poll_ms = now;
+        let resp = self.host.call(json!({"op": "mailbox_recv", "limit": 50}));
+        let items = resp.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+        if !items.is_empty() {
+            self.host.log("info", &format!("[social] 加密信箱收到 {} 封离线投递", items.len()));
+        }
+        for item in items {
+            let from = item.get("from").and_then(Value::as_str).unwrap_or("").to_string();
+            let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+            let Ok(payload) = serde_json::from_str::<Value>(text) else { continue };
+            match payload.get("k").and_then(Value::as_str) {
+                Some("social_msg") => {
+                    let ch_name = payload.get("ch").and_then(Value::as_str).unwrap_or("").to_string();
+                    let body = payload.get("body").cloned().unwrap_or(Value::Null);
+                    if ch_name.is_empty() || body.is_null() { continue; }
+                    if let Some(ch) = self.find_channel(&ch_name).cloned() {
+                        let msg_id = self.ingest_channel_msg(&ch, &from, &body, cx);
+                        if msg_id.is_empty() { continue; }
+                        // 回执走加密信箱（发送方此刻可能仍离线），同时补发一次 Gossip ACK
+                        let ack_payload = json!({"k": "social_ack", "ch": ch.name, "id": msg_id, "ts": now}).to_string();
+                        let _ = self.host.call(json!({"op": "mailbox_send", "to": from, "text": ack_payload}));
+                        cx.effect(eff_gossip_send(&ch.topic, json!({"t": "ack", "id": msg_id, "ch": Self::wire_ch(&ch), "to": from, "ts": now})));
+                        cx.effect(eff_notify("social/mailbox_delivered", json!({"channel": ch.name, "from": from, "id": msg_id})));
+                    } else {
+                        // 尚未加入该频道：暂存，加入后补投（最多保留 500 条/频道）
+                        let q = self.mailbox_deferred.entry(ch_name.clone()).or_default();
+                        if q.len() < 500 { q.push(json!({"from": from, "body": body})); }
+                        self.save_mailbox_deferred();
+                        cx.effect(eff_notify("social/mailbox_deferred", json!({"channel": ch_name, "from": from})));
+                    }
+                }
+                Some("social_ack") => {
+                    if let Some(id) = payload.get("id").and_then(Value::as_str) {
+                        self.handle_ack(id, &from, cx, "mailbox");
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 补投：频道已加入的暂存离线消息
+        if !self.mailbox_deferred.is_empty() {
+            let names: Vec<String> = self.mailbox_deferred.keys().cloned().collect();
+            for name in names {
+                let Some(ch) = self.find_channel(&name).cloned() else { continue };
+                let list = self.mailbox_deferred.remove(&name).unwrap_or_default();
+                for it in list {
+                    let from = it.get("from").and_then(Value::as_str).unwrap_or("").to_string();
+                    let body = it.get("body").cloned().unwrap_or(Value::Null);
+                    if from.is_empty() || body.is_null() { continue; }
+                    let msg_id = self.ingest_channel_msg(&ch, &from, &body, cx);
+                    if msg_id.is_empty() { continue; }
+                    let ack_payload = json!({"k": "social_ack", "ch": ch.name, "id": msg_id, "ts": now}).to_string();
+                    let _ = self.host.call(json!({"op": "mailbox_send", "to": from, "text": ack_payload}));
+                    cx.effect(eff_notify("social/mailbox_delivered", json!({"channel": ch.name, "from": from, "id": msg_id, "deferred": true})));
+                }
+            }
+            self.save_mailbox_deferred();
         }
     }
 
@@ -2648,34 +2853,81 @@ impl SocialPlugin {
                 }
             }
         }
-        // 2.8) 可靠消息层：每 2 秒重发未被 ACK 的消息；超过 30 秒或重试 8 次仍未确认则标记未送达
+        // 2.8) 可靠消息层（SLA）：每 2 秒重发未被 ACK 的消息；30 秒/8 次仍未确认 → 自动转入优质节点加密信箱离线投递
         if self.tick % 2 == 0 && !self.outbox.is_empty() {
-            let mut expired: Vec<(String, String, u32)> = Vec::new();
+            let mut fallback: Vec<(String, String, u32, String, Value)> = Vec::new();
             let mut to_send: Vec<(String, Value)> = Vec::new();
+            let mut dirty = false;
+            let mut failed_expired: Vec<String> = Vec::new();
             for e in self.outbox.values_mut() {
+                match e.state.as_str() {
+                    "mailbox" => {
+                        // 已转入加密信箱：由信箱 ACK 驱动；超过 7 天仍未确认则标记 failed
+                        if now.saturating_sub(e.created_ms) > 7 * 24 * 3600 * 1000 {
+                            e.state = "failed".to_string();
+                            e.last_error = "加密信箱 7 天内未收到对方 ACK".to_string();
+                            dirty = true;
+                        }
+                        continue;
+                    }
+                    "failed" => { continue; }
+                    _ => {}
+                }
                 if now.saturating_sub(e.created_ms) > 30_000 || e.attempts >= 8 {
-                    expired.push((e.id.clone(), e.channel.clone(), e.attempts));
+                    fallback.push((e.id.clone(), e.channel.clone(), e.attempts, e.topic.clone(), e.body.clone()));
                     continue;
                 }
                 if now.saturating_sub(e.last_send_ms) >= 2000 {
                     e.last_send_ms = now;
                     e.attempts += 1;
+                    self.rel_stats.retries_total += 1;
                     to_send.push((e.topic.clone(), e.body.clone()));
+                    dirty = true;
                 }
             }
             for (topic, body) in to_send {
                 cx.effect(eff_gossip_send(&topic, body));
             }
-            if !expired.is_empty() {
-                for (id, ch_name, attempts) in &expired {
-                    self.outbox.remove(id);
-                    cx.effect(eff_notify("social/undelivered", json!({"channel": ch_name, "id": id, "attempts": attempts, "reason": "30 秒内未收到接收方 ACK（对方可能离线/网络不可达）"})));
+            for (id, ch_name, attempts, _topic, body) in fallback {
+                // 离线兜底：写入加密信箱（发给频道成员/名册/群主）
+                let (ok_n, err) = match self.find_channel(&ch_name).cloned() {
+                    Some(ch) => self.queue_mailbox_fallback(&ch, &body),
+                    None => (0, "频道已不存在".to_string()),
+                };
+                if let Some(e) = self.outbox.get_mut(&id) {
+                    if ok_n > 0 {
+                        e.state = "mailbox".to_string();
+                        e.via = "mailbox".to_string();
+                        e.last_error = String::new();
+                        self.rel_stats.mailbox_queued += 1;
+                        cx.effect(eff_notify("social/mailbox_queued", json!({"channel": ch_name, "id": id, "attempts": attempts, "recipients": ok_n})));
+                    } else {
+                        e.state = "failed".to_string();
+                        e.last_error = format!("30 秒内未收到 ACK 且离线信箱入队失败: {err}");
+                        self.rel_stats.failed_total += 1;
+                        cx.effect(eff_notify("social/undelivered", json!({"channel": ch_name, "id": id, "attempts": attempts, "reason": e.last_error})));
+                    }
                 }
+                dirty = true;
+            }
+            // failed 记录只保留最近 200 条，防止无限增长
+            if self.outbox.len() > 400 {
+                let mut failed_ids: Vec<(u64, String)> = self.outbox.values().filter(|e| e.state == "failed").map(|e| (e.created_ms, e.id.clone())).collect();
+                if failed_ids.len() > 200 {
+                    failed_ids.sort();
+                    let drop_n = failed_ids.len() - 200;
+                    let drop: Vec<String> = failed_ids.into_iter().take(drop_n).map(|(_, id)| id).collect();
+                    for id in drop { self.outbox.remove(&id); failed_expired.push(id); }
+                    dirty = true;
+                }
+            }
+            if dirty {
                 self.save_outbox();
-            } else {
-                self.save_outbox();
+                self.save_rel_stats();
             }
         }
+        // 2.9) 加密信箱轮询：每 3 秒一次，处理离线消息补投与离线 ACK
+        self.poll_mailbox(cx);
         // 3) 周期性：公开频道发现公告 + 频道内 hi 心跳 + 发现表过期清理
         if self.tick % HI_INTERVAL_TICKS == 0 {
             for c in self.channels.clone() {
@@ -2763,6 +3015,8 @@ impl Plugin for SocialPlugin {
             }
         }
         let outbox: BTreeMap<String, OutboxEntry> = serde_json::from_value(host.kv_get("outbox")).unwrap_or_default();
+        let mailbox_deferred: BTreeMap<String, Vec<Value>> = serde_json::from_value(host.kv_get("mailbox_deferred")).unwrap_or_default();
+        let rel_stats: ReliableStats = serde_json::from_value(host.kv_get("reliable_stats")).unwrap_or_default();
         SocialPlugin {
             host,
             profile,
@@ -2781,6 +3035,9 @@ impl Plugin for SocialPlugin {
             outbox,
             hist_reply_ms: BTreeMap::new(),
             hist_req_until: BTreeMap::new(),
+            mailbox_deferred,
+            rel_stats,
+            mailbox_poll_ms: 0,
         }
     }
 
@@ -2816,7 +3073,8 @@ impl Plugin for SocialPlugin {
             "recall" | "unsend" => self.cmd_recall(args, cx),
             "export" => self.cmd_export(args),
             "outbox" | "pending" => Ok(json!({"count": self.outbox.len(), "outbox": self.outbox.values().cloned().collect::<Vec<_>>()})),
-            other => Err(format!("未知命令: {other}（可用: whoami, profile, channel, channels, discover, send, send-file, recv, clear, recall, export）")),
+            "reliable" | "sla" => Ok(self.reliable_status()),
+            other => Err(format!("未知命令: {other}（可用: whoami, profile, channel, channels, discover, send, send-file, recv, clear, recall, export, reliable）")),
         }
     }
 

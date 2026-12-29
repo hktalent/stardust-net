@@ -88,8 +88,10 @@ pub struct Shared {
     pub mailbox_relay: Mutex<crate::mailbox::MailboxStore>,
     /// 本节点收件箱（密文，只有本节点私钥可解密）。
     pub mailbox_inbox: Mutex<crate::mailbox::MailboxStore>,
-    /// 待推送/已推送待 ACK 的本节点发件箱信封。
+    /// 待推送/已推送待 ACK 的本节点发件箱信封（持久化到 mailbox_outgoing.json）。
     pub mailbox_outgoing: Mutex<Vec<crate::mailbox::MailboxEnvelope>>,
+    /// 已读待通知优质节点清理的信封（`mbox_del` 消息）。
+    pub mailbox_del: Mutex<Vec<Value>>,
     /// Gossip 中心句柄（运行时装配完成后写入；供核心消息库 / 设备同步主动收发）。
     pub hub: std::sync::OnceLock<Arc<crate::gossip_hub::GossipHub>>,
     /// 持久化消息库（JSONL + 内存索引）。
@@ -663,6 +665,35 @@ pub fn host_call(ctx: &HostCtx, req: &Value) -> Value {
             let since_ts = req.get("since_ts").and_then(Value::as_u64).unwrap_or(0);
             let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
             ok(json!(shared.msgstore.since(since_ts, limit)))
+        }
+        // ---- 优质节点加密信箱（离线队列 / 存储转发） ----
+        "mailbox_send" => {
+            let Some(shared) = ctx.shared() else {
+                return err("mailbox_send 需要守护进程运行");
+            };
+            let to = req.get("to").and_then(Value::as_str).unwrap_or("");
+            let text = req.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.is_empty() {
+                return err("mailbox_send 需要非空 text");
+            }
+            match crate::mailbox::queue_send(shared, to, text) {
+                Ok(env) => ok(json!({"id": env.id, "to": env.to, "created_ms": env.created_ms})),
+                Err(e) => err(e),
+            }
+        }
+        "mailbox_recv" => {
+            let Some(shared) = ctx.shared() else {
+                return ok(json!([]));
+            };
+            let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
+            let items = crate::mailbox::drain_inbox(shared, limit);
+            ok(json!(items))
+        }
+        "mailbox_stats" => {
+            let Some(shared) = ctx.shared() else {
+                return ok(json!({"outgoing_pending": 0, "inbox_unread": 0, "relay_cached": 0}));
+            };
+            ok(crate::mailbox::stats(shared))
         }
         // ---- 多端同步 ----
         "device_pair" => {

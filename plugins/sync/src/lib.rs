@@ -41,7 +41,7 @@ pub const IGNORE_DIRS: &[&str] = &[".git", ".stardust", "node_modules", ".svn", 
 pub const BLOCK_SIZE: usize = 256 * 1024;
 pub const BLOCK_MIN_FILE: u64 = 512 * 1024;
 /// 等待对端清单的超时（超时后回退整文件 blob 下载）。
-pub const MANIFEST_WAIT_MS: u64 = 4000;
+pub const MANIFEST_WAIT_MS: u64 = 15000;
 /// 块请求重试间隔。
 pub const BLOCK_RETRY_MS: u64 = 2500;
 /// 默认忽略的文件名/后缀规则。
@@ -138,7 +138,7 @@ pub struct SyncStats {
     pub last_event_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Entry {
     pub size: u64,
     pub mtime_ms: u64,
@@ -151,6 +151,24 @@ pub struct Entry {
     /// 文件创建时间 ms（best-effort：Unix birthtime，0 = 未知；仅记录/展示，不回写）
     #[serde(default)]
     pub btime_ms: u64,
+    /// 条目类型：空/`file` = 普通文件，`symlink` = 符号链接（跨平台文件语义，兼容旧端）
+    #[serde(default)]
+    pub kind: String,
+    /// 符号链接目标（仅 kind == "symlink"）
+    #[serde(default)]
+    pub link: String,
+    /// 属主 UID/GID（Unix，best-effort；None = 不保留）
+    #[serde(default)]
+    pub uid: Option<u32>,
+    #[serde(default)]
+    pub gid: Option<u32>,
+    /// 扩展属性与 POSIX ACL（Linux 的 system.posix_acl_access/default 即 ACL）：name -> hex(value)
+    #[serde(default)]
+    pub xattrs: BTreeMap<String, String>,
+}
+impl Entry {
+    pub fn is_symlink(&self) -> bool { self.kind == "symlink" }
+    pub fn is_file(&self) -> bool { self.kind.is_empty() || self.kind == "file" }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -171,14 +189,22 @@ struct PendingDownload {
     dest: String,
     /// 已重试次数
     attempts: u32,
+    /// 完整远端条目（用于回写属主/xattr/ACL/软链等文件语义）
+    full: Entry,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct FileManifest {
-    hash: String,
-    size: u64,
-    block_size: u64,
-    blocks: Vec<String>,
+pub struct FileManifest {
+    pub hash: String,
+    pub size: u64,
+    pub block_size: u64,
+    pub blocks: Vec<String>,
+    /// 是否内容定义分块（CDC）：块边界由内容 gear 哈希决定，改一处只重传受影响块
+    #[serde(default)]
+    pub cdc: bool,
+    /// 每个块的长度（CDC 必需；旧端固定块清单为空，回退 block_size 均分）
+    #[serde(default)]
+    pub sizes: Vec<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +218,7 @@ struct BlockWait {
     btime_ms: u64,
     dest: String,
     first_req_ms: u64,
+    full: Entry,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +235,7 @@ struct BlockDownload {
     have: Vec<bool>,
     last_req_ms: u64,
     attempts: u32,
+    full: Entry,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -452,37 +480,89 @@ pub fn block_cache_path(root: &std::path::Path, hash: &str) -> std::path::PathBu
     block_cache_dir(root).join(hash)
 }
 
-/// 读取已有文件的块哈希清单；文件不存在返回 None。
-pub fn manifest_of_file(path: &std::path::Path, block_size: usize) -> std::io::Result<FileManifest> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
-    let mut blocks = Vec::new();
-    let mut whole = blake3::Hasher::new();
-    let mut size = 0u64;
-    let mut buf = vec![0u8; block_size.max(1)];
-    loop {
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            let n = f.read(&mut buf[filled..])?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        if filled == 0 {
-            break;
-        }
-        size += filled as u64;
-        whole.update(&buf[..filled]);
-        blocks.push(blake3_hex(&buf[..filled]));
-        if filled < buf.len() {
-            break;
-        }
+/// 内容定义分块（CDC）参数：最小 64KB / 平均 256KB / 最大 1MB（FastCDC 风格 gear 哈希）。
+pub const CDC_MIN: usize = 64 * 1024;
+pub const CDC_AVG_MASK: u64 = (1 << 18) - 1;
+// 上限 512KB：单块 base64 后 < 700KB，保证能装进 GossipHub 单条 ≤1MB 的消息上限
+pub const CDC_MAX: usize = 512 * 1024;
+
+/// 固定 256 字节 gear 指纹表（由 splitmix64 确定性生成，双端一致）。
+fn gear_table() -> [u64; 256] {
+    let mut t = [0u64; 256];
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for slot in t.iter_mut() {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        *slot = z ^ (z >> 31);
     }
-    Ok(FileManifest { hash: whole.finalize().to_hex().to_string(), size, block_size: block_size as u64, blocks })
+    t
 }
 
-/// 读取指定块；索引越界返回 None。返回 (原始字节, blake3 hex)。
+/// 流式读取文件，按内容定义边界切块并计算整文件/每块 BLAKE3。
+/// 小文件（不足 CDC_MIN）只有一个块；块边界只依赖内容，不依赖路径或偏移。
+pub fn manifest_of_file(path: &std::path::Path, _block_size: usize) -> std::io::Result<FileManifest> {
+    use std::io::Read;
+    let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
+    let gear = gear_table();
+    let mut blocks = Vec::new();
+    let mut sizes = Vec::new();
+    let mut whole = blake3::Hasher::new();
+    let mut size = 0u64;
+    let mut cur: Vec<u8> = Vec::with_capacity(CDC_AVG_MASK as usize);
+    let mut h: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 { break; }
+        for &b in &buf[..n] {
+            cur.push(b);
+            whole.update(&[b]);
+            size += 1;
+            h = (h << 1).wrapping_add(gear[b as usize]);
+            if cur.len() >= CDC_MAX || (cur.len() >= CDC_MIN && (h & CDC_AVG_MASK) == 0) {
+                blocks.push(blake3_hex(&cur));
+                sizes.push(cur.len() as u64);
+                cur.clear();
+                h = 0;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        blocks.push(blake3_hex(&cur));
+        sizes.push(cur.len() as u64);
+    }
+    Ok(FileManifest { hash: whole.finalize().to_hex().to_string(), size, block_size: (CDC_AVG_MASK + 1) as u64, blocks, cdc: true, sizes })
+}
+
+/// 兼容旧端/旧清单：按清单描述读取第 index 个块（CDC 用 sizes 计算偏移，旧格式退回固定 block_size）。
+pub fn read_manifest_block(path: &std::path::Path, mf: &FileManifest, index: usize) -> Option<(Vec<u8>, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+    if index >= mf.blocks.len() { return None; }
+    let (offset, len): (u64, usize) = if mf.cdc && mf.sizes.len() == mf.blocks.len() {
+        let off: u64 = mf.sizes[..index].iter().sum();
+        (off, mf.sizes[index] as usize)
+    } else {
+        let bs = mf.block_size.max(1);
+        (index as u64 * bs, bs as usize)
+    };
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        let n = f.read(&mut buf[filled..]).ok()?;
+        if n == 0 { break; }
+        filled += n;
+    }
+    if filled == 0 { return None; }
+    buf.truncate(filled);
+    let h = blake3_hex(&buf);
+    Some((buf, h))
+}
+
+/// 读取指定块（旧固定分块接口，保留兼容与单测）；索引越界返回 None。返回 (原始字节, blake3 hex)。
 pub fn read_block(path: &std::path::Path, block_size: usize, index: usize) -> Option<(Vec<u8>, String)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
@@ -505,39 +585,46 @@ pub fn read_block(path: &std::path::Path, block_size: usize, index: usize) -> Op
 }
 
 /// 计算本地已有哪些块（块缓存命中或现有本地文件对应块哈希一致），返回缺失下标。
+/// CDC 下跨位置内容匹配：本地清单任何位置出现同一块哈希都可复用（rsync 滚动匹配效果）。
 pub fn missing_blocks(root: &std::path::Path, rel: &str, manifest: &FileManifest) -> Vec<usize> {
-    let bs = manifest.block_size.max(1) as usize;
+    let avg = manifest.block_size.max(1) as usize;
     let abs = root.join(rel);
+    let local_manifest = if abs.is_file() { manifest_of_file(&abs, avg).ok() } else { None };
+    let local_hashes: std::collections::HashSet<&str> = local_manifest.as_ref().map(|lm| lm.blocks.iter().map(String::as_str).collect()).unwrap_or_default();
     let mut missing = Vec::new();
-    let local_manifest = if abs.is_file() { manifest_of_file(&abs, bs).ok() } else { None };
     for (i, h) in manifest.blocks.iter().enumerate() {
         if block_cache_path(root, h).is_file() {
             continue;
         }
-        if let Some(lm) = local_manifest.as_ref() {
-            if lm.blocks.get(i).map(|x| x == h).unwrap_or(false) {
-                continue;
-            }
+        if local_hashes.contains(h.as_str()) {
+            continue;
         }
         missing.push(i);
     }
     missing
 }
 
-/// 将本地现有文件中哈希匹配的块复制进块缓存（rsync 增量：未变化的块不传输）。
+/// 将本地现有文件中哈希匹配的块复制进块缓存（增量：未变化的块不传输；CDC 支持内容在文件内移位）。
 pub fn seed_cache_from_local(root: &std::path::Path, rel: &str, manifest: &FileManifest) {
-    let bs = manifest.block_size.max(1) as usize;
+    let avg = manifest.block_size.max(1) as usize;
     let abs = root.join(rel);
     if !abs.is_file() {
         return;
     }
+    let Ok(local) = manifest_of_file(&abs, avg) else { return };
+    // 本地块哈希 -> 本地块下标
+    let mut idx_by_hash: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, h) in local.blocks.iter().enumerate() {
+        idx_by_hash.entry(h.as_str()).or_insert(i);
+    }
     let _ = std::fs::create_dir_all(block_cache_dir(root));
-    for (i, h) in manifest.blocks.iter().enumerate() {
+    for h in &manifest.blocks {
         let cache = block_cache_path(root, h);
         if cache.is_file() {
             continue;
         }
-        let Some((bytes, bh)) = read_block(&abs, bs, i) else { continue };
+        let Some(li) = idx_by_hash.get(h.as_str()).copied() else { continue };
+        let Some((bytes, bh)) = read_manifest_block(&abs, &local, li) else { continue };
         if bh == *h {
             let _ = std::fs::write(&cache, &bytes);
         }
@@ -552,7 +639,7 @@ pub fn assemble_from_cache(root: &std::path::Path, dest: &std::path::Path, manif
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = tmp_dir.join(format!("assemble-{}.part", blake3_hex(format!("{:?}", std::time::SystemTime::now()).as_bytes())));
+    let tmp = tmp_dir.join(format!("assemble-{}-{}.part", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
     let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
     let mut whole = blake3::Hasher::new();
     for h in &manifest.blocks {
@@ -678,6 +765,9 @@ pub struct SyncPlugin {
     /// 每个目录的运行统计
     stats: BTreeMap<String, SyncStats>,
     stats_dirty: bool,
+    /// 下载热路径不再每文件重写整份索引/哈希缓存，改为脏标记 + tick 定时合并落盘
+    dirty_indexes: BTreeSet<String>,
+    hash_cache_dirty: bool,
     /// 全球发现/会合中继：已知目录 `directory_id -> {name, relay, devices:{node:ts}, updated_ms}`
     discovered: BTreeMap<String, Value>,
     /// 清单缓存（P0 性能）：`folder|rel` -> (size, mtime_ms, manifest)，避免每个 blk_req 都重算整文件哈希
@@ -1699,14 +1789,14 @@ impl SyncPlugin {
     // 扫描 + 广播
     // -----------------------------------------------------------------------
 
-    fn walk(&self, root: &std::path::Path, dir: &std::path::Path, ignore: &[String], out: &mut Vec<(String, std::path::PathBuf, u64, u64, u32, u64)>) {
+    fn walk(&self, root: &std::path::Path, dir: &std::path::Path, ignore: &[String], out: &mut Vec<Scanned>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         for ent in rd.flatten() {
             let p = ent.path();
             let name = ent.file_name().to_string_lossy().to_string();
             let Ok(ft) = ent.file_type() else { continue };
             if ft.is_dir() {
-                if IGNORE_DIRS.contains(&name.as_str()) || name.starts_with('.') && name == ".stardust-tmp" {
+                if IGNORE_DIRS.contains(&name.as_str()) || name == ".stardust-tmp" {
                     continue;
                 }
                 self.walk(root, &p, ignore, out);
@@ -1718,17 +1808,17 @@ impl SyncPlugin {
                 if is_ignored(&rel, &name, ignore) {
                     continue;
                 }
-                let Ok(md) = std::fs::metadata(&p) else { continue };
-                if !md.is_file() {
-                    continue;
+                // 使用 symlink_metadata：不跟随符号链接，分别采集链接目标与普通文件
+                let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+                let mtime_ms = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+                let (uid, gid) = file_owner(&md);
+                if ft.is_symlink() {
+                    let target = std::fs::read_link(&p).map(|t| t.to_string_lossy().to_string()).unwrap_or_default();
+                    out.push(Scanned { rel, abs: p, size: 0, mtime_ms, mode: file_mode(&md), btime_ms: file_btime_ms(&md), kind: "symlink".into(), link: target, uid, gid, xattrs: BTreeMap::new() });
+                } else if md.is_file() {
+                    let xattrs = read_xattrs(&p);
+                    out.push(Scanned { rel, abs: p, size: md.len(), mtime_ms, mode: file_mode(&md), btime_ms: file_btime_ms(&md), kind: "file".into(), link: String::new(), uid, gid, xattrs });
                 }
-                let mtime_ms = md
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                out.push((rel, p, md.len(), mtime_ms, file_mode(&md), file_btime_ms(&md)));
             }
         }
     }
@@ -1747,6 +1837,32 @@ impl SyncPlugin {
         Some(h)
     }
 
+    /// 批量哈希缺失缓存的文件：插件内直接流式 BLAKE3（不多次往返宿主 IPC），万级目录扫描显著更快。
+    fn batch_hash_missing(&mut self, items: &[(String, std::path::PathBuf, u64, u64)]) -> Vec<Option<String>> {
+        use std::io::Read;
+        let mut out: Vec<Option<String>> = vec![None; items.len()];
+        for (i, (rel, abs, size, mtime)) in items.iter().enumerate() {
+            let key = format!("{rel}|{size}|{mtime}");
+            if let Some(h) = self.hash_cache.get(&key) { out[i] = Some(h.clone()); continue; }
+            let Ok(mut f) = std::fs::File::open(abs) else { continue };
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut ok = true;
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => { hasher.update(&buf[..n]); }
+                    Err(_) => { ok = false; break; }
+                }
+            }
+            if !ok { continue; }
+            let h = hasher.finalize().to_hex().to_string();
+            self.hash_cache.insert(key, h.clone());
+            out[i] = Some(h);
+        }
+        out
+    }
+
     /// 扫描目录并与索引比对；有变更则更新索引、上传新文件、广播索引。返回变更数。
     fn scan_and_broadcast(&mut self, id: &str, cx: &mut Ctx, force: bool) -> Result<usize, String> {
         let Some(folder) = self.folder(id).cloned() else { return Err(format!("未找到同步目录 {id}")) };
@@ -1759,7 +1875,7 @@ impl SyncPlugin {
         }
         let now = self.host.now_ms();
         let receive_only = folder.mode == "receive-only";
-        let mut found: Vec<(String, std::path::PathBuf, u64, u64, u32, u64)> = Vec::new();
+        let mut found: Vec<Scanned> = Vec::new();
         let mut ignore = folder.ignore.clone();
         ignore.extend(load_ignore_file(&root));
         self.walk(&root, &root, &ignore, &mut found);
@@ -1769,47 +1885,74 @@ impl SyncPlugin {
         let limits = self.host.call(json!({"op": "limits"}));
         let max_file = limits.pointer("/data/max_sync_file_bytes").and_then(Value::as_u64).unwrap_or(u64::MAX);
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut mode_updates: Vec<(String, u32, u64)> = Vec::new();
-        for (rel, abs, size, mtime_ms, fmode, btime_ms) in found {
-            // 选择性同步（P1）：目录配置了 selected 子路径时，只扫描/同步命中的文件
-            if !path_selected(&folder.selected, &rel) {
+        // 先过滤（选择性同步/大小上限），再批量计算缺失哈希
+        let mut scan_list: Vec<Scanned> = Vec::new();
+        for item in found.drain(..) {
+            if !path_selected(&folder.selected, &item.rel) { continue; }
+            if item.is_symlink() {
+                if item.link.is_empty() || item.link.len() > 4096 || item.link.contains('\0') {
+                    self.host.log("warn", &format!("[sync] 跳过无效符号链接 {}", item.rel));
+                    continue;
+                }
+            } else if item.size > max_file {
+                self.host.log("warn", &format!("[sync] 跳过超过策略上限的文件 {}（{} > {max_file}）", item.rel, item.size));
                 continue;
             }
-            if size > max_file {
-                self.host.log("warn", &format!("[sync] 跳过超过策略上限的文件 {rel}（{size} > {max_file}）"));
-                continue;
-            }
-            seen.insert(rel.clone());
-            match idx.files.get(&rel) {
-                _ => {
-                    let Some(hash) = self.hash_of(&rel, &abs, size, mtime_ms) else { continue };
-                    let same_as_old = idx.files.get(&rel).map(|e| !e.deleted && e.hash == hash).unwrap_or(false);
-                    if !same_as_old {
-                        // 新内容先归档为历史版本（旧内容此前已被索引时归档），再排队上传
-                        self.archive_version(&folder, &rel, &abs, &hash, size, "local");
-                        to_upload.push((rel.clone(), hash.clone()));
-                    }
-                    idx.files.insert(rel, Entry { size, mtime_ms, hash, deleted: false, mode: fmode, btime_ms });
-                    changed = true;
-                }
-                Some(e) if !e.deleted && e.size == size && e.hash.len() == 64 && e.mtime_ms == mtime_ms && (e.mode == 0 || e.mode == fmode) => {
-                    // 内容未变但权限位变化：只更新索引元数据，不重新上传
-                    if e.mode != fmode {
-                        mode_updates.push((rel.clone(), fmode, btime_ms));
-                    }
-                }
-            }
+            scan_list.push(item);
         }
-        for (rel, fmode, btime_ms) in mode_updates {
-            if let Some(ent) = idx.files.get_mut(&rel) {
-                ent.mode = fmode;
-                ent.btime_ms = btime_ms;
-                changed = true;
+        // 批量哈希（普通文件；符号链接用目标内容哈希）
+        let hash_jobs: Vec<(String, std::path::PathBuf, u64, u64)> = scan_list.iter().filter(|x| x.is_symlink()).map(|x| (x.rel.clone(), x.abs.clone(), 0, x.mtime_ms)).collect();
+        let _ = hash_jobs;
+        let file_jobs: Vec<(String, std::path::PathBuf, u64, u64)> = scan_list.iter().filter(|x| !x.is_symlink()).map(|x| (x.rel.clone(), x.abs.clone(), x.size, x.mtime_ms)).collect();
+        let hashed = self.batch_hash_missing(&file_jobs);
+        let mut hi = 0usize;
+        for item in scan_list {
+            let Scanned { rel, abs, size, mtime_ms, mode: fmode, btime_ms, kind, link, uid, gid, xattrs } = item;
+            let hash = if kind == "symlink" {
+                blake3_hex(format!("symlink:{link}").as_bytes())
+            } else {
+                let h = hashed.get(hi).cloned().flatten();
+                hi += 1;
+                let Some(h) = h else { continue };
+                h
+            };
+            seen.insert(rel.clone());
+            let new_entry = Entry { size, mtime_ms, hash: hash.clone(), deleted: false, mode: fmode, btime_ms, kind: kind.clone(), link: link.clone(), uid, gid, xattrs: xattrs.clone() };
+            let unchanged = idx.files.get(&rel).map(|e| *e == new_entry).unwrap_or(false);
+            if unchanged { continue; }
+            let same_content_as_old = idx.files.get(&rel).map(|e| !e.deleted && e.hash == hash && e.is_file() == new_entry.is_file() && e.link == link).unwrap_or(false);
+            if !same_content_as_old {
+                // 只有已跟踪过的文件内容被改写才归档旧状态；首次纳入索引（全新文件/首次全量扫描）不产生版本副本，
+                // 否则万级文件首扫会为每个文件复制一份并反复重写版本清单（O(N²)）。
+                let previously_tracked = idx.files.get(&rel).map(|e| !e.deleted).unwrap_or(false);
+                if new_entry.is_file() {
+                    if previously_tracked {
+                        self.archive_version(&folder, &rel, &abs, &hash, size, "local");
+                    }
+                    to_upload.push((rel.clone(), hash.clone()));
+                }
+                let old_was_file = idx.files.get(&rel).map(|e| !e.deleted && e.is_file()).unwrap_or(false);
+                if new_entry.is_symlink() && old_was_file {
+                    // 文件变链接：仍把旧内容归档
+                    self.archive_version(&folder, &rel, &abs, &hash, size, "local");
+                }
             }
+            idx.files.insert(rel, new_entry);
+            changed = true;
         }
         // 本地删除 → 墓碑
+        // 注意：正在应用远端版本的路径（整文件下载、CDC 块下载、等待清单）在冲突改名 / 原子替换期间可能短暂不存在，
+        // 此时不能误判为本地删除并广播墓碑，否则会把对端的源文件删掉导致下载永远无法完成。
+        let pending_rels: Vec<(String, String)> = self.pending_downloads.values().map(|p| (p.folder_id.clone(), p.rel.clone()))
+            .chain(self.retry_downloads.iter().map(|(_, p)| (p.folder_id.clone(), p.rel.clone())))
+            .chain(self.block_wait.values().map(|b| (b.folder_id.clone(), b.rel.clone())))
+            .chain(self.block_downloads.values().map(|d| (d.folder_id.clone(), d.rel.clone())))
+            .collect();
         for (rel, e) in idx.files.iter_mut() {
             if !e.deleted && !seen.contains(rel) {
+                if pending_rels.iter().any(|(fid, r)| fid == id && r == rel) {
+                    continue;
+                }
                 e.deleted = true;
                 e.mtime_ms = now;
                 changed = true;
@@ -1868,7 +2011,7 @@ impl SyncPlugin {
         let seq = self.host.random_hex(6);
         let total = chunks.len();
         for (i, chunk) in chunks.iter().enumerate() {
-            let files: Vec<Value> = chunk.iter().map(|(rel, e)| json!([rel, {"size": e.size, "mtime_ms": e.mtime_ms, "hash": e.hash, "deleted": e.deleted, "mode": e.mode, "btime_ms": e.btime_ms}])).collect();
+            let files: Vec<Value> = chunk.iter().map(|(rel, e)| json!([rel, e])).collect();
             cx.effect(eff_gossip_send(
                 &folder.topic,
                 json!({
@@ -1912,14 +2055,17 @@ impl SyncPlugin {
             let Some(arr) = item.as_array() else { continue };
             let (Some(rel), Some(obj)) = (arr.first().and_then(Value::as_str), arr.get(1)) else { continue };
             let Ok(rel) = safe_rel(rel) else { continue };
-            let e = Entry {
-                size: obj.get("size").and_then(Value::as_u64).unwrap_or(0),
-                mtime_ms: obj.get("mtime_ms").and_then(Value::as_u64).unwrap_or(0),
-                hash: obj.get("hash").and_then(Value::as_str).unwrap_or("").to_string(),
-                deleted: obj.get("deleted").and_then(Value::as_bool).unwrap_or(false),
-                mode: obj.get("mode").and_then(Value::as_u64).unwrap_or(0) as u32 & 0o7777,
-                btime_ms: obj.get("btime_ms").and_then(Value::as_u64).unwrap_or(0),
-            };
+            let mut e: Entry = serde_json::from_value(obj.clone()).unwrap_or_default();
+            e.mode &= 0o7777;
+            if !e.is_file() && !e.is_symlink() {
+                continue;
+            }
+            if e.is_symlink() && (e.link.is_empty() || e.link.len() > 4096 || e.link.contains('\0')) {
+                continue;
+            }
+            if e.xattrs.len() > 32 || e.xattrs.values().any(|v| v.len() > 32 * 1024) {
+                e.xattrs.clear();
+            }
             if !e.deleted && (e.hash.len() != 64 || !e.hash.chars().all(|c| c.is_ascii_hexdigit())) {
                 continue;
             }
@@ -2040,13 +2186,34 @@ impl SyncPlugin {
                             // 冲突副本作为新的本地文件，下一轮扫描会上传
                         }
                     }
-                    if remote.size >= BLOCK_MIN_FILE && remote.hash.len() == 64 {
+                    if remote.is_symlink() {
+                        // 跨平台文件语义：符号链接按目标重建，不传输内容 blob
+                        let _ = std::fs::remove_file(&abs);
+                        if let Some(parent) = abs.parent() { let _ = std::fs::create_dir_all(parent); }
+                        #[cfg(unix)]
+                        let linked = std::os::unix::fs::symlink(&remote.link, &abs).is_ok();
+                        #[cfg(not(unix))]
+                        let linked = { let _ = &remote.link; false };
+                        if linked {
+                            #[cfg(unix)]
+                            apply_owner(&abs, remote.uid, remote.gid);
+                            idx.files.insert(rel.clone(), remote.clone());
+                            local_changed = true;
+                            let fid = folder_id.to_string();
+                            self.bump(&fid, |s| { s.files_downloaded += 1; });
+                            cx.effect(eff_notify("sync/event", json!({"action": "symlink", "folder": folder_id, "path": rel, "target": remote.link})));
+                        } else {
+                            self.host.log("warn", &format!("[sync] 创建符号链接失败（平台不支持或目标非法）: {rel}"));
+                        }
+                        continue;
+                    }
+                    if remote.is_file() && remote.size >= BLOCK_MIN_FILE && remote.hash.len() == 64 {
                         // 块级 rsync 增量：先向对端请求清单，只拉缺失块；超时回退整文件 blob 下载。
                         let key = format!("{folder_id}|{rel}|{}", remote.hash);
                         self.block_wait.insert(key, BlockWait {
                             folder_id: folder_id.to_string(), rel: rel.clone(), hash: remote.hash.clone(),
                             size: remote.size, mtime_ms: remote.mtime_ms, mode: remote.mode, btime_ms: remote.btime_ms,
-                            dest: abs.to_string_lossy().to_string(), first_req_ms: now,
+                            dest: abs.to_string_lossy().to_string(), first_req_ms: now, full: remote.clone(),
                         });
                         if folder.enabled {
                             cx.effect(eff_gossip_send(&folder.topic, json!({"t": "man_req", "folder": folder_id, "rel": rel, "hash": remote.hash, "device": self.node_id()})));
@@ -2055,7 +2222,7 @@ impl SyncPlugin {
                         let req_id = format!("dl-{}", self.host.random_hex(8));
                         self.pending_downloads.insert(
                             req_id.clone(),
-                            PendingDownload { folder_id: folder_id.to_string(), rel: rel.clone(), hash: remote.hash.clone(), size: remote.size, mtime_ms: remote.mtime_ms, mode: remote.mode, btime_ms: remote.btime_ms, dest: abs.to_string_lossy().to_string(), attempts: 0 },
+                            PendingDownload { folder_id: folder_id.to_string(), rel: rel.clone(), hash: remote.hash.clone(), size: remote.size, mtime_ms: remote.mtime_ms, mode: remote.mode, btime_ms: remote.btime_ms, dest: abs.to_string_lossy().to_string(), attempts: 0, full: remote.clone() },
                         );
                         cx.effect(eff_blob_download(&req_id, &remote.hash, &abs.to_string_lossy()));
                     }
@@ -2111,22 +2278,39 @@ impl SyncPlugin {
             }
             return;
         }
-        // 还原 mtime + 权限位（P1），保证新者胜的判定一致、可执行位等不丢失
-        apply_file_meta(std::path::Path::new(&p.dest), p.mtime_ms, p.mode);
-        if let Some(f) = self.folder(&p.folder_id).cloned() {
-            self.archive_version(&f, &p.rel, std::path::Path::new(&p.dest), &p.hash, p.size, "remote");
+        // 还原文件语义：mtime + 权限位 + 属主 + xattr/ACL（Unix，best-effort）
+        apply_entry_meta(std::path::Path::new(&p.dest), &p.full);
+        // 整文件下载（含清单等待超时回退）完成后，把本地内容按 CDC 切块写入块缓存，
+        // 这样后续对同一文件的增量修改仍能只传变化块，而不是全部重传。
+        if p.full.is_file() && p.size >= BLOCK_MIN_FILE {
+            if let Some(f) = self.folder(&p.folder_id).cloned() {
+                let abs = std::path::Path::new(&f.path).join(&p.rel);
+                if let Ok(mf) = manifest_of_file(&abs, BLOCK_SIZE) {
+                    seed_cache_from_local(std::path::Path::new(&f.path), &p.rel, &mf);
+                }
+            }
+        }
+        // 仅当覆盖了此前已跟踪的本地内容时才归档 remote 版本；首次下载的新文件没有旧内容可归档，
+        // 否则万级文件同步会为每个文件复制版本并反复重写版本清单（O(N²) 卡死）。
+        let overwrites_known = self.indexes.get(&p.folder_id).and_then(|i| i.files.get(&p.rel)).map(|e| !e.deleted && e.hash != p.hash).unwrap_or(false);
+        if overwrites_known {
+            if let Some(f) = self.folder(&p.folder_id).cloned() {
+                if p.full.is_file() {
+                    self.archive_version(&f, &p.rel, std::path::Path::new(&p.dest), &p.hash, p.size, "remote");
+                }
+            }
         }
         self.bump(&p.folder_id, |s| {
             s.files_downloaded += 1;
             s.bytes_downloaded += p.size;
         });
-        let mut idx = self.indexes.get(&p.folder_id).cloned().unwrap_or_default();
-        idx.files.insert(p.rel.clone(), Entry { size: p.size, mtime_ms: p.mtime_ms, hash: p.hash.clone(), deleted: false, mode: p.mode, btime_ms: p.btime_ms });
+        // 热路径原地更新索引，禁止整份 FolderIndex 克隆（万级文件时会退化成 O(N²)）。
+        let idx = self.indexes.entry(p.folder_id.clone()).or_default();
+        idx.files.insert(p.rel.clone(), Entry { size: p.size, mtime_ms: p.mtime_ms, hash: p.hash.clone(), deleted: false, mode: p.mode, btime_ms: p.btime_ms, ..p.full.clone() });
         idx.clock += 1;
-        self.indexes.insert(p.folder_id.clone(), idx.clone());
-        self.save_index(&p.folder_id);
+        self.dirty_indexes.insert(p.folder_id.clone());
         self.hash_cache.insert(format!("{}|{}|{}", p.rel, p.size, p.mtime_ms), p.hash.clone());
-        self.save_hash_cache();
+        self.hash_cache_dirty = true;
         cx.effect(eff_notify("sync/event", json!({"action": "downloaded", "folder": p.folder_id, "path": p.rel, "size": p.size})));
     }
 
@@ -2182,9 +2366,19 @@ impl SyncPlugin {
         if mf.hash != hash || mf.block_size == 0 || mf.block_size > (16 * 1024 * 1024) || mf.blocks.is_empty() || mf.blocks.len() > 100_000 {
             return;
         }
-        let expect = ((mf.size + mf.block_size - 1) / mf.block_size) as usize;
-        if expect != mf.blocks.len() || mf.blocks.iter().any(|h| h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit())) {
+        if mf.blocks.iter().any(|h| h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit())) {
             return;
+        }
+        if mf.cdc {
+            // CDC 清单必须给出与块数一致的块长度，且总长等于文件大小、每块在 [1, CDC_MAX] 内
+            if mf.sizes.len() != mf.blocks.len() || mf.sizes.iter().sum::<u64>() != mf.size || mf.sizes.iter().any(|n| *n == 0 || *n > CDC_MAX as u64) {
+                return;
+            }
+        } else {
+            let expect = ((mf.size + mf.block_size - 1) / mf.block_size) as usize;
+            if expect != mf.blocks.len() {
+                return;
+            }
         }
         let key = format!("{}|{}|{}", folder.id, rel, hash);
         let Some(w) = self.block_wait.remove(&key) else { return };
@@ -2194,10 +2388,10 @@ impl SyncPlugin {
             // 本地文件已具备全部块：直接按清单组装/确认，无需传输
             let abs = root.join(&rel);
             if manifest_of_file(&abs, mf.block_size as usize).map(|m| m.hash == hash).unwrap_or(false) {
-                self.finish_block_download(&w.folder_id, &w.rel, &hash, w.size, w.mtime_ms, w.mode, w.btime_ms, &w.dest, cx);
+                self.finish_block_download(&w.folder_id, &w.rel, &hash, w.size, w.mtime_ms, w.mode, w.btime_ms, &w.dest, &w.full, cx);
             } else {
                 let req_id = format!("dl-{}", self.host.random_hex(8));
-                self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms, mode: w.mode, btime_ms: w.btime_ms, dest: w.dest.clone(), attempts: 0 });
+                self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms, mode: w.mode, btime_ms: w.btime_ms, dest: w.dest.clone(), attempts: 0, full: w.full.clone() });
                 cx.effect(eff_blob_download(&req_id, &hash, &w.dest));
             }
             return;
@@ -2208,7 +2402,7 @@ impl SyncPlugin {
         self.block_downloads.insert(key.clone(), BlockDownload {
             folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms,
             mode: w.mode, btime_ms: w.btime_ms,
-            dest: w.dest, manifest: mf, have, last_req_ms: 0, attempts: 0,
+            dest: w.dest, manifest: mf, have, last_req_ms: 0, attempts: 0, full: w.full.clone(),
         });
         self.send_blk_req(folder, &key, self.host.now_ms(), cx);
     }
@@ -2231,7 +2425,7 @@ impl SyncPlugin {
             if n >= 16 { break; }
             let i = idx as usize;
             if i >= mf.blocks.len() { continue; }
-            let Some((bytes, bh)) = read_block(&abs, BLOCK_SIZE, i) else { continue };
+            let Some((bytes, bh)) = read_manifest_block(&abs, &mf, i) else { continue };
             if bh != mf.blocks[i] { continue; }
             if folder.limit_kbps > 0 && used.saturating_add(bytes.len() as u64) > budget {
                 break;
@@ -2303,14 +2497,14 @@ impl SyncPlugin {
             match assemble_from_cache(&root, std::path::Path::new(&dd.dest), &dd.manifest) {
                 Ok(()) => {
                     self.host.log("info", &format!("[sync] 块增量组装完成 {}（{} 块）", dd.rel, dd.manifest.blocks.len()));
-                    self.finish_block_download(&dd.folder_id, &dd.rel, &dd.hash, dd.size, dd.mtime_ms, dd.mode, dd.btime_ms, &dd.dest, cx);
+                    self.finish_block_download(&dd.folder_id, &dd.rel, &dd.hash, dd.size, dd.mtime_ms, dd.mode, dd.btime_ms, &dd.dest, &dd.full, cx);
                 }
                 Err(e) => {
                     self.host.log("warn", &format!("[sync] 块组装失败 {}: {e}，回退整文件下载", dd.rel));
                     let req_id = format!("dl-{}", self.host.random_hex(8));
                     let h = dd.hash.clone();
                     let dest = dd.dest.clone();
-                    self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: dd.folder_id, rel: dd.rel, hash: dd.hash, size: dd.size, mtime_ms: dd.mtime_ms, mode: dd.mode, btime_ms: dd.btime_ms, dest: dd.dest, attempts: 0 });
+                    self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: dd.folder_id, rel: dd.rel, hash: dd.hash, size: dd.size, mtime_ms: dd.mtime_ms, mode: dd.mode, btime_ms: dd.btime_ms, dest: dd.dest, attempts: 0, full: dd.full.clone() });
                     cx.effect(eff_blob_download(&req_id, &h, &dest));
                 }
             }
@@ -2319,22 +2513,28 @@ impl SyncPlugin {
         }
     }
 
-    fn finish_block_download(&mut self, folder_id: &str, rel: &str, hash: &str, size: u64, mtime_ms: u64, mode: u32, btime_ms: u64, dest: &str, cx: &mut Ctx) {
-        apply_file_meta(std::path::Path::new(dest), mtime_ms, mode);
-        if let Some(f) = self.folder(folder_id).cloned() {
-            self.archive_version(&f, rel, std::path::Path::new(dest), hash, size, "remote");
+    fn finish_block_download(&mut self, folder_id: &str, rel: &str, hash: &str, size: u64, mtime_ms: u64, mode: u32, btime_ms: u64, dest: &str, extra: &Entry, cx: &mut Ctx) {
+        let mut meta = extra.clone();
+        meta.mtime_ms = mtime_ms;
+        meta.mode = mode;
+        meta.btime_ms = btime_ms;
+        apply_entry_meta(std::path::Path::new(dest), &meta);
+        let overwrites_known = self.indexes.get(folder_id).and_then(|i| i.files.get(rel)).map(|e| !e.deleted && e.hash != hash).unwrap_or(false);
+        if overwrites_known {
+            if let Some(f) = self.folder(folder_id).cloned() {
+                self.archive_version(&f, rel, std::path::Path::new(dest), hash, size, "remote");
+            }
         }
         self.bump(folder_id, |s| {
             s.files_downloaded += 1;
             s.bytes_downloaded += size;
         });
-        let mut idx = self.indexes.get(folder_id).cloned().unwrap_or_default();
-        idx.files.insert(rel.to_string(), Entry { size, mtime_ms, hash: hash.to_string(), deleted: false, mode, btime_ms });
+        let idx = self.indexes.entry(folder_id.to_string()).or_default();
+        idx.files.insert(rel.to_string(), Entry { size, mtime_ms, hash: hash.to_string(), deleted: false, mode, btime_ms, ..extra.clone() });
         idx.clock += 1;
-        self.indexes.insert(folder_id.to_string(), idx.clone());
-        self.save_index(folder_id);
+        self.dirty_indexes.insert(folder_id.to_string());
         self.hash_cache.insert(format!("{rel}|{size}|{mtime_ms}"), hash.to_string());
-        self.save_hash_cache();
+        self.hash_cache_dirty = true;
         cx.effect(eff_notify("sync/event", json!({"action": "downloaded", "folder": folder_id, "path": rel, "size": size, "mode": "block_delta"})));
     }
 
@@ -2345,10 +2545,28 @@ impl SyncPlugin {
             self.save_all_stats();
             self.stats_dirty = false;
         }
+        if self.tick % 5 == 0 {
+            if !self.dirty_indexes.is_empty() {
+                let ids: Vec<String> = self.dirty_indexes.iter().cloned().collect();
+                self.dirty_indexes.clear();
+                for id in ids { self.save_index(&id); }
+            }
+            if self.hash_cache_dirty {
+                self.save_hash_cache();
+                self.hash_cache_dirty = false;
+            }
+        }
         // 原生事件驱动：FSEvents/inotify/ReadDirectoryChangesW 标记的目录立即扫描（不再等轮询周期）
+        // 正在应用远端下载时，本地新落盘文件已由下载路径写入索引，无需 watcher 反复全量扫描
+        let downloads_active = !self.pending_downloads.is_empty() || !self.block_wait.is_empty() || !self.block_downloads.is_empty();
         let dirty_ids: Vec<String> = {
             let mut d = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *d).into_iter().collect()
+            if downloads_active {
+                // 保留脏标记延迟到下载结束后再扫描，丢弃当前批次以免饥饿
+                Vec::new()
+            } else {
+                std::mem::take(&mut *d).into_iter().collect()
+            }
         };
         for id in dirty_ids {
             let enabled = self.folders.iter().any(|f| f.id == id && f.enabled);
@@ -2375,7 +2593,7 @@ impl SyncPlugin {
                 let req_id = format!("dl-{}", self.host.random_hex(8));
                 let dest = w.dest.clone();
                 let hash = w.hash.clone();
-                self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms, mode: w.mode, btime_ms: w.btime_ms, dest: w.dest, attempts: 0 });
+                self.pending_downloads.insert(req_id.clone(), PendingDownload { folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms, mode: w.mode, btime_ms: w.btime_ms, dest: w.dest, attempts: 0, full: w.full.clone() });
                 cx.effect(eff_blob_download(&req_id, &hash, &dest));
             }
         }
@@ -2557,6 +2775,154 @@ fn file_btime_ms(md: &std::fs::Metadata) -> u64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[derive(Clone, Debug)]
+struct Scanned {
+    rel: String,
+    abs: std::path::PathBuf,
+    size: u64,
+    mtime_ms: u64,
+    mode: u32,
+    btime_ms: u64,
+    kind: String,
+    link: String,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    xattrs: BTreeMap<String, String>,
+}
+impl Scanned {
+    fn is_symlink(&self) -> bool { self.kind == "symlink" }
+}
+
+fn hex_enc(data: &[u8]) -> String {
+    let mut s = String::with_capacity(data.len() * 2);
+    for b in data { use std::fmt::Write; let _ = write!(&mut s, "{b:02x}"); }
+    s
+}
+fn hex_dec(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 { return None; }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// 采集扩展属性（含 Linux POSIX ACL：system.posix_acl_access / default）。
+/// 限 32 个属性、单个 ≤ 16KB，避免索引膨胀；读取失败的属性跳过。
+#[cfg(unix)]
+fn read_xattrs(path: &std::path::Path) -> BTreeMap<String, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let mut map = BTreeMap::new();
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else { return map };
+    unsafe {
+        #[cfg(target_os = "linux")]
+        let size = libc::listxattr(cpath.as_ptr(), std::ptr::null_mut(), 0);
+        #[cfg(target_os = "macos")]
+        let size = libc::listxattr(cpath.as_ptr(), std::ptr::null_mut(), 0, 0);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let size: libc::ssize_t = -1;
+        if size <= 0 || size > 64 * 1024 { return map; }
+        let mut names = vec![0u8; size as usize];
+        #[cfg(target_os = "linux")]
+        let got = libc::listxattr(cpath.as_ptr(), names.as_mut_ptr() as *mut libc::c_char, names.len());
+        #[cfg(target_os = "macos")]
+        let got = libc::listxattr(cpath.as_ptr(), names.as_mut_ptr() as *mut libc::c_char, names.len(), 0);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let got: libc::ssize_t = -1;
+        if got <= 0 { return map; }
+        names.truncate(got as usize);
+        for raw in names.split(|b| *b == 0) {
+            if raw.is_empty() || map.len() >= 32 { continue; }
+            let Ok(name) = std::str::from_utf8(raw) else { continue };
+            // 跳过内核安全标签与 macOS 系统 ACL 以外的受保护项（读取多会 EPERM，且不应跨机复制）
+            if name.starts_with("security.") || name.starts_with("trusted.") { continue; }
+            let Ok(cname) = CString::new(name) else { continue };
+            #[cfg(target_os = "linux")]
+            let vsize = libc::getxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0);
+            #[cfg(target_os = "macos")]
+            let vsize = libc::getxattr(cpath.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0, 0, 0);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let vsize: libc::ssize_t = -1;
+            if vsize <= 0 || vsize > 16 * 1024 { continue; }
+            let mut val = vec![0u8; vsize as usize];
+            #[cfg(target_os = "linux")]
+            let vgot = libc::getxattr(cpath.as_ptr(), cname.as_ptr(), val.as_mut_ptr() as *mut libc::c_void, val.len());
+            #[cfg(target_os = "macos")]
+            let vgot = libc::getxattr(cpath.as_ptr(), cname.as_ptr(), val.as_mut_ptr() as *mut libc::c_void, val.len(), 0, 0);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let vgot: libc::ssize_t = -1;
+            if vgot > 0 {
+                val.truncate(vgot as usize);
+                map.insert(name.to_string(), hex_enc(&val));
+            }
+        }
+    }
+    map
+}
+#[cfg(not(unix))]
+fn read_xattrs(_path: &std::path::Path) -> BTreeMap<String, String> { BTreeMap::new() }
+
+/// 回写扩展属性/ACL（best-effort：权限不足、目标文件系统不支持时静默跳过，不阻断同步）。
+#[cfg(unix)]
+fn write_xattrs(path: &std::path::Path, xattrs: &BTreeMap<String, String>) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    if xattrs.is_empty() { return; }
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else { return };
+    for (name, hex) in xattrs.iter().take(32) {
+        if name.starts_with("security.") || name.starts_with("trusted.") { continue; }
+        let Some(val) = hex_dec(hex) else { continue };
+        if val.len() > 16 * 1024 { continue; }
+        let Ok(cname) = CString::new(name.as_str()) else { continue };
+        unsafe {
+            #[cfg(target_os = "linux")]
+            { libc::setxattr(cpath.as_ptr(), cname.as_ptr(), val.as_ptr() as *const libc::c_void, val.len(), 0); }
+            #[cfg(target_os = "macos")]
+            { libc::setxattr(cpath.as_ptr(), cname.as_ptr(), val.as_ptr() as *const libc::c_void, val.len(), 0, 0); }
+        }
+    }
+}
+#[cfg(not(unix))]
+fn write_xattrs(_path: &std::path::Path, _xattrs: &BTreeMap<String, String>) {}
+
+/// 回写属主（Unix；非 root 时仅同属主/可 chown 才成功，失败静默）。
+fn apply_owner(path: &std::path::Path, uid: Option<u32>, gid: Option<u32>) {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if uid.is_none() && gid.is_none() { return; }
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else { return };
+        let u = uid.unwrap_or(u32::MAX);
+        let g = gid.unwrap_or(u32::MAX);
+        unsafe { libc::chown(cpath.as_ptr(), u, g); }
+    }
+    #[cfg(not(unix))]
+    { let _ = (path, uid, gid); }
+}
+
+/// 采集文件 uid/gid（Unix）。
+fn file_owner(md: &std::fs::Metadata) -> (Option<u32>, Option<u32>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (Some(md.uid()), Some(md.gid()))
+    }
+    #[cfg(not(unix))]
+    { let _ = md; (None, None) }
+}
+
+/// 下载完成后回写全部文件语义：mtime + 权限位 + 属主 + xattr/ACL。
+fn apply_entry_meta(path: &std::path::Path, e: &Entry) {
+    apply_file_meta(path, e.mtime_ms, e.mode);
+    apply_owner(path, e.uid, e.gid);
+    write_xattrs(path, &e.xattrs);
 }
 
 /// 下载完成后回写元数据：修改时间（mtime）+ 权限位（Unix）。创建时间无法通过标准库回写，只在索引中记录。
@@ -2785,6 +3151,8 @@ impl Plugin for SyncPlugin {
             versions,
             stats,
             stats_dirty: false,
+            dirty_indexes: BTreeSet::new(),
+            hash_cache_dirty: false,
             discovered,
             man_cache: BTreeMap::new(),
             serve_rate: BTreeMap::new(),
@@ -2917,10 +3285,10 @@ mod tests {
     use super::*;
 
     fn e(size: u64, mtime_ms: u64, hash: &str) -> Entry {
-        Entry { size, mtime_ms, hash: hash.to_string(), deleted: false, mode: 0, btime_ms: 0 }
+        Entry { size, mtime_ms, hash: hash.to_string(), deleted: false, mode: 0, btime_ms: 0, ..Default::default() }
     }
     fn tomb(mtime_ms: u64) -> Entry {
-        Entry { size: 0, mtime_ms, hash: String::new(), deleted: true, mode: 0, btime_ms: 0 }
+        Entry { size: 0, mtime_ms, hash: String::new(), deleted: true, mode: 0, btime_ms: 0, ..Default::default() }
     }
 
     #[test]
@@ -3104,23 +3472,29 @@ mod tests {
         let root = std::env::temp_dir().join(format!("sd-sync-blk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        // 源文件：3 块（700KB，块大小 256KB）
-        let src: Vec<u8> = (0..700 * 1024).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        // 源文件：约 1.5MB 伪随机内容（CDC 平均 256KB 一块，稳定切出多块）
+        let src: Vec<u8> = (0..1536 * 1024).fold((Vec::with_capacity(1536 * 1024), 0x1234_5678_9ABC_DEF0u64), |(mut v, mut x), _| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            v.push((x >> 33) as u8);
+            (v, x)
+        }).0;
         let src_path = root.join("source.bin");
         std::fs::write(&src_path, &src).unwrap();
         let mf = manifest_of_file(&src_path, BLOCK_SIZE).unwrap();
-        assert_eq!(mf.blocks.len(), 3);
+        assert!(mf.cdc && mf.blocks.len() >= 2);
         assert_eq!(mf.hash, blake3_hex(&src));
-        // 本地已有第 0 块一致、第 1/2 块不同
+        // 本地已有第 0 块一致、其余块不同（内容定义分块：保留首块边界，后续全部损坏）
         let mut local = src.clone();
-        for b in &mut local[BLOCK_SIZE..] { *b ^= 0xFF; }
+        let first_len = mf.sizes[0] as usize;
+        for b in &mut local[first_len..] { *b ^= 0xFF; }
         std::fs::create_dir_all(block_cache_dir(&root)).unwrap();
         std::fs::write(root.join("dest.bin"), &local).unwrap();
         let missing = missing_blocks(&root, "dest.bin", &mf);
-        assert_eq!(missing, vec![1, 2]);
-        // 只缓存缺失的 1、2 块，然后组装
+        let expect: Vec<usize> = (1..mf.blocks.len()).collect();
+        assert_eq!(missing, expect);
+        // 只缓存缺失块，然后组装（首块由 seed_cache_from_local 从现有文件复用，不传输）
         for i in missing {
-            let (bytes, h) = read_block(&src_path, BLOCK_SIZE, i).unwrap();
+            let (bytes, h) = read_manifest_block(&src_path, &mf, i).unwrap();
             assert_eq!(h, mf.blocks[i]);
             std::fs::write(block_cache_path(&root, &h), &bytes).unwrap();
         }
@@ -3130,7 +3504,7 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), src);
         // 篡改块缓存会被组装拒绝
         let (bad,) = {
-            let (_, h) = read_block(&src_path, BLOCK_SIZE, 1).unwrap();
+            let (_, h) = read_manifest_block(&src_path, &mf, 1).unwrap();
             (block_cache_path(&root, &h),)
         };
         std::fs::write(&bad, b"corrupted").unwrap();
@@ -3182,6 +3556,40 @@ mod tests {
         assert_eq!(decide(Some(&tomb(50)), &a), MergeDecision::Download);
         assert_eq!(decide(Some(&tomb(500)), &a), MergeDecision::Keep);
         assert_eq!(decide(None, &tomb(1)), MergeDecision::Keep);
+    }
+
+    #[test]
+    fn cdc_manifest_reuses_blocks_after_insert() {
+        let dir = std::env::temp_dir().join(format!("sd-cdc-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("big.bin");
+        // 1.2MB 伪随机内容（由简单 LCG 生成，避免重复）
+        let mut data = Vec::with_capacity(1_200_000);
+        let mut x: u64 = 12345;
+        for _ in 0..1_200_000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            data.push((x >> 33) as u8);
+        }
+        std::fs::write(&p, &data).unwrap();
+        let m1 = manifest_of_file(&p, 256 * 1024).unwrap();
+        assert!(m1.cdc && m1.sizes.len() == m1.blocks.len() && m1.sizes.iter().sum::<u64>() == m1.size);
+        assert!(m1.blocks.len() >= 2, "1.2MB should split into multiple CDC chunks");
+        // 在文件头部插入 100 字节：插入点之前的块应完全相同（内容定义分块抗移位）
+        let mut data2 = vec![7u8; 100];
+        data2.extend_from_slice(&data);
+        std::fs::write(&p, &data2).unwrap();
+        let m2 = manifest_of_file(&p, 256 * 1024).unwrap();
+        let common = m1.blocks.iter().filter(|h| m2.blocks.contains(h)).count();
+        assert!(common >= 1, "CDC should keep shared chunks after insertion, common={common} of {}", m1.blocks.len());
+        // 相同内容两次切块必须一致
+        let m3 = manifest_of_file(&p, 256 * 1024).unwrap();
+        assert_eq!(m2.blocks, m3.blocks);
+        assert_eq!(m2.sizes, m3.sizes);
+        // read_manifest_block 按 sizes 偏移读取并校验
+        let (blk, h) = read_manifest_block(&p, &m2, 0).unwrap();
+        assert_eq!(h, m2.blocks[0]);
+        assert_eq!(blk.len() as u64, m2.sizes[0]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 /// 本子模块自带的界面包（HTML 片段 / CSS / JS / 文案）。主程序壳通过 `ui` 命令获取后渲染，

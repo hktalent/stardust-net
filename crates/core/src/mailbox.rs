@@ -205,16 +205,58 @@ use crate::state::Shared;
 use crate::util::now_ms;
 use std::sync::Arc;
 
-/// 加密信箱 Gossip 主题。信封本身是 X25519+AES-256-GCM 密文，中继节点只能存储/转发。
-pub const MAILBOX_TOPIC: &str = "stardust.mailbox.v1";
+/// 加密信箱 Gossip 主题（65 字符 hex，由领域分离哈希派生，符合 GossipHub 主题格式）。
+/// 信封本身是 X25519+AES-256-GCM 密文，中继节点只能存储/转发。
+pub fn mailbox_topic() -> String {
+    Shared::derive_topic("stardust-mailbox-v1", &[])
+}
 const RELAY_QUOTA_PER_RECIPIENT: usize = 200;
 const INBOX_QUOTA: usize = 1000;
 
-/// 本节点发送一封加密信箱消息：加密后进入发件箱，由 `tick` 通过 Gossip 自动推送给优质节点。
+/// 发件箱持久化路径（重启不丢，保证离线队列 SLA）。
+fn outgoing_path(shared: &Shared) -> std::path::PathBuf {
+    shared.paths.root.join("mailbox_outgoing.json")
+}
+
+/// 从磁盘恢复未确认的发件箱信封。
+pub fn load_outgoing(path: &std::path::Path) -> Vec<MailboxEnvelope> {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// 持久化发件箱（原子写临时文件再 rename）。
+pub fn save_outgoing(shared: &Shared) {
+    let list = shared.mailbox_outgoing.lock().unwrap().clone();
+    if let Ok(text) = serde_json::to_string(&list) {
+        let p = outgoing_path(shared);
+        let tmp = p.with_extension(format!("json.tmp-{}", now_ms()));
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+/// 发件箱信封保留时长（7 天）：超时仍未确认则丢弃并记录，避免无限堆积。
+pub const OUTBOX_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
+
+/// 本节点发送一封加密信箱消息：加密后进入发件箱（持久化），由 `tick` 通过 Gossip 自动推送给优质节点。
 pub fn queue_send(shared: &Shared, to: &str, text: &str) -> Result<MailboxEnvelope, String> {
+    if !valid_node_id(to) {
+        return Err("收件人节点 ID 非法（需 64 位 hex Ed25519 公钥）".into());
+    }
+    if text.len() > 256 * 1024 {
+        return Err("信箱单封明文超过 256KB 上限（附件请通过 blob 传输）".into());
+    }
     let seed = shared.identity.secret.to_bytes();
     let env = seal_envelope(&seed, &shared.node_id(), to, text.as_bytes(), now_ms())?;
-    shared.mailbox_outgoing.lock().unwrap().push(env.clone());
+    {
+        let mut q = shared.mailbox_outgoing.lock().unwrap();
+        q.push(env.clone());
+        if q.len() > 2000 {
+            let drop_n = q.len() - 2000;
+            q.drain(0..drop_n);
+        }
+    }
+    save_outgoing(shared);
     Ok(env)
 }
 
@@ -222,15 +264,35 @@ fn valid_node_id(s: &str) -> bool {
     crate::identity::hex_decode(s).map(|b| b.len() == 32).unwrap_or(false)
 }
 
-/// 每 10 秒调用：把发件箱推送到 Gossip 主题（优质节点会缓存并 ACK），同时拉取寄给自己的信封。
+/// 每 10 秒调用：把发件箱推送到 Gossip 主题（优质节点会缓存并 ACK，未 ACK 自动重试），
+/// 拉取寄给自己的信封，并通知优质节点清理已读信封。
 pub async fn tick(shared: &Arc<Shared>, hub: &GossipHub, send_pull: bool) {
+    let now = now_ms();
+    // 过期清理（超过 TTL）
+    let mut expired = 0usize;
+    {
+        let mut q = shared.mailbox_outgoing.lock().unwrap();
+        let before = q.len();
+        q.retain(|e| now.saturating_sub(e.created_ms) < OUTBOX_TTL_MS);
+        expired = before - q.len();
+    }
+    if expired > 0 {
+        save_outgoing(shared);
+        crate::log_line("warn", &format!("[mailbox] {expired} 封发件箱信封超过 7 天 TTL 未确认，已丢弃"));
+    }
     let pending: Vec<MailboxEnvelope> = shared.mailbox_outgoing.lock().unwrap().clone();
     if !pending.is_empty() {
+        // 每轮最多推 20 封；优先推最旧的（保证 FIFO）
         let batch: Vec<MailboxEnvelope> = pending.into_iter().take(20).collect();
-        let _ = hub.send(MAILBOX_TOPIC, &serde_json::json!({"t": "mbox_put", "envelopes": batch})).await;
+        let _ = hub.send(&mailbox_topic(), &serde_json::json!({"t": "mbox_put", "envelopes": batch})).await;
+    }
+    // 已读清理：告诉优质节点删除已投递信封
+    let dels: Vec<serde_json::Value> = shared.mailbox_del.lock().unwrap().drain(..).take(50).collect();
+    for d in dels {
+        let _ = hub.send(&mailbox_topic(), &d).await;
     }
     if send_pull {
-        let _ = hub.send(MAILBOX_TOPIC, &serde_json::json!({"t": "mbox_pull", "to": shared.node_id()})).await;
+        let _ = hub.send(&mailbox_topic(), &serde_json::json!({"t": "mbox_pull", "to": shared.node_id()})).await;
     }
 }
 
@@ -260,7 +322,7 @@ pub async fn handle_gossip(shared: &Arc<Shared>, hub: &GossipHub, from: &str, bo
                 }
             }
             if !accepted.is_empty() {
-                let _ = hub.send(MAILBOX_TOPIC, &serde_json::json!({"t": "mbox_ack", "to": from, "ids": accepted})).await;
+                let _ = hub.send(&mailbox_topic(), &serde_json::json!({"t": "mbox_ack", "to": from, "ids": accepted})).await;
             }
         }
         "mbox_pull" => {
@@ -272,7 +334,7 @@ pub async fn handle_gossip(shared: &Arc<Shared>, hub: &GossipHub, from: &str, bo
                 relay.envelopes.iter().filter(|e| e.to == to).take(50).cloned().collect()
             };
             if !items.is_empty() {
-                let _ = hub.send(MAILBOX_TOPIC, &serde_json::json!({"t": "mbox_items", "to": to, "envelopes": items})).await;
+                let _ = hub.send(&mailbox_topic(), &serde_json::json!({"t": "mbox_items", "to": to, "envelopes": items})).await;
             }
         }
         "mbox_items" => {
@@ -304,13 +366,34 @@ pub async fn handle_gossip(shared: &Arc<Shared>, hub: &GossipHub, from: &str, bo
             if to != shared.node_id() { return; }
             let Some(ids) = body.get("ids").and_then(serde_json::Value::as_array) else { return };
             let set: std::collections::HashSet<&str> = ids.iter().filter_map(|v| v.as_str()).collect();
-            shared.mailbox_outgoing.lock().unwrap().retain(|e| !set.contains(e.id.as_str()));
+            let removed = {
+                let mut q = shared.mailbox_outgoing.lock().unwrap();
+                let before = q.len();
+                q.retain(|e| !set.contains(e.id.as_str()));
+                before - q.len()
+            };
+            if removed > 0 {
+                save_outgoing(shared);
+            }
+        }
+        "mbox_del" => {
+            // 收件人已读：优质节点删除对应密文，释放配额
+            if !crate::quality::is_quality_node(shared) { return; }
+            let to = body.get("to").and_then(serde_json::Value::as_str).unwrap_or("");
+            let Some(ids) = body.get("ids").and_then(serde_json::Value::as_array) else { return };
+            let set: std::collections::HashSet<&str> = ids.iter().filter_map(|v| v.as_str()).collect();
+            let mut relay = shared.mailbox_relay.lock().unwrap();
+            let before = relay.envelopes.len();
+            relay.envelopes.retain(|e| !(e.to == to && set.contains(e.id.as_str())));
+            if relay.envelopes.len() != before {
+                relay.save(&shared.paths.root.join("mailbox_relay.json"));
+            }
         }
         _ => {}
     }
 }
 
-/// 读取并解密本节点收件箱全部信封。
+/// 读取并解密本节点收件箱全部信封（只读，不清空）。
 pub fn decrypt_inbox(shared: &Shared) -> Vec<(String, String)> {
     let seed = shared.identity.secret.to_bytes();
     let id = shared.node_id();
@@ -320,4 +403,58 @@ pub fn decrypt_inbox(shared: &Shared) -> Vec<(String, String)> {
         .iter()
         .filter_map(|env| open_envelope(&seed, &id, env).ok().map(|p| (env.from.clone(), String::from_utf8_lossy(&p).to_string())))
         .collect()
+}
+
+/// 取出并解密收件箱（最多 limit 封）：成功解密的移出收件箱并排队通知优质节点清理；
+/// 解密失败（被篡改/非本机）也丢弃，避免毒化收件箱。返回 [{id, from, created_ms, text}]。
+pub fn drain_inbox(shared: &Shared, limit: usize) -> Vec<serde_json::Value> {
+    let seed = shared.identity.secret.to_bytes();
+    let id = shared.node_id();
+    let taken: Vec<MailboxEnvelope> = {
+        let mut inbox = shared.mailbox_inbox.lock().unwrap();
+        let mut take = Vec::new();
+        let mut rest = Vec::new();
+        for env in inbox.envelopes.drain(..) {
+            if env.to == id && take.len() < limit { take.push(env); } else { rest.push(env); }
+        }
+        inbox.envelopes = rest;
+        if !take.is_empty() {
+            inbox.save(&shared.paths.root.join("mailbox_inbox.json"));
+        }
+        take
+    };
+    let mut out = Vec::new();
+    let mut acked: Vec<serde_json::Value> = Vec::new();
+    for env in taken {
+        match open_envelope(&seed, &id, &env) {
+            Ok(p) => {
+                let text = String::from_utf8_lossy(&p).to_string();
+                acked.push(serde_json::json!({"t": "mbox_del", "to": id, "ids": [env.id]}));
+                out.push(serde_json::json!({
+                    "id": env.id,
+                    "from": env.from,
+                    "created_ms": env.created_ms,
+                    "text": text,
+                }));
+            }
+            Err(e) => {
+                crate::log_line("warn", &format!("[mailbox] 丢弃无法解密的信封 {}：{e}", env.id));
+                acked.push(serde_json::json!({"t": "mbox_del", "to": id, "ids": [env.id]}));
+            }
+        }
+    }
+    if !acked.is_empty() {
+        shared.mailbox_del.lock().unwrap().extend(acked);
+    }
+    out
+}
+
+/// 信箱统计：发件箱待确认、收件箱未读、优质节点中继缓存。
+pub fn stats(shared: &Shared) -> serde_json::Value {
+    serde_json::json!({
+        "outgoing_pending": shared.mailbox_outgoing.lock().unwrap().len(),
+        "inbox_unread": shared.mailbox_inbox.lock().unwrap().envelopes.len(),
+        "relay_cached": shared.mailbox_relay.lock().unwrap().envelopes.len(),
+        "outbox_ttl_ms": OUTBOX_TTL_MS,
+    })
 }

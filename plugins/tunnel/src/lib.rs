@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use stardust_sdk::{eff_blob_add, eff_gossip_join, eff_gossip_send, eff_notify, Ctx, Host, Plugin};
 use std::collections::BTreeMap;
+mod quick;
 
 pub const TOPIC_DOMAIN: &str = "stardust.tunnel.services.v1";
 const ANNOUNCE_INTERVAL_TICKS: u64 = 10;
@@ -449,6 +450,47 @@ impl Plugin for TunnelPlugin {
             "open" => self.cmd_open(args, cx, false),
             "resolve" => self.cmd_resolve(args),
             "browse" => self.cmd_open(args, cx, true),
+            // 快捷转发：-L tcp://127.0.0.1:22 -F rtcp://SERVER:PORT -T token（把本机服务反向发布到远端端口）
+            "quick" => {
+                let spec = quick::parse_quick_args(args)?;
+                quick::start_client(&spec)
+            }
+            // 一键启动配置文件中的全部转发规则（INI 风格：[common] + 每条规则一节）
+            "run" | "config" => {
+                let mut file: Option<String> = None;
+                let mut i = 0;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "-c" | "--config" => { i += 1; file = args.get(i).cloned(); }
+                        a => return Err(format!("未知参数: {a}（用法: run -c tunnel.ini）")),
+                    }
+                    i += 1;
+                }
+                let path = file.ok_or("用法: tunnel run -c tunnel.ini")?;
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("读取配置 {path} 失败: {e}"))?;
+                let specs = quick::parse_ini_config(&text)?;
+                let mut res = json!({"started": []});
+                let mut started = Vec::new();
+                for sp in &specs {
+                    match quick::start_client(sp) {
+                        Ok(v) => started.push(v),
+                        Err(e) => { let _ = quick::stop_rules(None); return Err(format!("规则 {} 启动失败: {e}", sp.name)); }
+                    }
+                }
+                res["started"] = json!(started);
+                res["count"] = json!(started.len());
+                Ok(res)
+            }
+            // 内置转发服务器：serve --listen 0.0.0.0:7000 --token <共享密钥> [--allow-ports 1024-65535]
+            "serve" => {
+                let (listen, token, allow) = quick::parse_serve_args(args)?;
+                quick::start_server(&listen, &token, allow)
+            }
+            "quick-status" | "forwards" => Ok(quick::list_rules()),
+            "quick-stop" => {
+                let id = args.first().and_then(|a| a.parse::<u32>().ok());
+                Ok(quick::stop_rules(id))
+            }
             "close" => {
                 let req_id = args.first().ok_or("用法: tunnel close <req_id>")?;
                 let resp = self.host.call(json!({"op": "bridge_close", "req_id": req_id}));

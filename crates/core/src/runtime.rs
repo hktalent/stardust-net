@@ -1013,7 +1013,8 @@ pub async fn run_daemon(
         carrier_udp: std::sync::Mutex::new(None),
         mailbox_relay: std::sync::Mutex::new(crate::mailbox::MailboxStore::load(&paths.root.join("mailbox_relay.json"))),
         mailbox_inbox: std::sync::Mutex::new(crate::mailbox::MailboxStore::load(&paths.root.join("mailbox_inbox.json"))),
-        mailbox_outgoing: std::sync::Mutex::new(Vec::new()),
+        mailbox_outgoing: std::sync::Mutex::new(crate::mailbox::load_outgoing(&paths.root.join("mailbox_outgoing.json"))),
+        mailbox_del: std::sync::Mutex::new(Vec::new()),
         hub: std::sync::OnceLock::new(),
         msgstore: crate::msgstore::MsgStore::open(paths.root.join("msgstore")),
         devsync: std::sync::Mutex::new(crate::devsync::DevSyncState::default()),
@@ -1124,7 +1125,7 @@ pub async fn run_daemon(
     if let Err(e) = hub.join("", &release_topic).await {
         crate::log_line("warn", &format!("加入子程序发布主题失败: {e}"));
     }
-    if let Err(e) = hub.join("", crate::mailbox::MAILBOX_TOPIC).await {
+    if let Err(e) = hub.join("", &crate::mailbox::mailbox_topic()).await {
         crate::log_line("warn", &format!("加入加密信箱 Gossip 主题失败: {e}"));
     }
     // 消息库：加载已落盘的频道消息；多端同步：恢复同步组主题订阅
@@ -1160,7 +1161,7 @@ pub async fn run_daemon(
                             }
                             continue;
                         }
-                        if topic == crate::mailbox::MAILBOX_TOPIC {
+                        if topic == crate::mailbox::mailbox_topic() {
                             crate::mailbox::handle_gossip(&shared, &hub, &from, &body).await;
                             continue;
                         }

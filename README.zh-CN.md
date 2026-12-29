@@ -248,6 +248,19 @@ stardust tunnel unexpose xnxbbhsf.482913
 - 远程桌面（二期小服务）：规划集成 [dchapyshev/aspia](https://github.com/dchapyshev/aspia) 的 RDP/VNC 能力，一期已支持 `--kind rdp` 的 3389 端口转发。
 - `txxx://` 协议：命令行入口 `stardust tunnel open txxx://...` / `stardust tunnel browse txxx://...`；操作系统级协议注册（浏览器点击 `txxx://` 链接唤起）见 `scripts/register-txxx-macos.sh`（示例脚本，按需修改）。
 
+#### 简易配置（v17）：`-L` / `-F` 与 INI 文件
+
+```bash
+# 一行命令：把本机 22 端口反向发布到转发服务 SERVER_IP:8080 的 2222 端口
+stardust tunnel quick -L "tcp://127.0.0.1:22" -F "rtcp://SERVER_IP:8080" --remote-port 2222 --token '<令牌>'
+stardust tunnel serve --listen 0.0.0.0:8080 --token '<令牌>' --allow-ports 2000-9000   # 内置转发服务端
+stardust tunnel config -c ./tunnel.ini    # 校验 INI 配置（[common] server_addr/server_port/token + 每规则 type/local_ip/local_port/remote_port）
+stardust tunnel run -c ./tunnel.ini       # 按 INI 启动全部规则，任一失败自动回滚
+stardust tunnel quick-status              # 查看/停止活动转发：quick-stop [id]
+```
+
+详见 `docs/RELIABLE_SYNC_TUNNEL_v17.zh-CN.md`。
+
 ### 3. `sync` —— 工作成果同步（带版本历史与一键回滚）
 
 ```bash
@@ -285,6 +298,8 @@ stardust sync discover work on / stardust sync relay work on / stardust sync dis
 - 本地删除生成墓碑并同步到对端；两端同时改同一文件时，本地副本另存为 `<文件名>.conflict-<时间戳>`，冲突文件继续参与同步。
 - 忽略规则：内置跳过 `.git`、`node_modules`、`__pycache__`、`.DS_Store`、`*.tmp`、`*.swp`、`~$*` 等；`--ignore '*.log,cache/'` 追加规则。
 - 路径安全：拒绝绝对路径、`..`、盘符、反斜杠与控制字符，落盘路径必须位于同步目录内。
+
+- v17 同步增强：原生实时事件监听（macOS FSEvents / Linux inotify / Windows ReadDirectoryChangesW，200ms 防抖）；内容定义分块 CDC（64KB–512KB，平均 256KB），改写中段只重传受影响块；保留权限位 / 修改时间 / 属主 uid:gid / xattr（Linux 含 ACL）/ 符号链接；下载/冲突改名期间不误发墓碑。压测：`python3 bench/bench_sync_10k.py --files 10000 --md docs/BENCH_SYNC_STRESS.md`。
 
 ### 4. `dedup` —— 重复文件 / 空文件 / 临时文件清理
 

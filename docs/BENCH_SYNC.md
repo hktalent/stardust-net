@@ -9,3 +9,7 @@
 | 首轮同步 300 个小文件（159.8 KB） | 2.86 s | 105.0 文件/秒 · 55.9 KB/s | OK |
 | 8MB 随机文件改动 1 个 256KB 块（块级增量） | 49.05 s | 重传 256 KB（理论上限 256KB） | OK |
 | 2031.2 KB 重复文本（LZ4 自动压缩） | 0.28 s | 7309.9 KB/s 原始吞吐 | OK |
+
+## v17 压力与语义验证
+
+见 `docs/BENCH_SYNC_STRESS.md`（万级文件同步、CDC 增量、软链/权限/mtime/属主/xattr 实测）与 `docs/BENCH_SOCIAL_STRESS.md`（群聊压测、离线信箱 SLA）。
