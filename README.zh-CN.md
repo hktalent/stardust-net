@@ -305,6 +305,7 @@ stardust sync discover work on / stardust sync relay work on / stardust sync dis
 - v20 高匿加固：洋葱逐跳/端到端信封统一固定分桶填充（512 B / 2 KB / 8 KB / 32 KB / 128 KB / 512 KB），报文长度不再泄露；E2E 信封每次发送只生成一次，重试幂等，接收端 10 分钟重放/幂等缓存命中时直接重发加密回复；中继并发上限 64 路、每跳随机抖动 0–120 ms；匿名频道消息改为经洋葱电路逐一投递在线成员（来源固定 `anonymous`，不发签名 gossip、不回签名 ACK、不进 outbox 重试，无在线成员时拒绝发送而非降级广播）。详见 `docs/ANONYMITY_HARDENING_v20.zh-CN.md`。
 - v21 每电路临时传输身份：每次洋葱电路尝试绑定一个全新临时 iroh 端点（随机 Ed25519 密钥、不发布地址、电路结束即关闭），第一跳中继在传输层再也看不到发起者真实节点 ID；`anon_status.relay_peers` 可观测中继所见调用方。详见 `docs/ANONYMITY_EPHEMERAL_ID_v21.zh-CN.md`。
 - v22 抗女巫选路：中继选择加入网络桶多样性硬约束（公网 IPv4 /16、公网 IPv6 /48、私网按主机:端口、回环按端口，NAT 后按公网出口聚合，同一桶最多占 1 跳）+ 本地中继信誉加权（Efraimidis–Spirakis 加权无放回抽样，新注册假身份权重最低），`anon_status` 新增 `sybil_guard` 风险报告。详见 `docs/SYBIL_RESISTANCE_v22.zh-CN.md`。
+- Demo 自动更新：`scripts/demo-autoupdate.sh`（由 `scripts/demo-autoupdate-install.sh` 安装 launchd 守护）轮询 GitHub `main`，自动重建镜像、刷新静态插件分发、重建 compose 容器并健康检查，失败自动回滚。详见 `docs/DEMO_AUTOUPDATE.zh-CN.md`。
 
 ### 4. `dedup` —— 重复文件 / 空文件 / 临时文件清理
 

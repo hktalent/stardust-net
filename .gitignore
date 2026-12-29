@@ -4,3 +4,5 @@
 *.log
 deploy/demo/site/stardust
 dist
+
+deploy/demo/.autoupdate/
