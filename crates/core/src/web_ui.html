@@ -45,6 +45,14 @@ nav{display:flex;flex-direction:column;gap:2px;flex:1;overflow:auto}
 .main{display:flex;flex-direction:column;min-width:0;overflow:hidden}
 .topbar{height:58px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;padding:0 22px;background:rgba(11,14,23,.7);backdrop-filter:blur(8px);flex:none}
 .topbar h1{font-size:16px;margin:0;font-weight:600;flex:1;letter-spacing:.3px}
+/* 顶栏自动刷新倒计时时钟（与聊天区自动刷新图标一致） */
+.topbar .head-ico{display:inline-flex;align-items:center;justify-content:center;height:28px;min-width:28px;padding:0 4px;border:1px solid transparent;border-radius:8px;color:var(--muted);font-size:14px;line-height:1;flex:none;user-select:none;cursor:default}
+.topbar .head-ico:hover{border-color:rgba(124,108,255,.45);background:rgba(124,108,255,.14)}
+.topbar .auto-refresh{position:relative;width:32px;padding:0}
+.topbar .auto-refresh .ar-ring{width:24px;height:24px;transform:rotate(-90deg);display:block}
+.topbar .auto-refresh .ar-track{fill:none;stroke:rgba(255,255,255,.14);stroke-width:2.4}
+.topbar .auto-refresh .ar-prog{fill:none;stroke:var(--cyan,#5ad1e6);stroke-width:2.4;stroke-linecap:round;stroke-dasharray:56.55;stroke-dashoffset:0;transition:stroke-dashoffset .25s linear}
+.topbar .auto-refresh .ar-num{position:absolute;inset:0;display:grid;place-items:center;font-size:9px;font-variant-numeric:tabular-nums;color:var(--cyan,#5ad1e6);pointer-events:none}
 .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:var(--panel);border:1px solid var(--line);font-size:12px;color:var(--muted);white-space:nowrap}
 .chip b{color:var(--text);font-weight:600}
 .chip.ok b{color:var(--green)}
@@ -205,7 +213,14 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       <span class="chip" id="chip-relay"></span>
       <span class="chip" id="chip-plugins"></span>
       <button class="sm ghost" id="lang-btn" onclick="toggleLang()" title="Switch language">EN</button>
-      <button class="sm ghost" onclick="refreshAll()" id="btn-refresh">刷新</button>
+      <!-- 自动刷新倒计时时钟：环形进度 + 剩余秒数，悬停显示说明，无需手工刷新 -->
+      <span class="head-ico auto-refresh" id="auto-refresh-top" data-i-title="top.autoRefreshTip" title="自动刷新中：每 5 秒自动同步状态，无需手动刷新">
+        <svg class="ar-ring" viewBox="0 0 24 24" aria-hidden="true">
+          <circle class="ar-track" cx="12" cy="12" r="9"></circle>
+          <circle class="ar-prog" id="ar-prog-top" cx="12" cy="12" r="9"></circle>
+        </svg>
+        <span class="ar-num" id="ar-num-top">5</span>
+      </span>
     </header>
 
     <div class="content">
@@ -465,6 +480,7 @@ const I18N = {
   "top.pluginsTip": "已加载子模块：{list}。可在左侧「应用」菜单启用或停用。",
   "top.none": "无",
   "btn.refresh": "刷新",
+  "top.autoRefreshTip": "自动刷新中：每 5 秒自动同步状态与设备列表，无需手动刷新",
   "btn.copy": "复制",
   "dash.ticketHiddenHint": "邀请链接默认隐藏；启用并注册了复制扩展的应用后会在此显示图标与使用说明。",
   "dash.nodeId": "设备号",
@@ -734,6 +750,7 @@ const I18N = {
   "top.pluginsTip": "Loaded sub-modules: {list}. Enable or disable them in the APPS menu on the left.",
   "top.none": "none",
   "btn.refresh": "Refresh",
+  "top.autoRefreshTip": "Auto-refreshing: status and devices sync every 5 seconds — no manual refresh needed",
   "btn.copy": "Copy",
   "dash.ticketHiddenHint": "Invite link is hidden by default; copy icons and tooltips appear here when a app registers field extensions.",
   "dash.nodeId": "ID",
@@ -1014,7 +1031,7 @@ function applyI18n(){
   document.querySelectorAll('[data-i-title]').forEach(el => { el.title = t(el.getAttribute('data-i-title')); });
   const lb = $('lang-btn'); if (lb) { lb.textContent = state.lang === 'zh' ? 'EN' : '中文'; lb.title = t('lang.switch'); }
   $('page-title').textContent = viewTitle(state.view);
-  $('btn-refresh').textContent = t('btn.refresh');
+  /* 顶栏刷新已改为自动刷新倒计时图标，文案由 data-i-title 统一设置 */
   $('btn-add-peer').textContent = t('dash.addPeer');
   const tr = $('tr-reason'); if (tr && (tr.value === '人工调整' || tr.value === 'Manual adjustment' || !tr.value)) tr.value = t('reason.default');
   if (!state.status) $('side-state').textContent = t('side.checking');
@@ -1719,6 +1736,19 @@ async function devRemove(id){
   catch(e){ toast(t('dev.failed')+': '+e.message,'err'); }
 }
 window.devPairStart=devPairStart; window.devJoin=devJoin; window.devSyncNow=devSyncNow; window.devUnlink=devUnlink; window.devRemove=devRemove;
+/* ---- 顶栏自动刷新倒计时时钟：每 5 秒自动同步状态 / 设备 / 插件界面 ---- */
+const TOP_REFRESH_MS = 5000;
+let __topNextRefresh = Date.now() + TOP_REFRESH_MS;
+function updateTopCountdown(){
+  const num = $('ar-num-top'), prog = $('ar-prog-top'), wrap = $('auto-refresh-top');
+  if(!num && !prog) return;
+  const left = Math.max(0, __topNextRefresh - Date.now());
+  if(num) num.textContent = String(Math.max(0, Math.ceil(left / 1000)));
+  if(prog) prog.style.strokeDashoffset = String(56.55 * (1 - Math.min(1, left / TOP_REFRESH_MS)));
+  if(wrap){ const secs = Math.max(0, Math.ceil(left / 1000)); const base = t('top.autoRefreshTip'); wrap.title = secs > 0 ? `${base} · ${secs}s` : base; }
+}
+setInterval(updateTopCountdown, 250);
+
 async function refreshAll(){
   try{
     await refreshStatus(); await refreshPlugins(); await refreshPluginUi();
@@ -1743,8 +1773,17 @@ window.refreshAll = refreshAll;
     return;
   }
   await refreshAll().catch(e => toast(e.message,'err'));
-  setInterval(() => { if(!document.hidden) refreshStatus().catch(()=>{}); }, 5000);
-  setInterval(() => { if(!document.hidden && state.view==='dash') refreshDevices().catch(()=>{}); }, 4000);
+  updateTopCountdown();
+  // 顶栏倒计时时钟：每 5 秒自动同步状态、设备列表（仪表盘）与插件界面，无需手工刷新
+  setInterval(() => {
+    __topNextRefresh = Date.now() + TOP_REFRESH_MS;
+    updateTopCountdown();
+    if(!document.hidden){
+      refreshStatus().catch(()=>{});
+      refreshPluginUi().catch(()=>{});
+      if(state.view==='dash') refreshDevices().catch(()=>{});
+    }
+  }, TOP_REFRESH_MS);
   // 定时与后台服务的 ui_list 对账：应用在 CLI/别处被启用或停用时，界面同样自动出现/消失
   setInterval(() => { if(!document.hidden) refreshPluginUi().catch(()=>{}); }, 3000);
 })();
