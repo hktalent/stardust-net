@@ -191,6 +191,7 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
     </div>
     <nav id="nav">
       <div class="nav-item active" data-view="dash"><div class="ic">◈</div><span data-i="nav.dash">仪表盘</span></div>
+      <div class="nav-item" data-view="roles"><div class="ic">🧭</div><span data-i="nav.roles">岗位场景</span></div>
       <div class="nav-sep" data-i="nav.sec.modules">应用</div>
       <div id="plugin-nav" style="display:contents"></div>
       <div class="nav-sep" data-i="nav.sec.core">主程序</div>
@@ -294,6 +295,14 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
 
       <!-- ============ Plugin views (injected by loaded submodules) ============ -->
       <div id="plugin-views"></div>
+
+      <!-- ============ Role playbooks ============ -->
+      <section class="view" id="view-roles">
+        <div class="card" style="margin-bottom:16px">
+          <h3><span data-i="roles.title">按岗位开始</span> <span class="sub" data-i="roles.sub">选择最接近你工作的场景，一键启用所需应用；之后可随时在仪表盘增删应用</span></h3>
+          <div class="grid g2" id="roles-list"><div class="empty" data-i="roles.loading">加载中…</div></div>
+        </div>
+      </section>
 
       <!-- ============ Policy ============ -->
       <section class="view" id="view-policy">
@@ -458,6 +467,17 @@ const I18N = {
   "brand.name": "星尘之网",
   "brand.sub": "Stardust Net · 去中心化 P2P",
   "nav.dash": "仪表盘",
+  "nav.roles": "岗位场景",
+  "roles.title": "按岗位开始",
+  "roles.sub": "选择最接近你工作的场景，一键启用所需应用；之后可随时在仪表盘增删应用",
+  "roles.loading": "加载中…",
+  "roles.enable": "一键启用",
+  "roles.enabled": "已就绪",
+  "roles.enabling": "启用中…",
+  "roles.first": "第一步",
+  "roles.why": "为什么离不开",
+  "roles.done": "所需应用已全部启用，可在左侧菜单直接使用",
+  "roles.partial": "部分应用未启用：{e}",
   "nav.sec.modules": "应用",
   "nav.social": "加密聊天",
   "nav.tunnel": "本地服务转发",
@@ -728,6 +748,17 @@ const I18N = {
   "brand.name": "Stardust Net",
   "brand.sub": "Decentralized P2P network",
   "nav.dash": "Dashboard",
+  "nav.roles": "Role Playbooks",
+  "roles.title": "Start by role",
+  "roles.sub": "Pick the scenario closest to your work and enable the needed apps in one click; add or remove apps later on the Dashboard",
+  "roles.loading": "Loading…",
+  "roles.enable": "Enable all",
+  "roles.enabled": "Ready",
+  "roles.enabling": "Enabling…",
+  "roles.first": "First step",
+  "roles.why": "Why it sticks",
+  "roles.done": "All needed apps are enabled — open them from the sidebar",
+  "roles.partial": "Some apps failed to enable: {e}",
   "nav.sec.modules": "APPS",
   "nav.social": "Encrypted Chat",
   "nav.tunnel": "Service Tunnel",
@@ -1023,6 +1054,50 @@ function viewTitle(v){
   if (m && m.owner && m.owner.title) return m.owner.title[state.lang] || m.owner.title.zh || m.owner.title.en || v;
   return t('nav.' + v);
 }
+/* ---------------- 岗位场景：把现有应用打包成非技术用户能直接用的工作台 ---------------- */
+state.roles = state.roles || [];
+state.roleBusy = state.roleBusy || {};
+async function loadRoles(){
+  state.roles = await ipc({cmd:'roles_list'}) || [];
+  renderRoles();
+}
+function roleLoadedSet(){
+  const set = new Set();
+  (state.plugins || []).forEach(p => { if (p.loaded || p.running) set.add(p.name); });
+  return set;
+}
+function renderRoles(){
+  const box = $('roles-list'); if (!box) return;
+  const loaded = roleLoadedSet();
+  const L = state.lang === 'en' ? 'en' : 'zh';
+  box.innerHTML = state.roles.map(r => {
+    const ps = r.plugins || [];
+    const ready = ps.every(p => loaded.has(p));
+    const busy = !!state.roleBusy[r.id];
+    const chips = ps.map(p => `<span class="chip">${loaded.has(p) ? '✓ ' : ''}${esc(p)}</span>`).join(' ');
+    return `<div class="card" style="margin:0">
+      <h3 style="margin-bottom:6px">${esc(r.icon || '')} ${esc(r.name[L] || r.name.zh)}</h3>
+      <div class="hint" style="margin-bottom:8px;line-height:1.7">${esc(r.desc[L] || r.desc.zh)}</div>
+      <div class="row" style="margin-bottom:8px;gap:6px;flex-wrap:wrap">${chips}</div>
+      <div class="hint" style="margin-bottom:6px"><b>${esc(t('roles.first'))}：</b>${esc(r.first[L] || r.first.zh)}</div>
+      <div class="hint" style="margin-bottom:10px"><b>${esc(t('roles.why'))}：</b>${esc(r.why[L] || r.why.zh)}</div>
+      <button class="${ready ? 'sm' : 'primary'}" ${ready || busy ? 'disabled' : ''} onclick="enableRole('${esc(r.id)}')">${esc(busy ? t('roles.enabling') : (ready ? t('roles.enabled') : t('roles.enable')))}</button>
+    </div>`;
+  }).join('');
+}
+window.enableRole = async (id) => {
+  const r = state.roles.find(x => x.id === id); if (!r) return;
+  state.roleBusy[id] = true; renderRoles();
+  const errs = [];
+  try{
+    for (const p of (r.plugins || [])) {
+      try { await ipc({cmd:'plugin_load', name:p}); } catch(e) { errs.push(p + ': ' + (e.message || e)); }
+    }
+    await refreshStatus(); await refreshPlugins();
+    toast(errs.length ? t('roles.partial',{e: errs.join('; ')}) : t('roles.done'), errs.length ? 'err' : 'ok');
+  } finally { state.roleBusy[id] = false; renderRoles(); }
+};
+
 function applyI18n(){
   document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
   document.title = t('doc.title');
@@ -1192,7 +1267,7 @@ document.addEventListener('scroll', hideCtxMenu, true);
 document.addEventListener('keydown', e => { if(e.key === 'Escape') hideCtxMenu(); });
 
 /* ---------------- 导航（核心 + 应用动态注入） ---------------- */
-const CORE_VIEWS = ['dash','policy','config','net'];
+const CORE_VIEWS = ['dash','roles','policy','config','net'];
 $('nav').addEventListener('click', e => { const it = e.target.closest('.nav-item'); if (it && it.dataset.view) { nav(it.dataset.view); if (window.innerWidth <= 860) toggleNav(false); } });
 /* 移动端侧边抽屉：手机窄屏下侧边栏收起为抽屉，点 ☰ 展开，选完菜单/点遮罩自动收起 */
 function toggleNav(force){
@@ -1220,6 +1295,7 @@ function nav(v){
 async function loadView(v){
   try{
     if(v==='dash'){ await refreshStatus(); await refreshPlugins(); await loadPeers(); }
+    else if(v==='roles') await loadRoles();
     else if(v==='policy') await loadPolicy();
     else if(v==='config') await loadConfig();
     else if(v==='net') await loadNet();

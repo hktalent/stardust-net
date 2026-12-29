@@ -34,6 +34,7 @@ pub mod plugins;
 pub mod plugin_update;
 pub mod quality;
 pub mod policy;
+pub mod roles;
 pub mod runtime;
 pub mod transport;
 pub mod state;

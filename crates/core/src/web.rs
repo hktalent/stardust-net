@@ -184,6 +184,7 @@ const ADMIN_RPC_CMDS: &[&str] = &[
     "device_sync_now",
     "msg_clear",
     "msg_append",
+    "roles_list",
     "plugin_load",
     "plugin_unload",
     "plugin_check_update",

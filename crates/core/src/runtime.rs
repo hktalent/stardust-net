@@ -311,6 +311,8 @@ impl RuntimeHandle {
                 json!({"ok": true, "output": crate::audit::list(&self.shared.paths.root, limit, prefix)})
             }
             "audit_stats" => json!({"ok": true, "output": crate::audit::stats(&self.shared.paths.root)}),
+            // ---- 岗位场景模板（只读，供控制台一键启用相关应用） ----
+            "roles_list" => json!({"ok": true, "output": crate::roles::catalog()}),
             // ---- 消息库 ----
             "msg_stats" => json!({"ok": true, "output": self.shared.msgstore.stats()}),
             "msg_channels" => json!({"ok": true, "output": self.shared.msgstore.channels()}),
