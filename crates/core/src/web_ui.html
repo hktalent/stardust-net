@@ -58,6 +58,7 @@ nav{display:flex;flex-direction:column;gap:2px;flex:1;overflow:auto}
 .g3{grid-template-columns:repeat(3,minmax(0,1fr))}
 .g4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .card{background:linear-gradient(180deg,var(--panel) 0%,#111624 100%);border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:var(--shadow);min-width:0}
+.card[hidden]{display:none!important}
 .card h3{margin:0 0 12px;font-size:13px;font-weight:600;color:#cfd7ea;letter-spacing:.4px;display:flex;align-items:center;gap:8px}
 .card h3 .sub{font-weight:400;color:var(--dim);font-size:12px}
 .metric .k{font-size:12px;color:var(--muted)}
@@ -211,10 +212,10 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       <!-- ============ Dashboard ============ -->
       <section class="view active" id="view-dash">
         <div class="grid g4" style="margin-bottom:16px">
-          <div class="card metric"><div class="k" data-i="dash.nodeId">设备号</div><div class="field-actions" data-field="node_id" id="m-node"></div></div>
-          <div class="card metric"><div class="k" data-i="dash.peersMetric">在线联系人 / 已知</div><div class="v" id="m-peers">–</div></div>
-          <div class="card metric"><div class="k" data-i="dash.loaded">已启用应用</div><div class="v" id="m-plugins">–</div></div>
-          <div class="card metric"><div class="k" data-i="dash.streams">转发监听 / 应用流</div><div class="v" id="m-streams">–</div></div>
+          <div class="card metric" id="card-node" hidden><div class="k" aria-hidden="true">🪪</div><div class="field-actions" data-field="node_id" id="m-node"></div></div>
+          <div class="card metric" id="card-peers" title=""><div class="k" aria-hidden="true">👥</div><div class="v" id="m-peers">–</div></div>
+          <div class="card metric" id="card-plugins" title=""><div class="k" aria-hidden="true">🧩</div><div class="v" id="m-plugins">–</div></div>
+          <div class="card metric" id="card-streams" title=""><div class="k" aria-hidden="true">🔀</div><div class="v" id="m-streams">–</div></div>
         </div>
 
         <div class="card" style="margin-bottom:16px">
@@ -454,18 +455,26 @@ const I18N = {
   "side.running": "后台服务：运行中",
   "side.stopped": "后台服务：未运行",
   "top.peers": "在线联系人",
+  "top.peersTip": "在线节点（联系人）/ 已知：当前在线 {online} 个，已知 {total} 个。添加联系人后经发现主题互认。",
   "top.relay": "网络模式",
   "relay.on": "公共 relay",
   "relay.off": "仅直连",
+  "top.relayTipOn": "网络模式：公共 relay（经公共中继与地址发现建立连接，适合跨网络/跨城市）",
+  "top.relayTipOff": "网络模式：仅直连（不使用公共中继；需要完整邀请链接或局域网可达）",
   "top.plugins": "已启用应用",
+  "top.pluginsTip": "已启用的应用（子模块）：{list}。可在左侧「应用」菜单启用或停用。",
   "top.none": "无",
   "btn.refresh": "刷新",
   "btn.copy": "复制",
   "dash.ticketHiddenHint": "邀请链接默认隐藏；启用并注册了复制扩展的应用后会在此显示图标与使用说明。",
   "dash.nodeId": "设备号",
+  "dash.nodeIdTip": "设备号（本机节点 ID）：仅当已启用的应用注册了复制/使用说明扩展时显示，普通使用无需关心",
   "dash.peersMetric": "在线联系人 / 已知",
+  "dash.peersTip": "在线联系人（在线节点）/ 已知联系人：{online} / {total}",
   "dash.loaded": "已启用应用",
+  "dash.loadedTip": "已启用的应用（子模块）：{n} 个（{list}）",
   "dash.streams": "转发监听 / 应用流",
+  "dash.streamsTip": "转发监听 / 应用流：{b} 个本地监听端口，{o} 条活跃应用连接",
   "dash.ticket": "邀请链接",
   "dash.ticketSub": "把这串邀请链接发给对方，或让对方在「添加联系人」中粘贴",
   "dash.ticketHelp1": "这是什么：本机在当前网络中的「联系地址」，形如 endpoint…（包含设备号 与可直连/打洞地址）。联系人之间靠它建立首次连接。",
@@ -715,18 +724,26 @@ const I18N = {
   "side.running": "Background service: running",
   "side.stopped": "Background service: not running",
   "top.peers": "Online contacts",
+  "top.peersTip": "Online nodes (contacts) / known: {online} online, {total} known. Contacts meet through the discovery topic.",
   "top.relay": "Network",
   "relay.on": "Public relay",
   "relay.off": "Direct only",
+  "top.relayTipOn": "Network mode: public relay (connect through the public relay and address discovery; works across networks/cities)",
+  "top.relayTipOff": "Network mode: direct only (no public relay; a full invite link or a reachable LAN is required)",
   "top.plugins": "Enabled apps",
+  "top.pluginsTip": "Enabled apps (sub-modules): {list}. Enable or disable them in the APPS menu on the left.",
   "top.none": "none",
   "btn.refresh": "Refresh",
   "btn.copy": "Copy",
   "dash.ticketHiddenHint": "Invite link is hidden by default; copy icons and tooltips appear here when a app registers field extensions.",
   "dash.nodeId": "Device ID",
+  "dash.nodeIdTip": "Device ID (this node's ID): shown only when an enabled app registers a copy/help extension; ordinary use does not require it",
   "dash.peersMetric": "Online / known contacts",
+  "dash.peersTip": "Online contacts (online nodes) / known contacts: {online} / {total}",
   "dash.loaded": "Enabled apps",
+  "dash.loadedTip": "Enabled apps (sub-modules): {n} ({list})",
   "dash.streams": "Bridges / open streams",
+  "dash.streamsTip": "Forwarding listeners / app streams: {b} local listening ports, {o} open app connections",
   "dash.ticket": "Invite link",
   "dash.ticketSub": "Share this invite link with a contact, or paste theirs under “Add contact”",
   "dash.ticketHelp1": "What it is: this device's reachable address in the network, like endpoint… (device ID plus direct/relay addresses). Contacts use it to establish the first connection.",
@@ -1079,11 +1096,19 @@ function fieldActionsHtml(field, value){
     return `<button type="button" class="field-action" data-field="${esc(field)}" data-fi="${i}" data-fv="${encodeURIComponent(value == null ? '' : String(value))}" title="${esc(tip)}" aria-label="${esc(d.label || d.hint || '')}">${esc(d.icon || '⧉')}${d.label ? `<span>${esc(d.label)}</span>` : ''}</button>`;
   }).join('');
 }
+function hasFieldActions(field){ return FIELD_ACTION_PROVIDERS.some(p => p.field === field); }
+/* 设备号卡片：只有已启用的应用为 node_id 注册了复制/使用说明扩展时才显示；否则完全隐藏（普通用户无需关心） */
+function syncNodeCardVisibility(){
+  const card = $('card-node');
+  if (card) card.hidden = !hasFieldActions('node_id');
+  if (card) { card.title = t('dash.nodeIdTip'); card.setAttribute('aria-label', card.title); }
+}
 function renderFieldActions(){
   document.querySelectorAll('.field-actions[data-field]').forEach(box => {
     const field = box.dataset.field;
     box.innerHTML = fieldActionsHtml(field, fieldValue(field));
   });
+  syncNodeCardVisibility();
 }
 document.addEventListener('click', async ev => {
   const btn = ev.target && ev.target.closest ? ev.target.closest('.field-action[data-field]') : null;
@@ -1283,16 +1308,33 @@ async function refreshPluginUi(){
 /* ---------------- 顶栏 / 仪表盘 ---------------- */
 function renderTop(){
   const s = state.status; if(!s) return;
-  $('chip-peers').innerHTML = `${t('top.peers')} <b>${s.peers_online}/${s.peers_total}</b>`;
-  $('chip-relay').innerHTML = `${t('top.relay')} <b>${s.use_relay ? t('relay.on') : t('relay.off')}</b>`;
   const names = (s.plugins||[]).map(p=>p.name);
-  $('chip-plugins').innerHTML = `${t('top.plugins')} <b>${names.length ? names.join(', ') : t('top.none')}</b>`;
+  // 顶栏状态：只显示「有意义图标 + 关键数值/状态」，完整含义放到鼠标悬停 title 里
+  const cp = $('chip-peers');
+  cp.innerHTML = `<span aria-hidden="true">👥</span><b>${s.peers_online}/${s.peers_total}</b>`;
+  cp.title = t('top.peersTip', { online: s.peers_online, total: s.peers_total });
+  cp.setAttribute('aria-label', cp.title);
+  const cr = $('chip-relay');
+  cr.innerHTML = `<span aria-hidden="true">🌐</span><b>${s.use_relay ? t('relay.on') : t('relay.off')}</b>`;
+  cr.title = s.use_relay ? t('top.relayTipOn') : t('top.relayTipOff');
+  cr.setAttribute('aria-label', cr.title);
+  const cg = $('chip-plugins');
+  cg.innerHTML = `<span aria-hidden="true">🧩</span><b>${names.length}</b>`;
+  cg.title = t('top.pluginsTip', { list: names.length ? names.join(', ') : t('top.none') });
+  cg.setAttribute('aria-label', cg.title);
   $('side-state').textContent = t('side.running');
   $('side-dot').classList.remove('off');
   $('side-node').textContent = state.lang==='zh' ? '设备已就绪' : 'node ready';
+  // 仪表盘指标卡：只显示图标 + 数字，鼠标悬停说明含义
   $('m-peers').textContent = `${s.peers_online} / ${s.peers_total}`;
-  $('m-plugins').textContent = state.lang==='zh' ? `${names.length} 个` : String(names.length);
+  $('m-plugins').textContent = String(names.length);
   $('m-streams').textContent = `${s.bridges} / ${s.open_streams}`;
+  const pcard = $('card-peers');
+  if (pcard) { pcard.title = t('dash.peersTip', { online: s.peers_online, total: s.peers_total }); pcard.setAttribute('aria-label', pcard.title); }
+  const lcard = $('card-plugins');
+  if (lcard) { lcard.title = t('dash.loadedTip', { n: names.length, list: names.length ? names.join(', ') : t('top.none') }); lcard.setAttribute('aria-label', lcard.title); }
+  const scard = $('card-streams');
+  if (scard) { scard.title = t('dash.streamsTip', { b: s.bridges, o: s.open_streams }); scard.setAttribute('aria-label', scard.title); }
   renderFieldActions();
 }
 async function refreshStatus(){
@@ -1542,8 +1584,11 @@ async function loadConfig(){
   $('cfg-enabled').value = (c.enabled_plugins||[]).join(',');
   $('cfg-note').textContent = '';
   const s = state.status || {};
+  const nodeRow = hasFieldActions('node_id')
+    ? `<div class="k">${t('cfg.info.node')}</div><div class="mono" title="${esc(t('dash.nodeIdTip'))}">${esc(short(s.node_id||''))} ${fieldActionsHtml('node_id', s.node_id||'')}</div>`
+    : '';
   $('cfg-info').innerHTML = `
-    <div class="k">${t('cfg.info.node')}</div><div class="mono">${esc(s.node_id||'–')}</div>
+    ${nodeRow}
     <div class="k">${t('cfg.info.dir')}</div><div class="mono">${esc(out.data_dir)}</div>
     <div class="k">${t('cfg.info.file')}</div><div class="mono">${esc(out.config_path)}</div>
     <div class="k">${t('cfg.info.alpn')}</div><div class="mono">${esc(out.alpn)}</div>
