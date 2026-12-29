@@ -25,8 +25,25 @@
 .sd-dialog-x{margin-left:auto;width:30px;height:30px;padding:0;display:grid;place-items:center;background:transparent;border:1px solid var(--line);border-radius:8px;color:var(--muted);font-size:18px;line-height:1;cursor:pointer;flex:none}
 .sd-dialog-x:hover{color:#fff;border-color:rgba(124,108,255,.6);background:rgba(124,108,255,.14)}
 .chat{display:flex;flex-direction:column;min-height:0;padding:0;overflow:hidden;position:relative;flex:1}
-.chat-head{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.chat-head{padding:10px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:6px;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;white-space:nowrap}
+.chat-head::-webkit-scrollbar{display:none}
 .chat-head b{font-size:14px}
+.chat-head .chat-title{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:38%}
+.chat-head #chat-badges{display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden;flex:0 1 auto}
+.chat-head .spacer{flex:1 1 0;min-width:4px}
+.chat-head #chat-members{flex:0 0 auto;max-width:22ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 单行功能区里的图标按钮（自动刷新 / 提示音 / 清空消息） */
+.chat-head .head-ico{display:inline-flex;align-items:center;justify-content:center;gap:2px;height:28px;min-width:28px;padding:0 5px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--muted);cursor:pointer;font-size:14px;line-height:1;flex:none;user-select:none;transition:.15s}
+.chat-head .head-ico:hover,.chat-head .head-ico:focus-visible{color:#fff;border-color:rgba(124,108,255,.5);background:rgba(124,108,255,.16);outline:none}
+.chat-head .head-ico.danger-ico:hover{color:#ff8a8a;border-color:rgba(255,90,90,.55);background:rgba(255,90,90,.14)}
+/* 自动刷新倒计时时钟：环形进度随时间递减，中间显示剩余秒数 */
+.auto-refresh{position:relative;width:32px;padding:0}
+.auto-refresh .ar-ring{width:24px;height:24px;transform:rotate(-90deg);display:block}
+.auto-refresh .ar-track{fill:none;stroke:rgba(255,255,255,.14);stroke-width:2.4}
+.auto-refresh .ar-prog{fill:none;stroke:var(--cyan,#5ad1e6);stroke-width:2.4;stroke-linecap:round;stroke-dasharray:56.55;stroke-dashoffset:0;transition:stroke-dashoffset .25s linear}
+.auto-refresh .ar-num{position:absolute;inset:0;display:grid;place-items:center;font-size:9px;font-variant-numeric:tabular-nums;color:var(--cyan,#5ad1e6);pointer-events:none}
+#snd-btn.snd-off{opacity:.55}
+#snd-btn.snd-off:hover{opacity:1}
 .chat-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 16px;border-bottom:1px solid var(--line);background:rgba(255,255,255,.015);flex:none;font-size:12px}
 .chat-tools input[type=number]{width:76px;padding:4px 8px;font-size:12px}
 /* 自动删除设置：平时仅显示 ⏱ 图标，悬停/键盘聚焦弹出浮层 */

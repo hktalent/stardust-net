@@ -18,15 +18,23 @@
 
           <div class="col chatcol">
             <div class="card chat" id="chat-card" data-ctx="social.chat">
+              <!-- 单行功能区：标题 + 成员 + 图标化操作（自动刷新倒计时 / 自动删除 / 提示音 / 清空消息），始终只占一行 -->
               <div class="chat-head">
-                <b id="chat-title" data-i="social.chat.none">未选择频道</b>
+                <b id="chat-title" class="chat-title" data-i="social.chat.none">未选择频道</b>
                 <span id="chat-badges"></span>
                 <span class="spacer"></span>
                 <span class="sm muted" id="chat-members"></span>
                 <button class="sm ghost" id="chat-roster-btn" onclick="openRoster(state.social.sel)" data-i-title="social.rosterTip" title="成员与审批" hidden>👥<span id="chat-roster-n"></span></button>
-                <button class="sm ghost" onclick="loadMessages()" data-i="social.chat.refresh">刷新消息</button>
-              </div>
-              <div class="chat-tools">
+
+                <!-- 自动刷新倒计时时钟：环形进度 + 秒数，无需手动刷新 -->
+                <span class="head-ico auto-refresh" id="auto-refresh" data-i-title="social.autoRefreshTip" title="自动刷新中：每 4 秒自动同步一次消息，无需手动刷新">
+                  <svg class="ar-ring" viewBox="0 0 24 24" aria-hidden="true">
+                    <circle class="ar-track" cx="12" cy="12" r="9"></circle>
+                    <circle class="ar-prog" id="ar-prog" cx="12" cy="12" r="9"></circle>
+                  </svg>
+                  <span class="ar-num" id="ar-num">4</span>
+                </span>
+
                 <!-- 自动删除：平时只显示一个 ⏱ 图标，鼠标悬停 / 聚焦时弹出设置浮层 -->
                 <div class="ttl-wrap" id="ttl-wrap" tabindex="0">
                   <span class="ttl-icon sm ghost" id="ttl-label" data-i-title="social.ttlTip" title="自动删除">⏱<span id="ttl-badge">60s</span></span>
@@ -39,21 +47,24 @@
                     <div class="hint" data-i="social.ttlTip">每条消息从本机收到时开始倒计时，到期自动从聊天记录中删除；取消勾选即关闭自动删除。</div>
                   </div>
                 </div>
-                <label class="check sm" title="同频道有人在线或收到新消息时播放提示音"><input type="checkbox" id="snd-on" checked onchange="toggleSound()"> <span data-i="social.soundLabel">提示音</span></label>
-                <span class="spacer"></span>
-                <button class="sm danger" onclick="clearMessages()" data-i="social.clearMsgs">清空消息</button>
+
+                <!-- 提示音开关：只显示图标，悬停显示说明 -->
+                <input type="checkbox" id="snd-on" class="hidden" checked onchange="toggleSound()">
+                <button class="head-ico icon-btn" id="snd-btn" type="button" onclick="toggleSoundBtn()" data-i-title="social.soundTip" title="提示音">🔊</button>
+
+                <!-- 清空消息：只显示图标，悬停显示说明 -->
+                <button class="head-ico icon-btn danger-ico" id="clear-msgs-btn" type="button" onclick="clearMessages()" data-i-title="social.clearMsgsTip" title="清空消息">🗑</button>
               </div>
               <div class="msgs" id="msgs"><div class="empty" data-i="social.chat.pick">点击左侧 # 图标创建 / 加入频道，即可开始高匿聊天</div></div>
               <div class="chat-input" id="chat-input">
                 <div id="attach-list" class="attach-list hidden"></div>
                 <div class="row composer">
-                  <button id="btn-attach" class="attach-btn" data-i-title="social.attach" title="添加文件" onclick="$('msg-file-pick').click()">＋</button>
+                  <button id="btn-attach" class="attach-btn" data-i-title="social.attachHint" title="点击 ＋ 选择文件，点 🎤 录语音；也可把文件拖放到聊天框或直接粘贴发送" onclick="$('msg-file-pick').click()">＋</button>
                   <button id="btn-voice" class="attach-btn" data-i-title="social.voice" title="录制语音" onclick="toggleVoice()">🎤</button>
                   <input type="file" id="msg-file-pick" multiple class="hidden" onchange="onPickFiles(this.files); this.value='';">
                   <input type="text" id="msg-text" data-i-ph="social.chat.textPh" placeholder="输入消息，回车发送" style="flex:1;min-width:0" onkeydown="if(event.key==='Enter')sendText()">
                   <button class="primary" onclick="sendText()" data-i="social.send">发送</button>
                 </div>
-                <div class="hint" data-i="social.attachHint">点击 ＋ 选择文件，点 🎤 录语音；也可把文件拖放到聊天框或直接粘贴发送</div>
               </div>
               <div class="drop-hint" data-i="social.dropHint">松开即可添加文件</div>
               <!-- 提示音：同频道有人在线 / 有新消息到达（内嵌 mp3，离线可用） -->

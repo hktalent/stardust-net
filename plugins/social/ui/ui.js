@@ -35,7 +35,11 @@ window.closeAllSdDialogs = () => document.querySelectorAll('.sd-modal').forEach(
 
 /* ---- 提示音：同频道有人在线播放 online.mp3；有新消息到达播放 msg.mp3（audio 元素内嵌在 ui.html） ---- */
 function sdSoundEnabled(){ try{ return localStorage.getItem('sd_social_sound') !== '0'; }catch(e){ return true; } }
-function sdSyncSoundToggle(){ const el = $('snd-on'); if(el) el.checked = sdSoundEnabled(); }
+function sdSyncSoundToggle(){
+  const on = sdSoundEnabled();
+  const el = $('snd-on'); if(el) el.checked = on;
+  const b = $('snd-btn'); if(b){ b.textContent = on ? '🔊' : '🔇'; b.classList.toggle('snd-off', !on); }
+}
 let __sdPendingSound = null;
 function sdPlaySound(kind){
   if(!sdSoundEnabled()) return;
@@ -57,7 +61,31 @@ document.addEventListener('keydown', sdFlushPendingSound, true);
 window.toggleSound = () => {
   try{ localStorage.setItem('sd_social_sound', ($('snd-on') && $('snd-on').checked) ? '1' : '0'); }catch(e){}
   if(sdSoundEnabled()) sdPlaySound('online');   // 打开开关时即试听，同时解锁浏览器音频
+  sdSyncSoundToggle();
 };
+window.toggleSoundBtn = () => {
+  const el = $('snd-on'); if(!el) return;
+  el.checked = !sdSoundEnabled();
+  toggleSound();
+};
+/* ---- 自动刷新倒计时时钟：环形进度 + 秒数，随 4 秒轮询同步走完一圈 ---- */
+const SD_REFRESH_MS = 4000;
+let __sdNextRefresh = Date.now() + SD_REFRESH_MS;
+function sdUpdateRefreshCountdown(){
+  const el = $('ar-num'), prog = $('ar-prog'), wrap = $('auto-refresh');
+  if(!el && !prog) return;
+  const left = Math.max(0, __sdNextRefresh - Date.now());
+  const secs = Math.max(0, Math.ceil(left / 1000));
+  if(el) el.textContent = String(secs);
+  if(prog){
+    const ratio = Math.max(0, Math.min(1, left / SD_REFRESH_MS));
+    prog.style.strokeDashoffset = String(56.55 * (1 - ratio));
+  }
+  if(wrap){
+    const base = t('social.autoRefreshTip');
+    wrap.title = secs > 0 ? `${base} · ${secs}s` : base;
+  }
+}
 function sdOtherOnline(chName){
   const c = (state.social.channels || []).find(x => x.name === chName);
   return c ? (c.members || []).filter(m => !m.self).map(m => m.node_id || m.nickname).sort() : [];
@@ -604,7 +632,12 @@ SD.on({
         const open = document.querySelector('.sd-modal:not([hidden])');
         if (open) { e.preventDefault(); open.hidden = true; }
       });
-      setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'social' || !state.social.sel) return; loadMessages().catch(()=>{}); }, 4000);
+      setInterval(() => {
+        __sdNextRefresh = Date.now() + SD_REFRESH_MS;
+        sdUpdateRefreshCountdown();
+        if (!__sdAlive || document.hidden || state.view !== 'social' || !state.social.sel) return;
+        loadMessages().catch(()=>{});
+      }, SD_REFRESH_MS);
       // 频道列表同样定时对账：另一个浏览器 / 另一个节点新建或同步来的频道自动出现（无需刷新页面）
       setInterval(async () => {
         if (!__sdAlive || document.hidden || state.view !== 'social') return;
@@ -614,7 +647,12 @@ SD.on({
       }, 3000);
       window.addEventListener('focus', () => { if (__sdAlive && state.view === 'social') { loadChannels().then(()=>{ if(state.social.sel) loadMessages(); }).catch(()=>{}); } });
       document.addEventListener('visibilitychange', () => { if (!document.hidden && __sdAlive && state.view === 'social') { loadChannels().then(()=>{ if(state.social.sel) loadMessages(); }).catch(()=>{}); } });
-      setInterval(() => { if (!__sdAlive || document.hidden || state.view !== 'social') return; tickCountdowns(); }, 1000);
+      setInterval(() => {
+        if (!__sdAlive || document.hidden || state.view !== 'social') return;
+        tickCountdowns();
+        sdUpdateRefreshCountdown();
+      }, 1000);
+      sdUpdateRefreshCountdown();
     }
     randomChatDefaults(false);
     await loadSocial();
@@ -625,6 +663,8 @@ SD.on({
     const bs = $('btn-save-profile'); if (bs) bs.textContent = t('social.saveProfile');
     if (!state.social.channels) return;   // 频道数据还没加载时无需重绘（首次加载后 loadSocial 会渲染）
     sdSyncTtlBadge(state.social.ttl || 0);
+    sdSyncSoundToggle();
+    sdUpdateRefreshCountdown();
     renderAttachList(); renderMessages(); renderChatHead(); renderChannels(); renderDiscover();
   },
   event: (topic, P) => {
