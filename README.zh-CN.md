@@ -304,6 +304,7 @@ stardust sync discover work on / stardust sync relay work on / stardust sync dis
 - v19 高匿与并发：核心新增洋葱电路（逐跳 X25519 + 端到端双向密钥，默认 3 跳随机中继，`anon_send` / `anon_inbox` / `anon_status` IPC 与 `anon_send` effect，中继与出口均不可读内容、接收方不可见发送者）；同步块调度升级为类 BitTorrent 多源分片并发（16 块/请求 × 8 组并行 × 8 提供方，定向回包 + 在途去重 + 失败轮换，新增 `piece_swarm` 传输协议条目）。详见 `docs/ANONYMITY_AND_SWARM_v19.zh-CN.md`。
 - v20 高匿加固：洋葱逐跳/端到端信封统一固定分桶填充（512 B / 2 KB / 8 KB / 32 KB / 128 KB / 512 KB），报文长度不再泄露；E2E 信封每次发送只生成一次，重试幂等，接收端 10 分钟重放/幂等缓存命中时直接重发加密回复；中继并发上限 64 路、每跳随机抖动 0–120 ms；匿名频道消息改为经洋葱电路逐一投递在线成员（来源固定 `anonymous`，不发签名 gossip、不回签名 ACK、不进 outbox 重试，无在线成员时拒绝发送而非降级广播）。详见 `docs/ANONYMITY_HARDENING_v20.zh-CN.md`。
 - v21 每电路临时传输身份：每次洋葱电路尝试绑定一个全新临时 iroh 端点（随机 Ed25519 密钥、不发布地址、电路结束即关闭），第一跳中继在传输层再也看不到发起者真实节点 ID；`anon_status.relay_peers` 可观测中继所见调用方。详见 `docs/ANONYMITY_EPHEMERAL_ID_v21.zh-CN.md`。
+- v22 抗女巫选路：中继选择加入网络桶多样性硬约束（公网 IPv4 /16、公网 IPv6 /48、私网按主机:端口、回环按端口，NAT 后按公网出口聚合，同一桶最多占 1 跳）+ 本地中继信誉加权（Efraimidis–Spirakis 加权无放回抽样，新注册假身份权重最低），`anon_status` 新增 `sybil_guard` 风险报告。详见 `docs/SYBIL_RESISTANCE_v22.zh-CN.md`。
 
 ### 4. `dedup` —— 重复文件 / 空文件 / 临时文件清理
 

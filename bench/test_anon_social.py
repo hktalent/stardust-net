@@ -65,7 +65,7 @@ def main():
     procs = launch()
     try:
         for d in dirs: wait_up(d)
-        for d in dirs: rpc(d, {'cmd': 'config_set', 'lan_discovery': False})
+        for d in dirs: rpc(d, {'cmd': 'config_set', 'lan_discovery': False, 'use_relay': False})
         for p in procs:
             try: p.kill()
             except Exception: pass

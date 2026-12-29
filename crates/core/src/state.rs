@@ -115,6 +115,8 @@ pub struct Shared {
     pub anon_replay_hits: AtomicU64,
     /// 中继在传输层看到的调用方节点 ID 列表（最多 64 个，v21 起应为每电路临时 ID）。
     pub anon_relay_peers: Mutex<Vec<String>>,
+    /// 本地中继信誉：节点 ID -> (本机成功转发次数, 失败次数)，用于抗女巫加权选路。
+    pub relay_reputation: Mutex<HashMap<String, (u32, u32)>>,
 }
 
 impl Shared {

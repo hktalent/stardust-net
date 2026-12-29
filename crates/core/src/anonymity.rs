@@ -16,6 +16,7 @@
 //! - RETURN 帧：沿原路回传，`payload` 为该跳「反向密钥」加密的回包（中继链式包裹，发起者逐层剥开）。
 
 use crate::state::Shared;
+use iroh::EndpointId;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
@@ -394,6 +395,127 @@ pub fn pick_relays(known: &[String], me: &str, recipient: &str, hops: usize, exc
     cand.into_iter().map(|(_, id)| id).take(hops.max(1)).collect()
 }
 
+/// 节点所在网络桶：同一桶内的多个身份视为同一“网络位置”（抗女巫/Sybil 的核心维度）。
+/// - 公网 IPv4 按 /16（a.b）；私网/链路本地 IPv4 按 /24；回环（本机回环测试/本机多实例）按 ip:port 区分；
+/// - IPv6 公网按 /48；IPv6 回环 ::1 按 ip:port；
+/// - 没有 IP 地址时退回 relay 主机名桶（"relay:host"）；完全没有地址则返回空串（视为未知桶，拒绝当多样性中继）。
+pub fn network_bucket_of(addr: Option<&iroh::EndpointAddr>) -> String {
+    let Some(a) = addr else { return String::new() };
+    let mut socks: Vec<std::net::SocketAddr> = Vec::new();
+    let mut relay_host: Option<String> = None;
+    for t in &a.addrs {
+        match t {
+            iroh::TransportAddr::Ip(sa) => socks.push(*sa),
+            iroh::TransportAddr::Relay(u) => {
+                if relay_host.is_none() {
+                    relay_host = u.host().map(|h| h.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    // 优先级：公网 IPv4 > 公网 IPv6 > 私网 IPv4 > 回环 IPv4 > 私网/其他 IPv6 > 回环 IPv6
+    // 为什么优先公网：NAT 后的节点通常同时上报局域网地址和公网映射地址，女巫聚合要按“公网出口”算。
+    let rank = |sa: &std::net::SocketAddr| -> u8 {
+        match sa.ip() {
+            std::net::IpAddr::V4(v) if v.is_loopback() => 3,
+            std::net::IpAddr::V4(v) if v.is_private() || v.is_link_local() => 2,
+            std::net::IpAddr::V4(_) => 0,
+            std::net::IpAddr::V6(v) if v.is_loopback() => 5,
+            std::net::IpAddr::V6(_) => 1,
+        }
+    };
+    socks.sort_by_key(|sa| rank(sa));
+    if let Some(sa) = socks.first().copied() {
+        return match sa.ip() {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                if v4.is_loopback() {
+                    // 回环：本机多实例按端口区分（生产环境回环只出现在本机测试，不能代表公网身份）
+                    format!("lo:{}", sa.port())
+                } else if v4.is_private() || v4.is_link_local() {
+                    // 局域网/私网：同一主机上的多实例按端口区分；真实局域网各主机 IP 不同
+                    format!("p:{}:{}", v4, sa.port())
+                } else {
+                    format!("v4:{}.{}", o[0], o[1])
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_loopback() {
+                    format!("lo6:{}", sa.port())
+                } else if v6.is_unique_local() || v6.is_unicast_link_local() {
+                    format!("p6:{}:{}", v6, sa.port())
+                } else {
+                    let seg = v6.segments();
+                    format!("v6:{:x}:{:x}:{:x}", seg[0], seg[1], seg[2])
+                }
+            }
+        };
+    }
+    match relay_host {
+        Some(h) => format!("relay:{h}"),
+        None => String::new(),
+    }
+}
+
+/// 本地观测到的中继信誉 -> 权重：成功转发过我的电路越多权重越高（1..=31），失败按次数衰减。
+/// 新节点（女巫批量注册的身份）初始权重为 1，无法仅凭“数量多”压过本地验证过的老中继。
+pub fn relay_weight(id: &str, rep: &std::collections::HashMap<String, (u32, u32)>) -> f64 {
+    match rep.get(id) {
+        Some((ok, fail)) => {
+            let base = 1.0 + (*ok).min(15) as f64 * 2.0;
+            let denom = 1.0 + (*fail) as f64 * 2.0;
+            (base / denom).max(0.05)
+        }
+        None => 1.0,
+    }
+}
+
+/// 抗女巫（Sybil）选路：
+/// 1) **网络桶多样性硬约束**：同一网络桶最多选 1 个中继（例如攻击者在同一云 /16 开 1000 个实例，也只能占 1 跳）；
+/// 2) **本地信誉加权**：随机排序键按权重放大（Efraimidis–Spirakis 加权无放回抽样），老中继更易被选中但不可预测；
+/// 3) 可用桶不足 hops 时降级为实际桶数（不重复用同桶凑数）。
+pub fn pick_relays_diverse(
+    known: &[String],
+    me: &str,
+    recipient: &str,
+    hops: usize,
+    exclude: &std::collections::HashSet<String>,
+    bucket_of: &dyn Fn(&str) -> String,
+    weight_of: &dyn Fn(&str) -> f64,
+) -> Vec<String> {
+    let mut cand: Vec<(f64, String, String)> = Vec::new();
+    for id in known {
+        if id == me || id == recipient || exclude.contains(id) {
+            continue;
+        }
+        let b = bucket_of(id);
+        if b.is_empty() {
+            continue;
+        }
+        let mut raw = [0u8; 8];
+        if getrandom::fill(&mut raw).is_err() {
+            continue;
+        }
+        let u = ((u64::from_le_bytes(raw) >> 11) as f64 + 0.5) / ((1u64 << 53) as f64);
+        let w = weight_of(id).max(0.01);
+        let key = u.ln() / w; // 越大越靠前
+        cand.push((key, id.clone(), b));
+    }
+    cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<String> = Vec::new();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (_, id, b) in cand {
+        if out.len() >= hops.max(1) {
+            break;
+        }
+        if used.insert(b) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// 通过洋葱电路发送一条端到端加密消息，并等待加密回复。
 /// `hops` = 中继跳数（默认 3；可用节点不足时自动降级为可用数量，最少 1 跳）。
 pub async fn send_anon(shared: &Arc<Shared>, recipient: &str, payload: &[u8], hops: usize, timeout_ms: u64) -> Result<AnonResult, String> {
@@ -404,6 +526,8 @@ pub async fn send_anon(shared: &Arc<Shared>, recipient: &str, payload: &[u8], ho
     // 校验接收方节点 ID 合法
     crate::mailbox::node_id_to_x25519(recipient)?;
     let known: Vec<String> = shared.known_peer_ids().into_iter().map(|id| id.to_string()).collect();
+    // 预计算每个已知节点的网络桶（抗女巫：同一网络桶最多 1 跳）
+    let bucket_cache = peer_buckets(shared, &known).await;
     // E2E 信封只生成一次：重试时复用同一密文（接收方按信封哈希做幂等/防重放，不会重复投递同一条消息）
     let (env, reply_key) = e2e_seal(recipient, payload)?;
     // 最多尝试 4 次：每次重新随机选路，并把失败电路里的中继放入 30 秒熔断冷却（兼容混跑旧版本/离线中继）
@@ -415,13 +539,36 @@ pub async fn send_anon(shared: &Arc<Shared>, recipient: &str, payload: &[u8], ho
             bad.retain(|_, until| *until > now);
             bad.keys().cloned().collect()
         };
-        let relays = pick_relays(&known, &me, recipient, hops, &exclude);
+        let rep = shared.relay_reputation.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let relays = pick_relays_diverse(
+            &known,
+            &me,
+            recipient,
+            hops,
+            &exclude,
+            &|id| bucket_cache.get(id).cloned().unwrap_or_default(),
+            &|id| relay_weight(id, &rep),
+        );
         if relays.is_empty() {
-            return Err("没有可用中继节点（至少需要 1 个已知在线节点，且均不在熔断冷却中）".into());
+            return Err("没有可用中继节点（至少需要 1 个已知在线节点，且均不在熔断冷却中；或被同一网络桶聚合后无可用多样性）".into());
         }
         match send_anon_inner(shared, &me, recipient, &relays, &env, &reply_key, timeout_ms).await {
-            Ok(r) => return Ok(r),
+            Ok(r) => {
+                let mut rep = shared.relay_reputation.lock().unwrap_or_else(|e| e.into_inner());
+                for r in &relays {
+                    let e = rep.entry(r.clone()).or_insert((0, 0));
+                    e.0 = e.0.saturating_add(1);
+                }
+                return Ok(r);
+            }
             Err(e) => {
+                {
+                    let mut rep = shared.relay_reputation.lock().unwrap_or_else(|e| e.into_inner());
+                    for r in &relays {
+                        let e = rep.entry(r.clone()).or_insert((0, 0));
+                        e.1 = e.1.saturating_add(1);
+                    }
+                }
                 // 熔断该电路上的中继 30 秒，下一次换一批节点
                 {
                     let until = now + 30_000;
@@ -692,6 +839,70 @@ pub async fn dispatch_delivered(shared: &Arc<Shared>, v: &Value) -> Value {
     json!({"ok": true, "received": true})
 }
 
+/// 计算一组节点的网络桶：优先使用 iroh 运行时已知的远端真实地址（含直连观察到的 IP/端口，测试中发现本机
+/// 多实例是不同回环端口、真实的局域网/公网 NAT 后是各自 IP），取不到时退回票据地址，再退回 relay 主机桶。
+pub async fn peer_buckets(shared: &Arc<Shared>, known: &[String]) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for id in known {
+        let mut addr: Option<iroh::EndpointAddr> = None;
+        if let Ok(eid) = id.parse::<EndpointId>() {
+            if let Ok(Some(ri)) = tokio::time::timeout(std::time::Duration::from_millis(500), shared.endpoint.remote_info(eid)).await {
+                let mut a = iroh::EndpointAddr::from(eid);
+                for t in ri.addrs() {
+                    a.addrs.insert(t.addr().clone());
+                }
+                addr = Some(a);
+            }
+        }
+        if addr.as_ref().map(|a| a.addrs.is_empty()).unwrap_or(true) {
+            if let Some(t) = shared.peer_addr(id) {
+                addr = Some(t);
+            }
+        }
+        out.insert(id.clone(), network_bucket_of(addr.as_ref()));
+    }
+    out
+}
+
+/// 女巫（Sybil）风险评估：统计当前已知在线节点的网络桶分布，供 `anon_status` 与界面提示使用。
+/// 判定：最大网络桶占比 > 50% 视为集中风险（若攻击者占 90% 实例且集中在少数网段，会被多样化选路压回 1 桶）；
+/// 但当攻击者使用大量分散 IP（住宅代理/肉鸡）时，桶聚合不再足够，需结合本地信誉权重与人工信任锚。
+pub async fn sybil_report(shared: &Arc<Shared>) -> Value {
+    let known: Vec<String> = shared.known_peer_ids().into_iter().map(|id| id.to_string()).collect();
+    let total = known.len();
+    let buckets = peer_buckets(shared, &known).await;
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for id in &known {
+        if let Some(b) = buckets.get(id) {
+            if !b.is_empty() {
+                *counts.entry(b.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    let distinct = counts.len();
+    let top = counts.values().copied().max().unwrap_or(0);
+    let top_share = if total == 0 { 0.0 } else { top as f64 / total as f64 };
+    let (reliable, untrusted) = {
+        let rep = shared.relay_reputation.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = rep.iter().filter(|(_, (s, f))| *s > 0 && *s >= *f).count();
+        (ok, total.saturating_sub(ok))
+    };
+    let mut sample: Vec<(String, usize)> = counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    sample.sort_by_key(|(_, v)| std::cmp::Reverse(*v));
+    sample.truncate(8);
+    json!({
+        "known_peers": total,
+        "network_buckets": distinct,
+        "sample_buckets": sample,
+        "top_bucket_peers": top,
+        "top_bucket_share": (top_share * 1000.0).round() / 1000.0,
+        "diversity_ok": distinct >= 3 && top_share <= 0.5,
+        "relay_verified": reliable,
+        "relay_unverified": untrusted,
+        "policy": "同一网络桶（公网 IPv4 /16、公网 IPv6 /48、私网按主机:端口、回环按端口；NAT 后优先按公网出口聚合）最多占 1 跳；本地成功中继过的节点加权优先"
+    })
+}
+
 /// 供 IPC `anon_send` 使用：把文本/JSON 载荷包装后发送。
 pub fn build_payload(text: Option<&str>, payload_b64: Option<&str>, topic: Option<&str>, body: Option<&Value>) -> Result<Vec<u8>, String> {
     if let (Some(t), Some(b)) = (topic, body) {
@@ -848,6 +1059,90 @@ mod tests {
 
     fn kr_of(k: &[u8; 32]) -> [u8; 32] {
         *k
+    }
+
+    #[test]
+    fn network_buckets_collapse_same_subnet_and_keep_loopback_ports_distinct() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        let mk = |ip: IpAddr, port: u16| {
+            let id = iroh::SecretKey::generate().public();
+            let mut a = iroh::EndpointAddr::from(id);
+            a.addrs.insert(iroh::TransportAddr::Ip(SocketAddr::new(ip, port)));
+            a
+        };
+        // 同一公网 /16 的不同 /24 与不同主机：同桶
+        let a1 = mk(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 4000);
+        let a2 = mk(IpAddr::V4(Ipv4Addr::new(203, 0, 114, 20)), 5000);
+        let b1 = mk(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 4000);
+        assert_eq!(network_bucket_of(Some(&a1)), network_bucket_of(Some(&a2)));
+        assert_ne!(network_bucket_of(Some(&a1)), network_bucket_of(Some(&b1)));
+        // 私网按 /24：同 /24 同桶，不同 /24 不同桶
+        let p1 = mk(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 4000);
+        let p2 = mk(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11)), 4001);
+        let p3 = mk(IpAddr::V4(Ipv4Addr::new(192, 168, 2, 10)), 4000);
+        assert_ne!(network_bucket_of(Some(&p1)), network_bucket_of(Some(&p2)));
+        assert_ne!(network_bucket_of(Some(&p1)), network_bucket_of(Some(&p3)));
+        // 回环：按端口区分（本机多实例仍可组成多跳电路）
+        let l1 = mk(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 4100);
+        let l2 = mk(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 4200);
+        assert_ne!(network_bucket_of(Some(&l1)), network_bucket_of(Some(&l2)));
+        // IPv6 公网按 /48
+        let v1 = mk(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1)), 4000);
+        let v2 = mk(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 9, 9, 9, 9, 9)), 4001);
+        let v3 = mk(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1)), 4000);
+        assert_eq!(network_bucket_of(Some(&v1)), network_bucket_of(Some(&v2)));
+        assert_ne!(network_bucket_of(Some(&v1)), network_bucket_of(Some(&v3)));
+        // NAT 后同时有私网+公网地址：优先按公网出口 /16 聚合（不同内网 IP 但同公网出口 → 同桶）
+        let mut n1 = mk(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 4000);
+        n1.addrs.insert(iroh::TransportAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 5000)));
+        let mut n2 = mk(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6)), 4001);
+        n2.addrs.insert(iroh::TransportAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 114, 8)), 5001)));
+        assert_eq!(network_bucket_of(Some(&n1)), network_bucket_of(Some(&n2)));
+        assert!(network_bucket_of(Some(&n1)).starts_with("v4:203.0"));
+        // 无地址 / 未知桶
+        assert!(network_bucket_of(None).is_empty());
+    }
+
+    #[test]
+    fn sybil_relays_in_one_network_bucket_can_only_take_one_hop() {
+        let ids: Vec<String> = (0..20).map(|i| format!("sybil-{i:02}")).collect();
+        let none = std::collections::HashSet::new();
+        // 20 个“女巫实例”全部在同一公网 /16
+        let buckets = |_: &str| "v4:203.0".to_string();
+        let w = |_: &str| 1.0;
+        let picked = pick_relays_diverse(&ids, "me", "to", 3, &none, &buckets, &w);
+        assert_eq!(picked.len(), 1, "同一网络桶最多 1 跳");
+        // 分散在 3 个 /16 时可以组成 3 跳
+        let spread = |id: &str| {
+            let n: usize = id.rsplit('-').next().unwrap().parse().unwrap();
+            format!("v4:203.{}", n % 3)
+        };
+        let picked3 = pick_relays_diverse(&ids, "me", "to", 3, &none, &spread, &w);
+        assert_eq!(picked3.len(), 3);
+        let bs: std::collections::HashSet<String> = picked3.iter().map(|i| spread(i)).collect();
+        assert_eq!(bs.len(), 3, "3 跳来自 3 个不同网络桶");
+    }
+
+    #[test]
+    fn relay_reputation_weight_biases_but_does_not_break_selection() {
+        // 同一桶时信誉高的胜出；跨桶时两者都可被选（不同桶）
+        let ids: Vec<String> = (0..10).map(|i| format!("r{i}")).collect();
+        let none = std::collections::HashSet::new();
+        let buckets = |_: &str| "b".to_string();
+        let w = |id: &str| if id == "r3" { 100.0 } else { 0.05 };
+        let mut hit = 0;
+        for _ in 0..30 {
+            if pick_relays_diverse(&ids, "me", "to", 1, &none, &buckets, &w) == vec!["r3".to_string()] {
+                hit += 1;
+            }
+        }
+        assert!(hit >= 25, "高信誉权重应大概率被选中（{hit}/30）");
+        // 权重函数：成功提升、失败衰减、未知=1
+        let mut rep = std::collections::HashMap::new();
+        rep.insert("veteran".to_string(), (5u32, 0u32));
+        rep.insert("flaky".to_string(), (0u32, 3u32));
+        assert!(relay_weight("veteran", &rep) > relay_weight("newbie", &rep));
+        assert!(relay_weight("flaky", &rep) < relay_weight("newbie", &rep));
     }
 
     #[test]

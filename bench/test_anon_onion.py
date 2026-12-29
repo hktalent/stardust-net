@@ -54,7 +54,7 @@ def main():
     try:
         for d in dirs: wait_up(d)
         # 隔离测试：关闭局域网发现并重启，避免与宿主机上其他正在运行的星尘节点互相发现（只使用显式 add_peer 的 5 个节点）
-        for d in dirs: rpc(d, {'cmd': 'config_set', 'lan_discovery': False})
+        for d in dirs: rpc(d, {'cmd': 'config_set', 'lan_discovery': False, 'use_relay': False})
         for p in procs:
             try: p.kill()
             except Exception: pass
