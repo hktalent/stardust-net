@@ -49,7 +49,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       -p stardust-plugin-dedup \
       -p stardust-plugin-rcm \
       -p stardust-plugin-mplay \
-      -p stardust-plugin-assist
+      -p stardust-plugin-assist \
+ && mkdir -p /out \
+ && cp target/release/stardust target/release/libstardust_plugin_*.so /out/
 
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
@@ -62,14 +64,14 @@ RUN sed -i -e 's|deb.debian.org|mirrors.aliyun.com|g' -e 's|security.debian.org|
  && mkdir -p /data /opt/stardust/plugins \
  && chown -R stardust:stardust /data
 
-COPY --from=builder /src/target/release/stardust /opt/stardust/stardust
-COPY --from=builder /src/target/release/libstardust_plugin_social.so /opt/stardust/plugins/
-COPY --from=builder /src/target/release/libstardust_plugin_tunnel.so /opt/stardust/plugins/
-COPY --from=builder /src/target/release/libstardust_plugin_sync.so /opt/stardust/plugins/
-COPY --from=builder /src/target/release/libstardust_plugin_dedup.so /opt/stardust/plugins/
-COPY --from=builder /src/target/release/libstardust_plugin_rcm.so /opt/stardust/plugins/
-COPY --from=builder /src/target/release/libstardust_plugin_mplay.so /opt/stardust/plugins/
-COPY --from=builder /src/target/release/libstardust_plugin_assist.so /opt/stardust/plugins/
+COPY --from=builder /out/stardust /opt/stardust/stardust
+COPY --from=builder /out/libstardust_plugin_social.so /opt/stardust/plugins/
+COPY --from=builder /out/libstardust_plugin_tunnel.so /opt/stardust/plugins/
+COPY --from=builder /out/libstardust_plugin_sync.so /opt/stardust/plugins/
+COPY --from=builder /out/libstardust_plugin_dedup.so /opt/stardust/plugins/
+COPY --from=builder /out/libstardust_plugin_rcm.so /opt/stardust/plugins/
+COPY --from=builder /out/libstardust_plugin_mplay.so /opt/stardust/plugins/
+COPY --from=builder /out/libstardust_plugin_assist.so /opt/stardust/plugins/
 COPY deploy/demo/entrypoint.sh /usr/local/bin/stardust-entrypoint
 RUN chmod 0755 /usr/local/bin/stardust-entrypoint \
  && ln -sf /opt/stardust/stardust /usr/local/bin/stardust
