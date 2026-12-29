@@ -5,7 +5,7 @@
 //! - 频道（聊天室）：可公开（频道名即 topic，可被检索发现）或匿名（频道名不广播，凭邀请令牌加入）；
 //! - 聊天消息经 gossip 广播，带应用层 Ed25519 验签；图片 / 视频 / 一般文件走 iroh-blobs，按需下载；
 //! - 可配置发现规则（人名 / 频道名关键词）与接收类型（图片 / 视频 / 文件）；
-//! - 频道所有其他成员下线超过宽限期后，频道自动删除、不再广播（符合"成员全下线频道自动删除"）。
+//! - 频道由创建者（群主）本机创建，只要创建者在线，即使没有任何其他成员加入也长期保留、持续广播；只有非本机创建的频道在其他成员全部下线超过宽限期后才自动清理，手工删除随时可用。
 //!
 //! 本子程序不链接任何网络库，所有网络/存储能力通过主程序宿主回调与 effect 完成。
 
@@ -1457,7 +1457,7 @@ impl SocialPlugin {
             "approval": approval,
             "readonly": readonly,
             "discoverable": "已加入公共发现主题；其他节点可用 `stardust social discover` 检索并加入",
-            "note": if approval { "企业频道：加入需群主/管理员批准；批准后成员才能看到并发送消息。" } else if readonly { "公告频道：仅群主/管理员可发言。" } else { "公开频道：所有成员下线后频道自动删除、不再广播。" },
+            "note": if approval { "企业频道：加入需群主/管理员批准；批准后成员才能看到并发送消息。" } else if readonly { "公告频道：仅群主/管理员可发言。" } else { "公开频道：只要创建者在线，频道就一直保留并持续广播，等待其他成员加入；仅手工删除才移除。" },
         }))
     }
 
@@ -2828,9 +2828,16 @@ impl SocialPlugin {
                 removed_members.push((c.name.clone(), format!("{} -> {}", before, c.members.len())));
             }
         }
-        // 2) 所有其他成员下线超过宽限期 → 自动删除频道、停止广播
+        // 2) 非本机创建的频道在其他成员下线超过宽限期后自动清理；本机创建/群主为本机的频道只要本机在线就始终保留，除非手工删除。
+        let me = self.node_id();
         let mut to_delete: Vec<Channel> = Vec::new();
         for c in self.channels.iter_mut() {
+            let i_am_owner = c.creator || (!c.owner_id.is_empty() && c.owner_id == me);
+            if i_am_owner {
+                // 创建者在线：频道一直存在并持续广播，等待其他成员加入
+                c.alone_since_ms = 0;
+                continue;
+            }
             if c.members.is_empty() {
                 if c.alone_since_ms == 0 {
                     c.alone_since_ms = now;
