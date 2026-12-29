@@ -313,7 +313,7 @@ function renderMessages(){
     return `<div class="msg-row ${mine?'mine':'other'}" data-ctx="social.message" data-node-id="${esc(m.from||'')}" data-nickname="${esc(m.nickname||'')}" data-channel="${esc(state.social.sel||'')}">
       ${av}
       <div class="msg ${mine?'mine':'other'}">
-        <div class="meta"><span class="nick">${esc(m.nickname||'')}</span><span>${fmtTs(m.ts_ms)}</span>${exp?`<span class="ttl" data-exp="${exp}"></span>`:''}</div>
+        <div class="meta"><span class="nick">${esc(m.nickname||'')}</span><span>${fmtTs(m.ts_ms)}</span>${exp?`<span class="ttl" data-exp="${exp}" data-ttl="${ttl}" title="${esc(t('social.msgTtlTip',{s:ttl}))}"><svg class="ttl-ring" viewBox="0 0 24 24" aria-hidden="true"><circle class="ttl-track" cx="12" cy="12" r="9"></circle><circle class="ttl-prog" cx="12" cy="12" r="9"></circle></svg><span class="ttl-num"></span></span>`:''}</div>
         ${m.text?`<div class="txt">${linkify(m.text)}</div>`:''}
         ${(m.attachments||[]).map(a => attHtml(a, mine)).join('')}
       </div>
@@ -330,8 +330,16 @@ function tickCountdowns(){
   let expired = false;
   els.forEach(el => {
     const left = Math.ceil((Number(el.dataset.exp) - now) / 1000);
-    if(left <= 0){ el.textContent = t('social.ttlGone'); expired = true; }
-    else el.textContent = '⏳ ' + (left >= 60 ? Math.floor(left/60) + 'm' + String(left%60).padStart(2,'0') + 's' : left + 's');
+    const ttlS = Math.max(1, Number(el.dataset.ttl) || 60);
+    const num = el.querySelector('.ttl-num'), prog = el.querySelector('.ttl-prog');
+    if(left <= 0){
+      if(num) num.textContent = t('social.ttlGone');
+      if(prog) prog.style.strokeDashoffset = '56.55';
+      expired = true;
+    } else {
+      if(num) num.textContent = left >= 60 ? Math.floor(left/60) + 'm' + String(left%60).padStart(2,'0') + 's' : left + 's';
+      if(prog) prog.style.strokeDashoffset = String(56.55 * (1 - Math.min(1, left / ttlS)));
+    }
   });
   if(expired){
     // 到期即刻从本地列表移除并重绘，随后再向守护进程对账（避免卡在「删除中…」）

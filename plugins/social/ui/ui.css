@@ -55,8 +55,13 @@
 .ttl-pop{display:none;position:fixed;top:0;left:0;z-index:200;width:310px;max-width:calc(100vw - 16px);padding:10px 12px;border-radius:12px;background:var(--panel);border:1px solid var(--line);box-shadow:0 16px 40px rgba(0,0,0,.55);flex-direction:column;gap:8px;font-size:12px;color:var(--text);white-space:normal}
 .ttl-wrap:hover .ttl-pop,.ttl-wrap:focus-within .ttl-pop{display:flex}
 .ttl-pop .hint{line-height:1.45}
-.msg .ttl{color:var(--cyan);font-variant-numeric:tabular-nums}
+.msg .ttl{display:inline-flex;align-items:center;gap:3px;color:var(--cyan);font-variant-numeric:tabular-nums;line-height:1}
 .msg.mine .ttl{color:#a9e9f2}
+/* 每条消息的倒计时时钟：环形进度随剩余时间递减 + 秒数 */
+.msg .ttl .ttl-ring{width:14px;height:14px;transform:rotate(-90deg);display:block;flex:none}
+.msg .ttl .ttl-track{fill:none;stroke:currentColor;stroke-opacity:.22;stroke-width:3}
+.msg .ttl .ttl-prog{fill:none;stroke:currentColor;stroke-width:3;stroke-linecap:round;stroke-dasharray:56.55;stroke-dashoffset:0;transition:stroke-dashoffset .25s linear}
+.msg .ttl .ttl-num{font-size:11px}
 .msgs{flex:1;overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px;background:radial-gradient(600px 200px at 20% 0%,rgba(124,108,255,.07),transparent)}
 /* 微信式左右分列：自己（.mine）靠右、头像在右；别人（.other）靠左、头像在左 */
 .msg-row{display:flex;align-items:flex-start;gap:8px;max-width:84%}
