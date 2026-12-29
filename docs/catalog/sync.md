@@ -219,7 +219,7 @@
 - Y180 同步冲突可视化 [M]
 
 ### 19. 缺口与改进（10）
-- Y181 Windows ReadDirectoryChangesW watcher [G]
+- Y181 Windows ReadDirectoryChangesW watcher（notify 跨平台） [A]
 - Y182 块级增量端到端验证数据 [G]
 - Y183 双向并发修改压力 [G]
 - Y184 断点续传跨重启 [G]

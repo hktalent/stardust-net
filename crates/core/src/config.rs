@@ -327,11 +327,27 @@ impl NodeConfig {
 }
 
 /// 读取 JSON 文件，不存在或损坏时返回默认值。
+/// 文件存在但不是合法 JSON 时，将其备份为 `<name>.corrupt-<ms>` 再返回默认值，避免静默丢失现场并允许后续恢复/诊断。
 pub fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return T::default();
+    };
+    match serde_json::from_str::<T>(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            let backup = path.with_extension(format!(
+                "{}.corrupt-{}",
+                path.extension().and_then(|s| s.to_str()).unwrap_or("json"),
+                crate::util::now_ms()
+            ));
+            let _ = std::fs::rename(path, &backup);
+            eprintln!(
+                "[config] 状态文件损坏，已备份到 {} 并使用默认值: {e}",
+                backup.display()
+            );
+            T::default()
+        }
+    }
 }
 
 /// 原子写入 JSON 文件（先写临时文件再重命名）。
@@ -353,6 +369,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("stardust-cfg-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("config.json")
+    }
+
+    #[test]
+    fn corrupt_json_is_backed_up_and_defaulted() {
+        let dir = std::env::temp_dir().join(format!("stardust-cfg-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("state.json");
+        std::fs::write(&p, b"{ this is not json").unwrap();
+        let v: serde_json::Value = load_json(&p);
+        assert!(v.is_null() || v.is_object());
+        assert!(!p.exists(), "corrupt file should be moved aside");
+        let backups: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-")).collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(backups[0].path()).unwrap(), "{ this is not json");
+        // 不存在时静默返回默认值
+        let missing = dir.join("missing.json");
+        let v2: serde_json::Value = load_json(&missing);
+        assert!(v2.is_null() || v2.is_object());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
