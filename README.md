@@ -301,6 +301,7 @@ stardust sync discover work on / stardust sync relay work on / stardust sync dis
 
 - v17 sync additions: native real-time watcher (FSEvents / inotify / ReadDirectoryChangesW, 200 ms debounce); content-defined chunking (CDC 64 KB–512 KB, 256 KB average) so a mid-file edit only transfers the affected block; preserves permission bits, mtime, owner uid:gid, xattrs (including Linux ACLs) and symlinks; no false tombstones while a remote version is being applied. Stress test: `python3 bench/bench_sync_10k.py --files 10000 --md docs/BENCH_SYNC_STRESS.md`.
 - v18 sync transport: LAN discovery now also sends limited broadcast, per-interface subnet directed broadcast and multicast TTL=4 (zero-config discovery and direct connection on the same LAN / across VLANs); CDC block fetching tracks holders and pulls missing blocks in parallel from up to 4 providers with targeted `blk_req` replies and in-flight de-duplication. Details: `docs/SYNC_TRANSPORT_OPTIMIZATION_v18.zh-CN.md`.
+- v19 anonymity & swarm: core onion circuits (per-hop X25519 + end-to-end bidirectional keys, 3 random relays by default, `anon_send` / `anon_inbox` / `anon_status` IPC and `anon_send` effect; relays and exit cannot read content, recipient cannot see the sender); sync block scheduling upgraded to BitTorrent-style multi-source piece concurrency (16 blocks/request × 8 groups × 8 providers, targeted replies, in-flight dedup, failover rotation, new `piece_swarm` transport entry). Details: `docs/ANONYMITY_AND_SWARM_v19.zh-CN.md`.
 
 ### 5.4 `dedup` — Duplicate / empty / temp file cleanup
 

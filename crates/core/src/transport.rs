@@ -54,6 +54,7 @@ pub fn builtin_protocols() -> Vec<ProtocolInfo> {
         ProtocolInfo { id: "wss", transport: "tcp/tls/websocket", implemented: true, description: "WebSocket/WSS 二进制帧数据承载（Rustls TLS + RFC6455 掩码帧，carrier 模块）" },
         ProtocolInfo { id: "kcp", transport: "udp/kcp", implemented: true, description: "KCP 风格可靠 UDP：会话/seq/ACK/超时重传（carrier 模块）" },
         ProtocolInfo { id: "icmp", transport: "icmp", implemented: true, description: "ICMP Echo 载荷小报文（ping -p，1~16 字节，仅控制/唤醒）" },
+        ProtocolInfo { id: "piece_swarm", transport: "quic-blob + gossip", implemented: true, description: "类 BitTorrent 分片并发拉取：按缺失分片向多个持有者并行请求（每请求≤16 片、最多 8 组并发）、定向回包、在途去重、失败轮换；用于文件同步块增量与多源整文件下载" },
     ]
 }
 

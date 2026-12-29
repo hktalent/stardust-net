@@ -250,23 +250,24 @@ struct ChunkBuffer {
 // 纯函数助手（可单测）
 // ---------------------------------------------------------------------------
 
-/// 规划块请求：把缺失块按每组至多 `cap` 块切分，轮询分配给多个已知提供方（最多 4 个），
+/// 规划块请求（类 BitTorrent 分片并发调度）：把缺失块按每组至多 `cap` 块切分，轮询分配给多个已知提供方（最多 8 个），
 /// 返回 `(目标提供方, 块号列表)`；没有任何提供方时返回单个 `(None, 块列表)` 走广播兼容路径。
 /// `attempts` 用于重试时轮换起始提供方，避免一直撞在同一个离线节点上。
 pub fn plan_block_requests(missing: &[usize], providers: &[String], attempts: u32, cap: usize) -> Vec<(Option<String>, Vec<usize>)> {
+    const MAX_GROUPS: usize = 8;
     let cap = cap.max(1);
-    let miss: Vec<usize> = missing.iter().copied().take(cap.saturating_mul(4)).collect();
+    let miss: Vec<usize> = missing.iter().copied().take(cap.saturating_mul(MAX_GROUPS)).collect();
     if miss.is_empty() {
         return Vec::new();
     }
     if providers.is_empty() {
         return vec![(None, miss.into_iter().take(cap).collect())];
     }
-    let n = providers.len().min(4);
+    let n = providers.len().min(MAX_GROUPS);
     let rot = (attempts as usize) % n;
     let mut out = Vec::new();
     for (gi, chunk) in miss.chunks(cap).enumerate() {
-        if gi >= 4 { break; }
+        if gi >= MAX_GROUPS { break; }
         let p = providers[(rot + gi) % n].clone();
         out.push((Some(p), chunk.to_vec()));
     }
@@ -2381,8 +2382,8 @@ impl SyncPlugin {
 
     fn send_blk_req(&mut self, folder: &Folder, key: &str, now: u64, cx: &mut Ctx) {
         let Some(d) = self.block_downloads.get(key).cloned() else { return };
-        let per_req = if folder.limit_kbps == 0 { 8usize } else { ((folder.limit_kbps * 1000 / 8) / (BLOCK_SIZE as u64)).max(1) as usize };
-        let cap = per_req.min(8);
+        let per_req = if folder.limit_kbps == 0 { 16usize } else { ((folder.limit_kbps * 1000 / 8) / (BLOCK_SIZE as u64)).max(1) as usize };
+        let cap = per_req.min(16);
         // 已知持有该文件版本的在线提供方（排除自身）；按 attempts 轮换起点
         let me = self.node_id();
         let mut providers: Vec<String> = self.blk_owners.get(key).map(|s| {
@@ -2397,7 +2398,7 @@ impl SyncPlugin {
         // 仅请求「尚未拥有且不在途（或已超时）」的块，避免同一块被重复请求
         let miss: Vec<usize> = d.have.iter().enumerate()
             .filter(|(i, h)| !**h && d.inflight.get(i).map(|t| now.saturating_sub(*t) >= BLOCK_RETRY_MS).unwrap_or(true))
-            .map(|(i, _)| i).take(cap * 4).collect();
+            .map(|(i, _)| i).take(cap * 8).collect();
         if miss.is_empty() { return; }
         let plan = plan_block_requests(&miss, &providers, attempts, cap);
         if plan.is_empty() { return; }
@@ -2505,7 +2506,7 @@ impl SyncPlugin {
         let (win_start, mut used) = if folder.limit_kbps > 0 && now_ms.saturating_sub(win_start) >= 1000 { (now_ms, 0) } else { (win_start, used) };
         let mut sent = 0u64;
         for (n, idx) in req.iter().filter_map(Value::as_u64).enumerate() {
-            if n >= 16 { break; }
+            if n >= 32 { break; }
             let i = idx as usize;
             if i >= mf.blocks.len() { continue; }
             let Some((bytes, bh)) = read_manifest_block(&abs, &mf, i) else { continue };
@@ -3387,8 +3388,13 @@ mod tests {
         // 单提供方：按 cap 切分，最多 4 组
         let one = vec!["solo".to_string()];
         let p1 = plan_block_requests(&missing, &one, 0, 4);
-        assert_eq!(p1.len(), 4);
+        assert_eq!(p1.len(), 5); // 20 块 / 每组 4 块 = 5 组（上限 8 组）
         assert!(p1.iter().all(|(p, c)| p.as_deref() == Some("solo") && c.len() == 4));
+        // 上限：最多 8 组，每组最多 cap 块
+        let many: Vec<usize> = (0..200).collect();
+        let p2 = plan_block_requests(&many, &providers, 0, 16);
+        assert_eq!(p2.len(), 8);
+        assert!(p2.iter().all(|(_, c)| c.len() == 16));
     }
 
     use super::*;

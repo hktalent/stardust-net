@@ -1,0 +1,676 @@
+//! 高匿洋葱路由（Onion Circuit）+ 双向端到端密钥交换。
+//!
+//! 设计目标（参考「P2P 交换双向加密密钥，然后通过其他节点中转」的思路并推进到逐跳加密）：
+//! 1. **发送者匿名**：接收方只看到「最后一跳中继」，看不到发起者；每个中继只知道「上一跳」和「下一跳」。
+//! 2. **内容对中继保密**：端到端层（E2E）由发起者用接收方 X25519 公钥 + 临时密钥做 ECDH 派生
+//!    前向/反向两把密钥（AES-256-GCM），即使出口中继也看不到明文；每一跳另有自己的临时密钥层，
+//!    中继只解开自己那一层拿到下一跳地址，无法解开更内层。
+//! 3. **双向通信**：E2E 信封携带发起者临时公钥，接收方据此独立派生「回复密钥」（不同 KDF 标签），
+//!    回复沿原电路逐跳加密回传；发起者逐层剥离后用自己的反向密钥解密。双向密钥每次发送都重新交换，
+//!    具备前向保密（每次随机临时密钥）。
+//! 4. **复用现有 P2P QUIC 连接**：新增保留协议 `__anon/onion`（中继转发）与 `__anon/deliver`（投递），
+//!    经应用 ALPN 的认证加密连接传输，不额外开放端口，也不需要任何节点角色配置（任意在线节点可当中继）。
+//!
+//! 线格式（帧）：`"SDO1" | typ(1) | cid(4 BE) | epk(32) | next_len(2 BE) | next | payload_len(4 BE) | payload`
+//! - FORWARD 帧：`epk` 为本层临时 X25519 公钥，`payload` 为该跳密钥加密的内层（下一帧或 E2E 信封）。
+//! - RETURN 帧：沿原路回传，`payload` 为该跳「反向密钥」加密的回包（中继链式包裹，发起者逐层剥开）。
+
+use crate::state::Shared;
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const FRAME_MAGIC: &[u8; 4] = b"SDO1";
+pub const TYP_FORWARD: u8 = 0;
+pub const TYP_RETURN: u8 = 1;
+pub const MAX_FRAME_PAYLOAD: usize = 2 * 1024 * 1024;
+pub const PLUGIN_RESERVED: &str = "__anon";
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err("hex 长度非法".into());
+    }
+    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| "hex 非法".to_string())).collect()
+}
+
+fn rand32() -> Result<[u8; 32], String> {
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+    Ok(b)
+}
+
+fn rand12() -> Result<[u8; 12], String> {
+    let mut b = [0u8; 12];
+    getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+    Ok(b)
+}
+
+fn rand_cid() -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+    Ok(u32::from_be_bytes(b) | 1)
+}
+
+fn aes_seal(key: &[u8; 32], nonce: &[u8; 12], plain: &[u8]) -> Result<Vec<u8>, String> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
+    cipher.encrypt(Nonce::from_slice(nonce), plain).map_err(|_| "加密失败".to_string())
+}
+
+fn aes_open(key: &[u8; 32], nonce: &[u8; 12], ct: &[u8]) -> Result<Vec<u8>, String> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
+    cipher.decrypt(Nonce::from_slice(nonce), ct).map_err(|_| "解密失败：密文被篡改或密钥不匹配".to_string())
+}
+
+/// 单帧（逐跳层）结构。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub typ: u8,
+    pub cid: u32,
+    pub epk: [u8; 32],
+    pub next: String,
+    pub payload: Vec<u8>,
+}
+
+pub fn encode_frame(f: &Frame) -> Vec<u8> {
+    let next = f.next.as_bytes();
+    let mut out = Vec::with_capacity(4 + 1 + 4 + 32 + 2 + next.len() + 4 + f.payload.len());
+    out.extend_from_slice(FRAME_MAGIC);
+    out.push(f.typ);
+    out.extend_from_slice(&f.cid.to_be_bytes());
+    out.extend_from_slice(&f.epk);
+    out.extend_from_slice(&(next.len().min(u16::MAX as usize) as u16).to_be_bytes());
+    out.extend_from_slice(&next[..next.len().min(u16::MAX as usize)]);
+    out.extend_from_slice(&(f.payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(&f.payload);
+    out
+}
+
+/// 解析内存中的帧字节；不合法返回 None（用于判断「内层是下一帧还是最终投递的 E2E 信封」）。
+pub fn decode_frame(buf: &[u8]) -> Option<Frame> {
+    if buf.len() < 47 || &buf[..4] != FRAME_MAGIC {
+        return None;
+    }
+    let typ = buf[4];
+    let cid = u32::from_be_bytes(buf[5..9].try_into().ok()?);
+    let mut epk = [0u8; 32];
+    epk.copy_from_slice(&buf[9..41]);
+    let next_len = u16::from_be_bytes(buf[41..43].try_into().ok()?) as usize;
+    if next_len > 128 || buf.len() < 43 + next_len + 4 {
+        return None;
+    }
+    let next = String::from_utf8(buf[43..43 + next_len].to_vec()).ok()?;
+    let plen = u32::from_be_bytes(buf[43 + next_len..47 + next_len].try_into().ok()?) as usize;
+    if plen > MAX_FRAME_PAYLOAD || buf.len() != 47 + next_len + plen {
+        return None;
+    }
+    let payload = buf[47 + next_len..].to_vec();
+    Some(Frame { typ, cid, epk, next, payload })
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, f: &Frame) -> Result<(), String> {
+    let bytes = encode_frame(f);
+    w.write_all(&bytes).await.map_err(|e| format!("写帧失败: {e}"))
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Frame, String> {
+    // 固定头：magic(4) + typ(1) + cid(4) + epk(32) + next_len(2) = 43 字节
+    let mut hdr = [0u8; 43];
+    r.read_exact(&mut hdr).await.map_err(|e| format!("读帧头失败: {e}"))?;
+    if &hdr[..4] != FRAME_MAGIC {
+        return Err("帧魔数不匹配".into());
+    }
+    let typ = hdr[4];
+    let cid = u32::from_be_bytes(hdr[5..9].try_into().unwrap());
+    let mut epk = [0u8; 32];
+    epk.copy_from_slice(&hdr[9..41]);
+    let next_len = u16::from_be_bytes(hdr[41..43].try_into().unwrap()) as usize;
+    if next_len > 128 {
+        return Err("next 字段过长".into());
+    }
+    let mut next_buf = vec![0u8; next_len];
+    if next_len > 0 {
+        r.read_exact(&mut next_buf).await.map_err(|e| format!("读 next 失败: {e}"))?;
+    }
+    let next = String::from_utf8(next_buf).map_err(|_| "next 非 UTF-8".to_string())?;
+    let mut lb = [0u8; 4];
+    r.read_exact(&mut lb).await.map_err(|e| format!("读长度失败: {e}"))?;
+    let plen = u32::from_be_bytes(lb) as usize;
+    if plen > MAX_FRAME_PAYLOAD {
+        return Err("帧负载过大".into());
+    }
+    let mut payload = vec![0u8; plen];
+    if plen > 0 {
+        r.read_exact(&mut payload).await.map_err(|e| format!("读负载失败: {e}"))?;
+    }
+    Ok(Frame { typ, cid, epk, next, payload })
+}
+
+// ---------------------------------------------------------------------------
+// 密钥派生
+// ---------------------------------------------------------------------------
+
+fn hop_kdf(shared: &[u8; 32], epk: &[u8; 32], cid: u32, label: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"stardust-anon-hop-v1");
+    h.update(shared);
+    h.update(epk);
+    h.update(&cid.to_be_bytes());
+    h.update(label);
+    *h.finalize().as_bytes()
+}
+
+fn e2e_kdf(shared: &[u8; 32], epk: &[u8; 32], recipient: &str, label: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"stardust-anon-e2e-v1");
+    h.update(shared);
+    h.update(epk);
+    h.update(recipient.as_bytes());
+    h.update(label);
+    *h.finalize().as_bytes()
+}
+
+/// 生成临时 X25519 密钥对：(私钥字节, 公钥字节)。
+fn eph_keypair() -> Result<([u8; 32], [u8; 32]), String> {
+    let seed = rand32()?;
+    let scalar = crate::mailbox::ed_seed_to_x25519(&seed);
+    let pk = curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(scalar).to_bytes();
+    Ok((seed, pk))
+}
+
+/// 用下一跳（或接收方）的节点 ID 封装一层：返回 FORWARD 帧。
+pub fn seal_hop(hop_node_id: &str, cid: u32, next: &str, inner: &[u8]) -> Result<Frame, String> {
+    let hop_pub = crate::mailbox::node_id_to_x25519(hop_node_id)?;
+    let (eph_seed, epk) = eph_keypair()?;
+    let shared = crate::mailbox::x25519_shared(&hop_pub, &eph_seed);
+    let kf = hop_kdf(&shared, &epk, cid, b"fwd");
+    let nonce = [0u8; 12];
+    let payload = aes_seal(&kf, &nonce, inner)?;
+    Ok(Frame { typ: TYP_FORWARD, cid, epk, next: next.to_string(), payload })
+}
+
+/// 中继解开自己这一层：返回（反向回复密钥, 内层明文）。
+pub fn peel_hop(my_seed: &[u8; 32], frame: &Frame) -> Result<([u8; 32], Vec<u8>), String> {
+    if frame.typ != TYP_FORWARD {
+        return Err("非 FORWARD 帧".into());
+    }
+    let shared = crate::mailbox::x25519_shared(&frame.epk, my_seed);
+    let kf = hop_kdf(&shared, &frame.epk, frame.cid, b"fwd");
+    let kr = hop_kdf(&shared, &frame.epk, frame.cid, b"rev");
+    let nonce = [0u8; 12];
+    let plain = aes_open(&kf, &nonce, &frame.payload)?;
+    Ok((kr, plain))
+}
+
+/// 中继回程封装：用反向密钥加密，返回 RETURN 帧。
+pub fn wrap_return(cid: u32, key_rev: &[u8; 32], data: &[u8]) -> Result<Frame, String> {
+    let nonce = [0u8; 12];
+    let payload = aes_seal(key_rev, &nonce, data)?;
+    Ok(Frame { typ: TYP_RETURN, cid, epk: [0u8; 32], next: String::new(), payload })
+}
+
+/// 发起者/上一跳剥离回程帧：返回内层字节。
+pub fn peel_return(key_rev: &[u8; 32], frame: &Frame) -> Result<Vec<u8>, String> {
+    if frame.typ != TYP_RETURN {
+        return Err("非 RETURN 帧".into());
+    }
+    let nonce = [0u8; 12];
+    aes_open(key_rev, &nonce, &frame.payload)
+}
+
+/// 端到端加密：返回（信封字节, 回复密钥）。信封 = epk(32) || nonce(12) || AES-GCM(明文)。
+pub fn e2e_seal(recipient_node_id: &str, plaintext: &[u8]) -> Result<(Vec<u8>, [u8; 32]), String> {
+    let recip_pub = crate::mailbox::node_id_to_x25519(recipient_node_id)?;
+    let (eph_seed, epk) = eph_keypair()?;
+    let shared = crate::mailbox::x25519_shared(&recip_pub, &eph_seed);
+    let kf = e2e_kdf(&shared, &epk, recipient_node_id, b"fwd");
+    let kr = e2e_kdf(&shared, &epk, recipient_node_id, b"rev");
+    let nonce = rand12()?;
+    let ct = aes_seal(&kf, &nonce, plaintext)?;
+    let mut env = Vec::with_capacity(44 + ct.len());
+    env.extend_from_slice(&epk);
+    env.extend_from_slice(&nonce);
+    env.extend_from_slice(&ct);
+    Ok((env, kr))
+}
+
+/// 接收方解开 E2E 信封：返回（明文, 回复密钥）。只有持有对应 Ed25519 私钥种子的节点能成功。
+pub fn e2e_open(my_seed: &[u8; 32], my_node_id: &str, envelope: &[u8]) -> Result<(Vec<u8>, [u8; 32]), String> {
+    if envelope.len() < 44 {
+        return Err("E2E 信封过短".into());
+    }
+    let mut epk = [0u8; 32];
+    epk.copy_from_slice(&envelope[..32]);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&envelope[32..44]);
+    let ct = &envelope[44..];
+    let shared = crate::mailbox::x25519_shared(&epk, my_seed);
+    let kf = e2e_kdf(&shared, &epk, my_node_id, b"fwd");
+    let kr = e2e_kdf(&shared, &epk, my_node_id, b"rev");
+    let plain = aes_open(&kf, &nonce, ct)?;
+    Ok((plain, kr))
+}
+
+/// 接收方封装 E2E 回复：nonce(12) || AES-GCM(回复明文)。
+pub fn e2e_reply_seal(key_rev: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let nonce = rand12()?;
+    let ct = aes_seal(key_rev, &nonce, plaintext)?;
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// 发起者解开 E2E 回复。
+pub fn e2e_reply_open(key_rev: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 12 {
+        return Err("回复过短".into());
+    }
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&data[..12]);
+    aes_open(key_rev, &nonce, &data[12..])
+}
+
+// ---------------------------------------------------------------------------
+// 发起者：建立电路并发送（RPC 语义：等待一条加密回复）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct AnonResult {
+    pub circuit: Vec<String>,
+    pub reply: Value,
+}
+
+async fn connect_app(shared: &Arc<Shared>, peer: &str) -> Result<iroh::endpoint::Connection, String> {
+    let addr: iroh::EndpointAddr = shared.peer_addr(peer).ok_or_else(|| format!("未知对等端: {peer}"))?;
+    let conn = tokio::time::timeout(std::time::Duration::from_secs(15), shared.endpoint.connect(addr, shared.app_alpn()))
+        .await
+        .map_err(|_| format!("连接 {peer} 超时"))?
+        .map_err(|e| format!("连接 {peer} 失败: {e}"))?;
+    Ok(conn)
+}
+
+async fn write_app_header(send: &mut iroh::endpoint::SendStream, plugin: &str, proto: &str) -> Result<(), String> {
+    let mut v = serde_json::to_vec(&json!({"plugin": plugin, "proto": proto, "meta": {}})).unwrap_or_default();
+    v.push(b'\n');
+    send.write_all(&v).await.map_err(|e| format!("写头部失败: {e}"))
+}
+
+/// 选择中继：从已知在线节点中随机挑选 `hops` 个互不相同的节点（排除自己、接收方与冷却中的失败中继）。
+pub fn pick_relays(known: &[String], me: &str, recipient: &str, hops: usize, exclude: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut cand: Vec<(u64, String)> = Vec::new();
+    for id in known {
+        if id == me || id == recipient || exclude.contains(id) {
+            continue;
+        }
+        let mut b = [0u8; 8];
+        if getrandom::fill(&mut b).is_ok() {
+            cand.push((u64::from_be_bytes(b), id.clone()));
+        }
+    }
+    cand.sort();
+    cand.into_iter().map(|(_, id)| id).take(hops.max(1)).collect()
+}
+
+/// 通过洋葱电路发送一条端到端加密消息，并等待加密回复。
+/// `hops` = 中继跳数（默认 3；可用节点不足时自动降级为可用数量，最少 1 跳）。
+pub async fn send_anon(shared: &Arc<Shared>, recipient: &str, payload: &[u8], hops: usize, timeout_ms: u64) -> Result<AnonResult, String> {
+    let me = shared.node_id();
+    if recipient == me {
+        return Err("不能向自己发送匿名消息".into());
+    }
+    // 校验接收方节点 ID 合法
+    crate::mailbox::node_id_to_x25519(recipient)?;
+    let known: Vec<String> = shared.known_peer_ids().into_iter().map(|id| id.to_string()).collect();
+    // 最多尝试 4 次：每次重新随机选路，并把失败电路里的中继放入 30 秒熔断冷却（兼容混跑旧版本/离线中继）
+    let mut last_err = String::new();
+    for attempt in 0..4u32 {
+        let now = crate::util::now_ms();
+        let exclude: std::collections::HashSet<String> = {
+            let mut bad = shared.anon_failed_relays.lock().unwrap_or_else(|e| e.into_inner());
+            bad.retain(|_, until| *until > now);
+            bad.keys().cloned().collect()
+        };
+        let relays = pick_relays(&known, &me, recipient, hops, &exclude);
+        if relays.is_empty() {
+            return Err("没有可用中继节点（至少需要 1 个已知在线节点，且均不在熔断冷却中）".into());
+        }
+        match send_anon_inner(shared, &me, recipient, &relays, payload, timeout_ms).await {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                // 熔断该电路上的中继 30 秒，下一次换一批节点
+                {
+                    let until = now + 30_000;
+                    let mut bad = shared.anon_failed_relays.lock().unwrap_or_else(|e| e.into_inner());
+                    for r in &relays {
+                        bad.insert(r.clone(), until);
+                    }
+                }
+                crate::log_line("warn", &format!("匿名发送第 {} 次失败（{} 跳），换路重试: {e}", attempt + 1, relays.len()));
+                last_err = e;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    }
+    Err(format!("匿名发送失败（已重试 4 次）: {last_err}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_anon_inner(
+    shared: &Arc<Shared>,
+    _me: &str,
+    recipient: &str,
+    relays: &[String],
+    payload: &[u8],
+    timeout_ms: u64,
+) -> Result<AnonResult, String> {
+    let (env, reply_key) = e2e_seal(recipient, payload)?;
+    let n = relays.len();
+    let mut cids = vec![0u32; n];
+    let mut rev_keys: Vec<[u8; 32]> = vec![[0u8; 32]; n];
+    let mut inner = env;
+    // 从最后一跳往前逐层封装，同时保留每跳的反向密钥（发起者侧）
+    for i in (0..n).rev() {
+        let cid = rand_cid()?;
+        cids[i] = cid;
+        let next = if i == n - 1 { recipient.to_string() } else { relays[i + 1].clone() };
+        let (frame, kr) = seal_hop_with_reply(&relays[i], cid, &next, &inner)?;
+        rev_keys[i] = kr;
+        inner = encode_frame(&frame);
+    }
+    let first = relays[0].clone();
+    let fut = async {
+        let conn = connect_app(shared, &first).await?;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| format!("打开流失败: {e}"))?;
+        write_app_header(&mut send, PLUGIN_RESERVED, "onion").await?;
+        send.write_all(&inner).await.map_err(|e| format!("写请求失败: {e}"))?;
+        let _ = send.finish();
+        // 读取回程：第一层用第 0 跳反向密钥，之后逐层剥离
+        let f0 = read_frame(&mut recv).await?;
+        if f0.cid != cids[0] {
+            return Err("回程电路号不匹配".into());
+        }
+        let mut data = peel_return(&rev_keys[0], &f0)?;
+        for i in 1..n {
+            let fi = decode_frame(&data).ok_or_else(|| format!("回程帧损坏(i={i}, len={}, head={:?})", data.len(), &data[..data.len().min(8)]))?;
+            data = peel_return(&rev_keys[i], &fi)?;
+        }
+        let reply_plain = e2e_reply_open(&reply_key, &data)?;
+        let reply: Value = serde_json::from_slice(&reply_plain).map_err(|e| format!("回复不是合法 JSON: {e}"))?;
+        Ok::<Value, String>(reply)
+    };
+    let reply = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms.max(1000)), fut)
+        .await
+        .map_err(|_| "匿名发送超时（中继无响应）".to_string())??;
+    Ok(AnonResult { circuit: relays.to_vec(), reply })
+}
+
+/// 与 [`seal_hop`] 相同，但同时返回发起者侧的「反向密钥」，供逐层剥离回包。
+pub fn seal_hop_with_reply(hop_node_id: &str, cid: u32, next: &str, inner: &[u8]) -> Result<(Frame, [u8; 32]), String> {
+    let hop_pub = crate::mailbox::node_id_to_x25519(hop_node_id)?;
+    let (eph_seed, epk) = eph_keypair()?;
+    let shared = crate::mailbox::x25519_shared(&hop_pub, &eph_seed);
+    let kf = hop_kdf(&shared, &epk, cid, b"fwd");
+    let kr = hop_kdf(&shared, &epk, cid, b"rev");
+    let nonce = [0u8; 12];
+    let payload = aes_seal(&kf, &nonce, inner)?;
+    Ok((Frame { typ: TYP_FORWARD, cid, epk, next: next.to_string(), payload }, kr))
+}
+
+// ---------------------------------------------------------------------------
+// 中继 / 接收方：处理入站 `__anon/*` 应用流
+// ---------------------------------------------------------------------------
+
+async fn read_to_end_capped<R: AsyncRead + Unpin>(r: &mut R, cap: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let n = r.read(&mut buf).await.map_err(|e| format!("读流失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > cap {
+            return Err("流数据超过上限".into());
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+/// 中继节点处理 `__anon/onion` 入站流（挂载在应用 ALPN 的入站流处理器中）。
+pub async fn handle_relay_stream(shared: Arc<Shared>, peer: String, mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoint::RecvStream) {
+    let res = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let frame = read_frame(&mut recv).await?;
+        if frame.typ != TYP_FORWARD {
+            return Err("中继只接受 FORWARD 帧".into());
+        }
+        let next = frame.next.clone();
+        if next.is_empty() || next == shared.node_id() {
+            return Err("非法下一跳".into());
+        }
+        let seed = shared.identity.secret.to_bytes();
+        let (key_rev, plain) = peel_hop(&seed, &frame)?;
+        // 内层是完整帧 → 继续中继；否则是最终 E2E 信封 → 投递给接收方
+        let (proto, body) = if decode_frame(&plain).is_some() { ("onion", plain) } else { ("deliver", plain) };
+        let addr = shared.peer_addr(&next).ok_or_else(|| format!("未知下一跳 {next}"))?;
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(15), shared.endpoint.connect(addr, shared.app_alpn()))
+            .await
+            .map_err(|_| "连接下一跳超时".to_string())?
+            .map_err(|e| format!("连接下一跳失败: {e}"))?;
+        let (mut ds, mut dr) = conn.open_bi().await.map_err(|e| format!("打开下游流失败: {e}"))?;
+        write_app_header(&mut ds, PLUGIN_RESERVED, proto).await?;
+        ds.write_all(&body).await.map_err(|e| format!("转发失败: {e}"))?;
+        let _ = ds.finish();
+        let resp = read_to_end_capped(&mut dr, MAX_FRAME_PAYLOAD).await?;
+        let ret = wrap_return(frame.cid, &key_rev, &resp)?;
+        write_frame(&mut send, &ret).await?;
+        let _ = send.finish();
+        shared.anon_forwarded.fetch_add(1, Ordering::Relaxed);
+        let _ = peer;
+        Ok::<(), String>(())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            crate::log_line("warn", &format!("匿名中继失败（来自 {peer}）: {e}"));
+            let _ = send.reset(iroh::endpoint::VarInt::from_u32(0));
+        }
+        Err(_) => {
+            crate::log_line("warn", &format!("匿名中继超时（来自 {peer}）"));
+            let _ = send.reset(iroh::endpoint::VarInt::from_u32(0));
+        }
+    }
+}
+
+/// 接收方处理 `__anon/deliver` 入站流：解开 E2E 信封，投递到消息总线并返回加密回复。
+pub async fn handle_deliver_stream(shared: Arc<Shared>, peer: String, mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoint::RecvStream) {
+    let res = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let env = read_to_end_capped(&mut recv, MAX_FRAME_PAYLOAD).await?;
+        let seed = shared.identity.secret.to_bytes();
+        let me = shared.node_id();
+        let (plain, key_rev) = e2e_open(&seed, &me, &env)?;
+        let v: Value = serde_json::from_slice(&plain).map_err(|e| format!("匿名载荷不是 JSON: {e}"))?;
+        let reply = dispatch_delivered(&shared, &v).await;
+        shared.anon_received.fetch_add(1, Ordering::Relaxed);
+        let out = e2e_reply_seal(&key_rev, serde_json::to_vec(&reply).unwrap_or_default().as_slice())?;
+        send.write_all(&out).await.map_err(|e| format!("写回复失败: {e}"))?;
+        let _ = send.finish();
+        let _ = peer;
+        Ok::<(), String>(())
+    })
+    .await;
+    if let Ok(Err(e)) = res {
+        crate::log_line("warn", &format!("匿名投递处理失败（来自最后一跳 {peer}）: {e}"));
+    } else if res.is_err() {
+        crate::log_line("warn", &format!("匿名投递处理超时（来自最后一跳 {peer}）"));
+    }
+}
+
+/// 将解开的匿名消息分发：带 `topic` + `body` 的走匿名 gossip 投递；否则进入匿名收件箱并广播事件。
+pub async fn dispatch_delivered(shared: &Arc<Shared>, v: &Value) -> Value {
+    if let (Some(topic), Some(body)) = (v.get("topic").and_then(Value::as_str), v.get("body")) {
+        if let Some(tx) = shared.hub_evt.get() {
+            let _ = tx.send(crate::gossip_hub::HubEvent::AnonGossip { topic: topic.to_string(), body: body.clone() });
+            return json!({"ok": true, "delivered": true});
+        }
+        return json!({"ok": false, "error": "hub 未就绪"});
+    }
+    let mut inbox = shared.anon_inbox.lock().unwrap_or_else(|e| e.into_inner());
+    inbox.push(json!({"received_ms": crate::util::now_ms(), "data": v}));
+    while inbox.len() > 200 {
+        inbox.remove(0);
+    }
+    drop(inbox);
+    let _ = shared.events_tx.send(("anon_message".to_string(), v.clone()));
+    json!({"ok": true, "received": true})
+}
+
+/// 供 IPC `anon_send` 使用：把文本/JSON 载荷包装后发送。
+pub fn build_payload(text: Option<&str>, payload_b64: Option<&str>, topic: Option<&str>, body: Option<&Value>) -> Result<Vec<u8>, String> {
+    if let (Some(t), Some(b)) = (topic, body) {
+        return serde_json::to_vec(&json!({"topic": t, "body": b})).map_err(|e| e.to_string());
+    }
+    if let Some(b64) = payload_b64 {
+        return base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| format!("payload_b64 非法: {e}"));
+    }
+    if let Some(t) = text {
+        return serde_json::to_vec(&json!({"text": t})).map_err(|e| e.to_string());
+    }
+    Err("缺少 payload / payload_b64 / topic+body".into())
+}
+
+/// 把接收到的匿名原始载荷转成展示用的字符串（JSON 原样，其它尝试 UTF-8，再退回 hex）。
+pub fn payload_preview(data: &Value) -> String {
+    match data {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_identity() -> (ed25519_dalek::SigningKey, [u8; 32], String) {
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).unwrap();
+        let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let id_bytes = sk.verifying_key().to_bytes();
+        let id = id_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        (sk, seed, id)
+    }
+
+    #[test]
+    fn frame_encode_decode_roundtrip() {
+        let f = Frame { typ: TYP_FORWARD, cid: 0xdead_beef, epk: [7u8; 32], next: "node-abc".into(), payload: vec![1, 2, 3, 4] };
+        let b = encode_frame(&f);
+        assert_eq!(decode_frame(&b), Some(f));
+        // 非帧数据（E2E 信封）不会被误判
+        assert!(decode_frame(&[0u8; 64]).is_none());
+        assert!(decode_frame(&b[..b.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn e2e_bidirectional_keys_and_reply() {
+        let (_sk_r, seed_r, id_r) = test_identity();
+        let (_sk_other, seed_other, id_other) = test_identity();
+        let (env, reply_key) = e2e_seal(&id_r, b"hello stardust").unwrap();
+        // 错误接收方解不开
+        assert!(e2e_open(&seed_other, &id_other, &env).is_err());
+        // 正确接收方解开，得到相同回复密钥
+        let (plain, rk) = e2e_open(&seed_r, &id_r, &env).unwrap();
+        assert_eq!(plain, b"hello stardust");
+        let reply = e2e_reply_seal(&rk, b"ack:ok").unwrap();
+        // 发起者用自己保留的反向密钥能解开回复
+        assert_eq!(e2e_reply_open(&reply_key, &reply).unwrap(), b"ack:ok");
+        // 篡改回复必然失败
+        let mut bad = reply.clone();
+        bad[15] ^= 0xff;
+        assert!(e2e_reply_open(&reply_key, &bad).is_err());
+    }
+
+    #[test]
+    fn three_hop_onion_only_exit_learns_recipient_and_layers_peel() {
+        let (_s1, seed1, id1) = test_identity();
+        let (_s2, seed2, id2) = test_identity();
+        let (_s3, seed3, id3) = test_identity();
+        let (_sr, seed_r, id_r) = test_identity();
+        let relays = [id1.clone(), id2.clone(), id3.clone()];
+        let (env, reply_key) = e2e_seal(&id_r, b"secret payload").unwrap();
+        let n = 3;
+        let mut cids = [0u32; 3];
+        let mut revs = vec![[0u8; 32]; 3];
+        let mut wire = env;
+        for i in (0..n).rev() {
+            let cid = rand_cid().unwrap();
+            cids[i] = cid;
+            let next = if i == n - 1 { id_r.clone() } else { relays[i + 1].clone() };
+            let (frame, kr) = seal_hop_with_reply(&relays[i], cid, &next, &wire).unwrap();
+            revs[i] = kr;
+            wire = encode_frame(&frame);
+        }
+        // 第 1 跳：只看到 next=id2，看不到最终接收方，也解不开内层内容
+        let f1 = decode_frame(&wire).unwrap();
+        assert_eq!(f1.next, id2);
+        assert!(!String::from_utf8_lossy(&f1.payload).contains("secret"));
+        let (kr1, p1) = peel_hop(&seed1, &f1).unwrap();
+        assert_eq!(kr1, revs[0]);
+        let f2 = decode_frame(&p1).unwrap();
+        assert_eq!(f2.next, id3);
+        let (kr2, p2) = peel_hop(&seed2, &f2).unwrap();
+        assert_eq!(kr2, revs[1]);
+        let f3 = decode_frame(&p2).unwrap();
+        assert_eq!(f3.next, id_r);
+        let (kr3, p3) = peel_hop(&seed3, &f3).unwrap();
+        assert_eq!(kr3, revs[2]);
+        // 出口解出的内层是 E2E 信封而非帧，无法读取明文
+        assert!(decode_frame(&p3).is_none());
+        let (plain, rk) = e2e_open(&seed_r, &id_r, &p3).unwrap();
+        assert_eq!(plain, b"secret payload");
+        // 回程：接收方加密 → 每跳用自己的反向密钥再包一层 → 发起者逐层剥离
+        let mut back = e2e_reply_seal(&rk, b"{\"ok\":true}").unwrap();
+        for i in (0..n).rev() {
+            let fr = wrap_return(cids[i], &kr_of(&[kr1, kr2, kr3][i]), &back).unwrap();
+            back = encode_frame(&fr);
+        }
+        let r1 = decode_frame(&back).unwrap();
+        let d1 = peel_return(&revs[0], &r1).unwrap();
+        let r2 = decode_frame(&d1).unwrap();
+        let d2 = peel_return(&revs[1], &r2).unwrap();
+        let r3 = decode_frame(&d2).unwrap();
+        let d3 = peel_return(&revs[2], &r3).unwrap();
+        assert_eq!(e2e_reply_open(&reply_key, &d3).unwrap(), b"{\"ok\":true}");
+        // 中继 2 偷看回程：它只能用自己的一层，拿不到最终明文
+        assert!(!String::from_utf8_lossy(&r1.payload).contains("ok"));
+    }
+
+    fn kr_of(k: &[u8; 32]) -> [u8; 32] {
+        *k
+    }
+
+    #[test]
+    fn pick_relays_excludes_self_and_recipient() {
+        let known: Vec<String> = vec!["a".into(), "b".into(), "c".into(), "me".into(), "to".into()];
+        let none = std::collections::HashSet::new();
+        let r = pick_relays(&known, "me", "to", 3, &none);
+        assert_eq!(r.len(), 3);
+        assert!(!r.contains(&"me".to_string()));
+        assert!(!r.contains(&"to".to_string()));
+        // 可用节点不足时自动降级
+        let r2 = pick_relays(&["a".into(), "me".into()], "me", "to", 3, &none);
+        assert_eq!(r2, vec!["a".to_string()]);
+        // 熔断排除：a 在冷却中时只选到 b
+        let mut bad = std::collections::HashSet::new();
+        bad.insert("a".to_string());
+        let r3 = pick_relays(&known, "me", "to", 3, &bad);
+        assert!(!r3.contains(&"a".to_string()) && r3.len() == 2);
+    }
+}

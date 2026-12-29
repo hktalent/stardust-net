@@ -188,6 +188,25 @@ pub async fn handle_app_connection(shared: Arc<Shared>, plugins: PluginHost, con
         let plugin = header.get("plugin").and_then(Value::as_str).unwrap_or("").to_string();
         let proto = header.get("proto").and_then(Value::as_str).unwrap_or("").to_string();
         let meta = header.get("meta").cloned().unwrap_or(json!({}));
+        // 核心保留协议：匿名洋葱中继 / 匿名投递（无需任何插件加载）
+        if plugin == crate::anonymity::PLUGIN_RESERVED {
+            match proto.as_str() {
+                "onion" => {
+                    crate::anonymity::handle_relay_stream(shared.clone(), peer.clone(), send, recv).await;
+                    // 保持连接 2 秒再释放，避免回程帧刚写入对端尚未读完连接就被关闭（丢帧/重置）
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                "deliver" => {
+                    crate::anonymity::handle_deliver_stream(shared.clone(), peer.clone(), send, recv).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                other => {
+                    conn.close(VarInt::from_u32(1), b"bad anon proto");
+                    return Err(format!("未知匿名协议 {other}"));
+                }
+            }
+            return Ok(());
+        }
         if plugin.is_empty() || !plugins.has(&plugin).await {
             return Err(format!("目标子程序 '{plugin}' 未加载"));
         }
@@ -332,6 +351,31 @@ pub async fn handle_effect(ctx: EffectCtx, plugin: String, eff: Value) {
             if let Err(e) = ctx.hub.send(&topic, &data).await {
                 crate::log_line("warn", &format!("[{plugin}] gossip_send 失败: {e}"));
             }
+        }
+        "anon_send" => {
+            // 子程序经洋葱电路匿名发送（RPC：返回加密回复；不暴露真实节点 ID 给接收方）
+            let req_id = eff.get("req_id").and_then(Value::as_str).unwrap_or("").to_string();
+            let to = eff.get("to").and_then(Value::as_str).unwrap_or("").to_string();
+            let hops = eff.get("hops").and_then(Value::as_u64).unwrap_or(3).clamp(1, 5) as usize;
+            let timeout_ms = eff.get("timeout_ms").and_then(Value::as_u64).unwrap_or(20000);
+            let payload = crate::anonymity::build_payload(
+                eff.get("text").and_then(Value::as_str),
+                eff.get("payload_b64").and_then(Value::as_str),
+                eff.get("topic").and_then(Value::as_str),
+                eff.get("body"),
+            );
+            let plugins = ctx.plugins.clone();
+            let shared2 = shared.clone();
+            tokio::spawn(async move {
+                let ev = match payload {
+                    Err(e) => json!({"type": "anon_sent", "req_id": req_id, "ok": false, "error": e}),
+                    Ok(p) => match crate::anonymity::send_anon(&shared2, &to, &p, hops, timeout_ms).await {
+                        Ok(r) => json!({"type": "anon_sent", "req_id": req_id, "ok": true, "hops": r.circuit.len(), "reply": r.reply}),
+                        Err(e) => json!({"type": "anon_sent", "req_id": req_id, "ok": false, "error": e}),
+                    },
+                };
+                notify_plugin(&plugins, &plugin, ev).await;
+            });
         }
         "blob_add" => {
             let req_id = eff.get("req_id").and_then(Value::as_str).unwrap_or("").to_string();

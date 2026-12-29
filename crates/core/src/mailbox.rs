@@ -31,7 +31,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Ed25519 32 字节种子 -> X25519 私钥字节（SHA-512 前 32 字节）。
-fn ed_seed_to_x25519(seed: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn ed_seed_to_x25519(seed: &[u8; 32]) -> [u8; 32] {
     let digest = Sha512::digest(seed);
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest[..32]);
@@ -47,7 +47,7 @@ pub fn node_id_to_x25519(node_id: &str) -> Result<[u8; 32], String> {
     Ok(vk.to_montgomery().to_bytes())
 }
 
-fn x25519_shared(their_pub: &[u8; 32], my_priv_seed: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn x25519_shared(their_pub: &[u8; 32], my_priv_seed: &[u8; 32]) -> [u8; 32] {
     let their = curve25519_dalek::montgomery::MontgomeryPoint(*their_pub);
     let scalar_bytes = ed_seed_to_x25519(my_priv_seed);
     let shared = their.mul_clamped(scalar_bytes);

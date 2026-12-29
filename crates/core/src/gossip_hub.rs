@@ -12,6 +12,8 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone)]
 pub enum HubEvent {
     Gossip { topic: String, from: String, body: Value },
+    /// 经洋葱电路匿名投递到本节点的消息（from 不可见，统一为 anonymous）。
+    AnonGossip { topic: String, body: Value },
     NeighborUp { topic: String, peer: String },
     NeighborDown { topic: String, peer: String },
 }

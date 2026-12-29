@@ -98,6 +98,15 @@ pub struct Shared {
     pub msgstore: crate::msgstore::MsgStore,
     /// 多端同步状态（设备列表、同步组密钥、待发队列、nonce 去重窗口）。
     pub devsync: Mutex<crate::devsync::DevSyncState>,
+    /// Gossip 事件发送端（供核心匿名投递把解开的匿名消息注入事件循环）。
+    pub hub_evt: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::gossip_hub::HubEvent>>,
+    /// 匿名收件箱（解开后的匿名消息，最多保留 200 条；不落盘）。
+    pub anon_inbox: Mutex<Vec<Value>>,
+    /// 匿名中继统计：本节点替他人转发过的电路消息数 / 本节点收到的匿名消息数。
+    pub anon_forwarded: AtomicU64,
+    pub anon_received: AtomicU64,
+    /// 匿名中继熔断表：节点 ID -> 冷却截止时间 ms（失败过的中继在冷却期内不被选路，避免反复选到旧版本/离线节点）
+    pub anon_failed_relays: Mutex<HashMap<String, u64>>,
 }
 
 impl Shared {

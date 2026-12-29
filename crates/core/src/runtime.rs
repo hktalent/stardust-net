@@ -250,6 +250,40 @@ impl RuntimeHandle {
                 uis.sort_by_key(|u| u.get("order").and_then(Value::as_i64).unwrap_or(0));
                 json!({"ok": true, "output": {"plugins": uis}})
             }
+            // ---- 高匿洋葱路由（Onion Circuit） ----
+            "anon_send" => {
+                let to = req.get("to").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                if to.is_empty() {
+                    return json!({"ok": false, "error": "缺少接收方节点 ID（to）"});
+                }
+                let hops = req.get("hops").and_then(Value::as_u64).unwrap_or(3).clamp(1, 5) as usize;
+                let timeout_ms = req.get("timeout_ms").and_then(Value::as_u64).unwrap_or(20000);
+                let payload = match crate::anonymity::build_payload(
+                    req.get("text").and_then(Value::as_str),
+                    req.get("payload_b64").and_then(Value::as_str),
+                    req.get("topic").and_then(Value::as_str),
+                    req.get("body"),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return json!({"ok": false, "error": e}),
+                };
+                match crate::anonymity::send_anon(&self.shared, &to, &payload, hops, timeout_ms).await {
+                    Ok(r) => json!({"ok": true, "output": {"hops": r.circuit.len(), "reply": r.reply}}),
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
+            "anon_inbox" => {
+                let drain = req.get("drain").and_then(Value::as_bool).unwrap_or(false);
+                let mut inbox = self.shared.anon_inbox.lock().unwrap_or_else(|e| e.into_inner());
+                let items: Vec<Value> = if drain { std::mem::take(&mut *inbox) } else { inbox.clone() };
+                json!({"ok": true, "output": {"items": items, "count": items.len()}})
+            }
+            "anon_status" => {
+                let forwarded = self.shared.anon_forwarded.load(std::sync::atomic::Ordering::Relaxed);
+                let received = self.shared.anon_received.load(std::sync::atomic::Ordering::Relaxed);
+                let pending = self.shared.anon_inbox.lock().unwrap_or_else(|e| e.into_inner()).len();
+                json!({"ok": true, "output": {"forwarded": forwarded, "received": received, "inbox": pending, "default_hops": 3, "protocols": ["__anon/onion", "__anon/deliver"]}})
+            }
             "net_doctor" => {
                 let cfg = NodeConfig::load(&self.shared.paths.config());
                 json!({"ok": true, "output": crate::discovery::doctor_view(&self.shared, &cfg)})
@@ -1018,6 +1052,11 @@ pub async fn run_daemon(
         hub: std::sync::OnceLock::new(),
         msgstore: crate::msgstore::MsgStore::open(paths.root.join("msgstore")),
         devsync: std::sync::Mutex::new(crate::devsync::DevSyncState::default()),
+        hub_evt: std::sync::OnceLock::new(),
+        anon_inbox: std::sync::Mutex::new(Vec::new()),
+        anon_forwarded: AtomicU64::new(0),
+        anon_received: AtomicU64::new(0),
+        anon_failed_relays: std::sync::Mutex::new(HashMap::new()),
     });
     // 优质节点状态（first_seen / 目录缓存 / 最新版本缓存）从 quality.json 恢复
     *shared.quality.lock().unwrap() = crate::quality::QualityState::load(&shared);
@@ -1033,6 +1072,7 @@ pub async fn run_daemon(
 
     // 5. Gossip 中心 + 事件通道
     let (hub_evt_tx, mut hub_evt_rx) = tokio::sync::mpsc::unbounded_channel::<HubEvent>();
+    let _ = shared.hub_evt.set(hub_evt_tx.clone());
     let hub = GossipHub::new(gossip.clone(), shared.clone(), hub_evt_tx);
     let _ = shared.hub.set(hub.clone());
 
@@ -1204,6 +1244,16 @@ pub async fn run_daemon(
                         }
                         for plugin in hub.subscribers(&topic).await {
                             plugins.call(&plugin, json!({"op": "event", "event": {"type": "peer", "peer": peer, "online": true}})).await;
+                        }
+                    }
+                    // 匿名投递注入的 gossip 消息：发送者显示为 anonymous，不把来源中继记成对等节点
+                    HubEvent::AnonGossip { topic, body } => {
+                        if topic == discovery {
+                            continue;
+                        }
+                        for plugin in hub.subscribers(&topic).await {
+                            let event = json!({"type": "gossip", "topic": topic, "from": "anonymous", "data": body, "anon": true});
+                            plugins.call(&plugin, json!({"op": "event", "event": event})).await;
                         }
                     }
                     HubEvent::NeighborDown { topic, peer } => {
