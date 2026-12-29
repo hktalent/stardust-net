@@ -186,6 +186,7 @@ const ADMIN_RPC_CMDS: &[&str] = &[
     "msg_append",
     "roles_list",
     "plugin_load",
+    "plugin_fetch",
     "plugin_unload",
     "plugin_check_update",
     "add_peer",
@@ -193,6 +194,61 @@ const ADMIN_RPC_CMDS: &[&str] = &[
     "upgrade_check",
     "upgrade_apply",
 ];
+
+
+/// 演示节点只读模式：由 `STARDUST_DEMO_READONLY=1` 开启。
+/// 公网 Demo 的令牌会出现在页面里，因此即使令牌泄露，也只能读取演示状态，
+/// 不能写配置、装卸/更新插件、改策略、启停守护进程或调用有副作用的子模块命令。
+pub(crate) fn demo_readonly() -> bool {
+    std::env::var("STARDUST_DEMO_READONLY")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+const DEMO_SAFE_RPC_CMDS: &[&str] = &[
+    "status", "peers", "quality_status", "directory", "release_info", "plugin_list",
+    "config_show", "policy_show", "roles_list", "audit_list", "audit_stats",
+    "msg_stats", "msg_channels", "msg_query", "msg_search", "msg_since", "devices",
+    "anon_status", "anon_inbox", "ui_list", "blob_preview",
+];
+
+/// 子模块只读命令白名单（演示节点默认拒绝其它一切 `call`，含会写盘、联网、拉起进程的命令）。
+fn demo_call_allowed(plugin: &str, cmd: &str) -> bool {
+    match plugin {
+        "social" => matches!(cmd, "whoami" | "channels" | "recv" | "messages" | "history" | "outbox" | "pending" | "reliable" | "sla"),
+        "sync" => matches!(cmd, "list" | "ls" | "status" | "conflicts" | "versions" | "history" | "trusted" | "stats" | "discovered" | "verify" | "diff"),
+        "tunnel" => matches!(cmd, "services" | "list" | "quick-status" | "forwards"),
+        "rcm" | "mplay" => matches!(cmd, "info" | "status"),
+        "assist" => matches!(cmd, "sessions" | "list" | "ls" | "info"),
+        _ => false,
+    }
+}
+
+/// 返回 `Some(原因)` 表示演示只读模式拒绝该 RPC。
+pub(crate) fn demo_guard(req: &Value) -> Option<String> {
+    if !demo_readonly() {
+        return None;
+    }
+    let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+    if cmd == "call" {
+        let plugin = req.get("plugin").and_then(Value::as_str).unwrap_or("");
+        let sub = req
+            .get("args")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if demo_call_allowed(plugin, sub) {
+            return None;
+        }
+        return Some(format!("演示节点为只读模式：禁止调用 {plugin} {sub}"));
+    }
+    if DEMO_SAFE_RPC_CMDS.contains(&cmd) {
+        None
+    } else {
+        Some(format!("演示节点为只读模式：禁止执行 {cmd}"))
+    }
+}
 
 /// 启动本地 Web 控制台（阻塞直到进程被终止）。
 /// `allow_lan = true` 时允许局域网内其它主机访问（多用户共享同一实例，每个用户使用各自令牌）。
@@ -314,6 +370,10 @@ async fn handle_conn(stream: TcpStream, paths: Paths, token: String) -> std::io:
 
     // 文件上传走流式落盘，不把整个请求体读进内存
     if method == "POST" && path == "/api/social/send-file" {
+        if demo_readonly() {
+            let body = serde_json::to_vec(&json!({"ok": false, "error": "演示节点为只读模式：禁止上传文件"})).unwrap();
+            return respond(&mut wr, 403, "application/json; charset=utf-8", &body).await;
+        }
         return handle_social_send_file(reader, &mut wr, &paths, authorized, &query, content_length).await;
     }
 
@@ -373,6 +433,9 @@ Service-Worker-Allowed: /",
             };
             let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
             let is_admin = principal.as_ref().map(|p| p.admin).unwrap_or(false);
+            if let Some(reason) = demo_guard(&req) {
+                return respond(&mut wr, 403, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": reason, "demo_readonly": true})).unwrap()).await;
+            }
             if !is_admin && ADMIN_RPC_CMDS.contains(&cmd) {
                 let who = principal.as_ref().map(|p| p.name.as_str()).unwrap_or("?");
                 return respond(&mut wr, 403, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": format!("权限不足：用户 {who} 无权执行 {cmd}，该操作需要管理员令牌")})).unwrap()).await;
@@ -882,5 +945,21 @@ mod tests {
     fn pct_encode_keeps_unreserved() {
         assert_eq!(pct_encode_uri_component("a-b_c.d~e"), "a-b_c.d~e");
         assert_eq!(pct_encode_uri_component("中文 1.png"), "%E4%B8%AD%E6%96%87%201.png");
+    }
+
+    #[test]
+    fn demo_guard_blocks_mutations_and_allows_readonly() {
+        assert!(demo_call_allowed("social", "channels"));
+        assert!(!demo_call_allowed("social", "send"));
+        assert!(!demo_call_allowed("social", "send-file"));
+        assert!(!demo_call_allowed("assist", "mobile"));
+        assert!(!demo_call_allowed("tunnel", "expose"));
+        assert!(!demo_call_allowed("sync", "add"));
+        assert!(!demo_call_allowed("unknown", "status"));
+        assert!(DEMO_SAFE_RPC_CMDS.contains(&"status"));
+        assert!(!DEMO_SAFE_RPC_CMDS.contains(&"plugin_load"));
+        assert!(!DEMO_SAFE_RPC_CMDS.contains(&"config_set"));
+        assert!(!DEMO_SAFE_RPC_CMDS.contains(&"stop"));
+        assert!(!DEMO_SAFE_RPC_CMDS.contains(&"call"));
     }
 }

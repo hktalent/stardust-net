@@ -16,11 +16,26 @@ services:
     restart: unless-stopped
     environment:
       STARDUST_DATA_DIR: /data
+      # 公网 Demo：只读模式（令牌是公开的，即使泄露也不能写入/装卸插件/改策略/拉起进程）
+      STARDUST_DEMO_READONLY: "1"
       # Demo-only console token (this node holds no real identity or data).
       STARDUST_DEMO_TOKEN: "${STARDUST_DEMO_TOKEN:-sd-demo-7f3a9c1e5b2d4a60}"
     volumes:
       - stardust-demo-data:/data
+    # 安全隔离：只读根文件系统、无特权、丢弃全部 capability、限制资源
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /run:rw,noexec,nosuid,size=8m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    cpus: 1.0
     # nginx (service `site`) shares this network namespace and listens on 8080.
+    # 对外端口保持不变：仅本机回环 127.0.0.1:9788 → 容器 8080（由外部隧道/反代接入）
     ports:
       - "127.0.0.1:9788:8080"
 
@@ -31,6 +46,13 @@ services:
     depends_on:
       - stardust
     network_mode: "service:stardust"
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:rw,size=16m
+      - /var/run:rw,size=8m
+      - /tmp:rw,noexec,nosuid,size=8m
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ./site:/usr/share/nginx/html:ro
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro

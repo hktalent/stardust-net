@@ -190,6 +190,10 @@ pub struct RuntimeHandle {
 impl RuntimeHandle {
     pub async fn dispatch_ipc(&self, req: &Value) -> Value {
         let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+        // 演示节点只读护栏（核心侧二次校验，防止绕过 Web 层直接走本地 IPC 或其它入口）。
+        if let Some(reason) = crate::web::demo_guard(req) {
+            return json!({"ok": false, "error": reason, "demo_readonly": true});
+        }
         // 关键管理操作写入企业审计日志（失败也不影响主流程；脱敏：只记录动作与目标 ID）
         match cmd {
             "plugin_load" | "plugin_unload" | "plugin_check_update" | "policy_set" | "policy_block" | "policy_unblock" | "device_unlink" | "stop" => {
