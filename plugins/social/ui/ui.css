@@ -25,8 +25,7 @@
 .sd-dialog-x{margin-left:auto;width:30px;height:30px;padding:0;display:grid;place-items:center;background:transparent;border:1px solid var(--line);border-radius:8px;color:var(--muted);font-size:18px;line-height:1;cursor:pointer;flex:none}
 .sd-dialog-x:hover{color:#fff;border-color:rgba(124,108,255,.6);background:rgba(124,108,255,.14)}
 .chat{display:flex;flex-direction:column;min-height:0;padding:0;overflow:hidden;position:relative;flex:1}
-.chat-head{padding:10px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:6px;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;white-space:nowrap}
-.chat-head::-webkit-scrollbar{display:none}
+.chat-head{padding:10px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:6px;flex-wrap:nowrap;overflow:visible;white-space:nowrap;position:relative;z-index:5}
 .chat-head b{font-size:14px}
 .chat-head .chat-title{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:38%}
 .chat-head #chat-badges{display:inline-flex;align-items:center;gap:4px;min-width:0;overflow:hidden;flex:0 1 auto}
@@ -52,7 +51,8 @@
 .ttl-icon #ttl-badge{font-size:11px;font-variant-numeric:tabular-nums;opacity:.85}
 .ttl-wrap:hover .ttl-icon,.ttl-wrap:focus-within .ttl-icon{color:#fff;border-color:rgba(124,108,255,.5);background:rgba(124,108,255,.16)}
 .ttl-wrap.ttl-off .ttl-icon{opacity:.55;text-decoration:line-through}
-.ttl-pop{display:none;position:absolute;top:calc(100% + 6px);left:0;z-index:30;width:310px;padding:10px 12px;border-radius:12px;background:var(--panel);border:1px solid var(--line);box-shadow:0 16px 40px rgba(0,0,0,.5);flex-direction:column;gap:8px;font-size:12px;color:var(--text)}
+/* 浮层用 fixed 定位并由 JS 按按钮位置计算坐标：.chat 本身 overflow:hidden，absolute 会被裁掉 */
+.ttl-pop{display:none;position:fixed;top:0;left:0;z-index:200;width:310px;max-width:calc(100vw - 16px);padding:10px 12px;border-radius:12px;background:var(--panel);border:1px solid var(--line);box-shadow:0 16px 40px rgba(0,0,0,.55);flex-direction:column;gap:8px;font-size:12px;color:var(--text);white-space:normal}
 .ttl-wrap:hover .ttl-pop,.ttl-wrap:focus-within .ttl-pop{display:flex}
 .ttl-pop .hint{line-height:1.45}
 .msg .ttl{color:var(--cyan);font-variant-numeric:tabular-nums}

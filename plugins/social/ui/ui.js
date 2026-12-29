@@ -68,6 +68,21 @@ window.toggleSoundBtn = () => {
   el.checked = !sdSoundEnabled();
   toggleSound();
 };
+/* ---- 自动删除设置浮层：固定定位到视口坐标，避免被 .chat 的 overflow:hidden 裁切/遮挡 ---- */
+function sdPlaceTtlPop(){
+  const w = $('ttl-wrap'), p = $('ttl-pop'); if(!w || !p) return;
+  const r = w.getBoundingClientRect();
+  const pw = Math.min(310, window.innerWidth - 16);
+  p.style.width = pw + 'px';
+  let left = Math.min(r.left, window.innerWidth - pw - 8);
+  left = Math.max(8, left);
+  p.style.left = left + 'px';
+  p.style.top = '0px';
+  const ph = p.offsetHeight || 160;
+  let top = r.bottom + 4;
+  if (top + ph > window.innerHeight - 8) top = Math.max(8, r.top - ph - 4);
+  p.style.top = top + 'px';
+}
 /* ---- 自动刷新倒计时时钟：环形进度 + 秒数，随 4 秒轮询同步走完一圈 ---- */
 const SD_REFRESH_MS = 4000;
 let __sdNextRefresh = Date.now() + SD_REFRESH_MS;
@@ -632,6 +647,13 @@ SD.on({
         const open = document.querySelector('.sd-modal:not([hidden])');
         if (open) { e.preventDefault(); open.hidden = true; }
       });
+      const ttlWrapEl = $('ttl-wrap');
+      if (ttlWrapEl) {
+        ttlWrapEl.addEventListener('mouseenter', sdPlaceTtlPop);
+        ttlWrapEl.addEventListener('focusin', sdPlaceTtlPop);
+      }
+      window.addEventListener('resize', sdPlaceTtlPop);
+      window.addEventListener('scroll', () => { const w = $('ttl-wrap'); if (w && w.matches(':hover')) sdPlaceTtlPop(); }, true);
       setInterval(() => {
         __sdNextRefresh = Date.now() + SD_REFRESH_MS;
         sdUpdateRefreshCountdown();
