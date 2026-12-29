@@ -10,4 +10,5 @@
 .as-badge.pending{color:#ffd479;border-color:rgba(255,212,121,.45)}
 .as-badge.active{color:#aef2d3;border-color:rgba(61,220,151,.45)}
 .as-badge.ended,.as-badge.declined,.as-badge.expired{color:#8b96b0}
-.as-url{font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--muted);word-break:break-all}
+.as-url{font-family:ui-monospace,Menlo,monospace;font-size:11px;color:var(--muted);word-break:break-all}.as-mobile-info{display:grid;gap:6px;margin-top:8px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:rgba(124,108,255,.06)}
+.as-code{font-family:ui-monospace,Menlo,monospace;font-size:18px;letter-spacing:3px;color:#fff;font-weight:700}

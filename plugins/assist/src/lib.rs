@@ -74,6 +74,15 @@ pub struct Session {
     /// 查看方本地 TURN 映射地址（127.0.0.1:port），通过 local_url 的 ?turn= 传给浏览器。
     #[serde(default)]
     pub local_turn: String,
+    /// 会话类型：空 = 点对点协助；mobile = 手机配对码远程访问本机。
+    #[serde(default)]
+    pub kind: String,
+    /// 手机访问配对码（仅 host 端内存/本地 kv 保存，不对外广播）。
+    #[serde(default)]
+    pub mobile_code: String,
+    /// 手机可打开的远程桌面地址（http://<局域网IP>:port/m）。
+    #[serde(default)]
+    pub mobile_url: String,
 }
 
 /// 校验 host:port 形式的本机/内网目标（仅允许回环或私有地址由策略决定，这里做基本格式校验）。
@@ -90,6 +99,38 @@ pub fn valid_target(t: &str) -> bool {
 pub fn valid_peer_arg(s: &str) -> bool {
     let s = s.trim();
     !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// 手机配对码：6~32 位字母数字，避免空白和易混淆控制字符。
+pub fn valid_mobile_code(c: &str) -> bool {
+    let c = c.trim();
+    (6..=32).contains(&c.len()) && c.chars().all(|ch| ch.is_ascii_alphanumeric())
+}
+
+/// 生成 6 位数字配对码（使用宿主 CSPRNG 提供的随机十六进制）。
+pub fn gen_mobile_code(random_hex: &str) -> String {
+    let b = random_hex.as_bytes();
+    let mut out = String::with_capacity(6);
+    for i in 0..6 {
+        let v = b.get(i).copied().unwrap_or(b'0');
+        out.push(char::from(b'0' + (v % 10)));
+    }
+    out
+}
+
+/// 本机局域网 IPv4（通过 UDP 路由查询得到，不实际发包）。
+pub fn local_ipv4() -> String {
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(a) = sock.local_addr() {
+                let ip = a.ip();
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
 }
 
 /// 从参数列表中解析 `--flag value` / 位置参数。
@@ -179,7 +220,7 @@ impl AssistPlugin {
         cx.effect(eff_gossip_send(&self.topic, v));
     }
 
-    fn spawn_helper(&self, sid: &str, token: &str) -> Result<(String, String, Child), String> {
+    fn spawn_helper(&self, sid: &str, token: &str, mobile_code: Option<&str>) -> Result<(String, String, Child), String> {
         let dir = std::path::PathBuf::from(self.host.storage_dir());
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建子模块数据目录失败: {e}"))?;
         let script = dir.join("assist_helper.py");
@@ -191,8 +232,8 @@ impl AssistPlugin {
         let py = python_bin()?;
         let port = pick_free_port()?;
         let turn_port = pick_free_port()?;
-        let mut child = Command::new(&py)
-            .arg(&script)
+        let mut cmd = Command::new(&py);
+        cmd.arg(&script)
             .arg("--port")
             .arg(port.to_string())
             .arg("--turn-port")
@@ -200,7 +241,12 @@ impl AssistPlugin {
             .arg("--turn-user")
             .arg(sid)
             .arg("--turn-pass")
-            .arg(token)
+            .arg(token);
+        if let Some(code) = mobile_code {
+            // 手机模式：显式监听所有网卡，配对码开启后才允许访问画面/输入接口。
+            cmd.arg("--bind").arg("0.0.0.0").arg("--mobile-code").arg(code);
+        }
+        let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -270,7 +316,7 @@ impl AssistPlugin {
             }
             (t, String::new(), None)
         } else {
-            let (target, turn, child) = self.spawn_helper(&sid, &token)?;
+            let (target, turn, child) = self.spawn_helper(&sid, &token, None)?;
             (target, turn, Some(child))
         };
         let sess = Session {
@@ -289,6 +335,9 @@ impl AssistPlugin {
             turn_service,
             turn_bridge_req: String::new(),
             local_turn: String::new(),
+            kind: String::new(),
+            mobile_code: String::new(),
+            mobile_url: String::new(),
         };
         if let Some(c) = child {
             self.children.insert(sid.clone(), c);
@@ -299,6 +348,60 @@ impl AssistPlugin {
         cx.effect(eff_notify("assist/sessions", json!({"action": "invited", "sid": sid, "peer": sess.peer})));
         let mut out = self.session_view(&sess);
         out["message"] = json!("已向对方发送远程协助邀请；对方点击「接受」后即可无需密码实时查看/操作本机");
+        Ok(out)
+    }
+
+    /// 开启“手机远程访问”：生成/设置配对码，启动仅本机/局域网可访问的移动端远程桌面网关。
+    fn cmd_mobile(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
+        let (pos, flags) = parse_args(args, &["code"]);
+        let code = if let Some(c) = flags.get("code").or_else(|| pos.first()) {
+            let c = c.trim().to_string();
+            if !valid_mobile_code(&c) {
+                return Err("配对码需为 6~32 位字母或数字".into());
+            }
+            c
+        } else {
+            gen_mobile_code(&self.host.random_hex(16))
+        };
+        // 同一时间保留一个手机会话：先把旧的手机会话结束并释放端口
+        let old: Vec<String> = self.sessions.values()
+            .filter(|s| s.kind == "mobile" && matches!(s.status.as_str(), "pending" | "active"))
+            .map(|s| s.sid.clone()).collect();
+        for sid in old {
+            let _ = self.cmd_end(&sid, cx);
+        }
+        let sid = format!("mb-{}", self.host.random_hex(6));
+        let token = self.host.random_hex(16);
+        let (target, turn_service, child) = self.spawn_helper(&sid, &token, Some(&code))?;
+        let port = target.rsplit(':').next().unwrap_or("0").to_string();
+        let mobile_url = format!("http://{}:{}/m", local_ipv4(), port);
+        let me = self.node_id();
+        let sess = Session {
+            sid: sid.clone(),
+            role: "host".into(),
+            peer: String::new(),
+            peer_nick: "手机".into(),
+            my_nick: format!("节点 {}", me.chars().take(8).collect::<String>()),
+            note: "手机远程访问".into(),
+            status: "active".into(),
+            token,
+            created_ms: self.now(),
+            local_service: target,
+            local_url: String::new(),
+            bridge_req: String::new(),
+            turn_service,
+            turn_bridge_req: String::new(),
+            local_turn: String::new(),
+            kind: "mobile".into(),
+            mobile_code: code,
+            mobile_url,
+        };
+        self.children.insert(sid.clone(), child);
+        self.sessions.insert(sid.clone(), sess.clone());
+        self.save();
+        cx.effect(eff_notify("assist/sessions", json!({"action": "mobile_started", "sid": sid, "mobile_url": sess.mobile_url})));
+        let mut out = self.session_view(&sess);
+        out["message"] = json!("手机远程已开启：同一 Wi-Fi 下用手机打开下方地址并输入配对码；跨网请在路由器/内网穿透中把该端口映射到本机");
         Ok(out)
     }
 
@@ -399,7 +502,12 @@ impl AssistPlugin {
             "bridge_req": s.bridge_req,
             "local_turn": s.local_turn,
             "turn_ready": !s.turn_service.is_empty(),
+            "kind": s.kind,
         });
+        if s.kind == "mobile" {
+            v["mobile_url"] = json!(s.mobile_url);
+            v["mobile_code"] = json!(s.mobile_code);
+        }
         if s.role == "viewer" {
             v["remote"] = json!(s.peer);
         }
@@ -449,6 +557,9 @@ impl AssistPlugin {
                     turn_service: String::new(),
                     turn_bridge_req: String::new(),
                     local_turn: String::new(),
+                    kind: String::new(),
+                    mobile_code: String::new(),
+                    mobile_url: String::new(),
                 };
                 self.sessions.insert(sid.clone(), sess.clone());
                 self.save();
@@ -607,6 +718,7 @@ impl Plugin for AssistPlugin {
                 "upstream": "https://github.com/hktalent/stardust-net",
             })),
             "invite" => self.cmd_invite(args, cx),
+            "mobile" | "phone" => self.cmd_mobile(args, cx),
             "accept" => {
                 let sid = args.first().ok_or("用法: assist accept <sid>")?;
                 self.cmd_accept(sid, cx)
@@ -630,7 +742,7 @@ impl Plugin for AssistPlugin {
                 self.cmd_end(sid, cx)
             }
             "sessions" | "list" | "ls" => Ok(self.cmd_sessions()),
-            other => Err(format!("未知命令: {other}（可用: invite, accept, decline, end, sessions, info, meta, ui）")),
+            other => Err(format!("未知命令: {other}（可用: invite, accept, decline, mobile, end, sessions, info, meta, ui）")),
         }
     }
 
@@ -705,6 +817,19 @@ mod tests {
         assert_eq!(flags.get("note").unwrap(), "帮我看下");
         assert_eq!(flags.get("target").unwrap(), "127.0.0.1:5900");
         assert_eq!(flags.get("nick").unwrap(), "alice");
+    }
+
+    #[test]
+    fn mobile_code_validation_and_generation() {
+        assert!(valid_mobile_code("123456"));
+        assert!(valid_mobile_code("Home2026"));
+        assert!(!valid_mobile_code("12345"));
+        assert!(!valid_mobile_code("abc def"));
+        assert!(!valid_mobile_code("中文123456"));
+        let c = gen_mobile_code("0123456789abcdef");
+        assert_eq!(c.len(), 6);
+        assert!(c.chars().all(|x| x.is_ascii_digit()));
+        assert!(valid_mobile_code(&c));
     }
 
     #[test]

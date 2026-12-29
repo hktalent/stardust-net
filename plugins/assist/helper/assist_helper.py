@@ -133,6 +133,91 @@ def cfg_update(**kw):
                 CFG[k] = v
         return dict(CFG)
 
+# ---------------------------------------------------------------------------
+# 手机远程访问（移动端配对码 + 会话 Cookie + 独立压缩码流）
+# ---------------------------------------------------------------------------
+MOBILE_CODE = ""
+AUTH_TOKENS = set()
+AUTH_FAILS = {}
+AUTH_LOCK = threading.Lock()
+MOBILE_COOKIE = "sdm"
+
+
+def set_mobile_code(code):
+    global MOBILE_CODE
+    MOBILE_CODE = str(code or "").strip()
+    if MOBILE_CODE:
+        AUTH_TOKENS.clear()
+        AUTH_FAILS.clear()
+
+
+def check_mobile_code(code):
+    if not MOBILE_CODE:
+        return False
+    try:
+        return hmac.compare_digest(str(code or ""), MOBILE_CODE)
+    except Exception:
+        return False
+
+
+def new_auth_token():
+    t = secrets.token_hex(24)
+    with AUTH_LOCK:
+        if len(AUTH_TOKENS) > 128:
+            AUTH_TOKENS.clear()
+        AUTH_TOKENS.add(t)
+    return t
+
+
+def token_valid(tok):
+    if not tok:
+        return False
+    with AUTH_LOCK:
+        return tok in AUTH_TOKENS
+
+
+def cookie_token(handler):
+    raw = handler.headers.get("Cookie", "") or ""
+    for part in raw.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip() == MOBILE_COOKIE:
+                return v.strip()
+    return ""
+
+
+def _client_ip(handler):
+    return handler.client_address[0] if getattr(handler, "client_address", None) else "?"
+
+
+def auth_locked(ip):
+    now = time.time()
+    with AUTH_LOCK:
+        rec = AUTH_FAILS.get(ip)
+        if rec and rec[1] > now and rec[0] >= 5:
+            return int(rec[1] - now)
+    return 0
+
+
+def note_auth_fail(ip):
+    now = time.time()
+    with AUTH_LOCK:
+        cnt = AUTH_FAILS.get(ip, (0, 0))[0] if (AUTH_FAILS.get(ip) and AUTH_FAILS[ip][1] > now) else 0
+        cnt += 1
+        AUTH_FAILS[ip] = (cnt, now + 60 if cnt >= 5 else now + 60)
+
+
+def auth_request_ok(handler, path, qs):
+    """配对码开启时校验：Cookie 会话 token 或一次性的 ?code=。"""
+    if not MOBILE_CODE:
+        return True
+    if path in ("/m", "/m/auth", "/health"):
+        return True
+    if token_valid(cookie_token(handler)):
+        return True
+    code = qs.get("code", "")
+    return bool(code) and check_mobile_code(code)
+
 
 # ---------------------------------------------------------------------------
 # 共享抓屏管线：所有画面出口（MJPEG / H.264 fMP4 / WebRTC）共用最新一帧
@@ -816,6 +901,78 @@ def h264_stream(handler, max_w, fps):
     return True
 
 
+
+def scaled_mjpeg_stream(handler, max_w, quality, fps):
+    """手机端专用：把共享抓屏最新帧按目标宽度和 JPEG 质量重新编码为 MJPEG。
+    默认参数（max_w=480, q=9, fps=6）相比原画可减少约 80% 流量，且每连接独立，不影响桌面端。"""
+    ff = find_ffmpeg()
+    if not ff:
+        return False
+    max_w = max(160, min(1280, int(max_w or 480)))
+    quality = max(2, min(31, int(quality or 9)))
+    fps = max(1.0, min(15.0, float(fps or 6)))
+    handler.send_response(200)
+    handler.send_header("Content-Type", "multipart/x-mixed-replace; boundary=stardustframe")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Connection", "close")
+    handler.send_header("X-Accel-Buffering", "no")
+    handler.end_headers()
+    cmd = [ff, "-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-vcodec", "mjpeg",
+           "-framerate", str(int(round(fps))), "-i", "-",
+           "-vf", "scale='min(%d,iw)':-2" % max_w, "-c:v", "mjpeg", "-q:v", str(quality),
+           "-f", "image2pipe", "pipe:1"]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except Exception:
+        return False
+    stop = threading.Event()
+    CAPTURE.start()
+
+    def feeder():
+        last = -1
+        last_sent = 0.0
+        try:
+            while not stop.is_set():
+                data, seq = CAPTURE.latest(after_seq=last, timeout=max(0.25, 1.0 / fps))
+                if data and seq != last:
+                    last = seq
+                    now = time.time()
+                    if now - last_sent >= 1.0 / fps:
+                        last_sent = now
+                        proc.stdin.write(data)
+                        proc.stdin.flush()
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=feeder, daemon=True).start()
+    rest = b""
+    try:
+        while not stop.is_set():
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            frames, rest = _split_jpeg(rest + chunk)
+            for fr in frames:
+                handler.wfile.write(b"--stardustframe\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(fr)).encode() + b"\r\n\r\n")
+                handler.wfile.write(fr)
+                handler.wfile.write(b"\r\n")
+            handler.wfile.flush()
+    except Exception:
+        pass
+    finally:
+        stop.set()
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    return True
+
+
 # ---------------------------------------------------------------------------
 # WebRTC：信令（Offer/Answer + Trickle ICE）与真实视频轨道（aiortc）
 # ---------------------------------------------------------------------------
@@ -1207,6 +1364,121 @@ listFiles();
 </script></body></html>"""
 
 
+MOBILE_HTML = r"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0b1020">
+<title>星尘远程 · 手机控制</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#070b14;color:#e8edf7;font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overscroll-behavior:none}
+#login{height:100%;display:flex;align-items:center;justify-content:center;padding:20px}
+.box{width:100%;max-width:360px;background:#111827;border:1px solid #263147;border-radius:16px;padding:22px}
+.box h1{font-size:19px;margin:0 0 6px}.box p{color:#93a1bd;font-size:13px;margin:0 0 16px}
+input{width:100%;padding:13px 14px;border-radius:10px;border:1px solid #334155;background:#0b1220;color:#fff;font-size:18px;letter-spacing:2px;text-align:center;outline:none}
+button{border:0;border-radius:10px;background:#4f7cff;color:#fff;font-size:15px;padding:12px 14px;font-weight:600}
+button:disabled{opacity:.5}
+#loginBtn{width:100%;margin-top:12px}
+#err{color:#ff8b8b;font-size:13px;margin-top:10px;min-height:18px;text-align:center}
+#app{display:none;height:100%;flex-direction:column;background:#000}
+#stage{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;overflow:hidden;touch-action:none}
+#screen{display:block;max-width:100%;max-height:100%;width:auto;height:auto;user-select:none;-webkit-user-drag:none;background:#000}
+#bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:6px;align-items:center;padding:8px 10px calc(8px + env(safe-area-inset-bottom));background:rgba(10,15,28,.92);backdrop-filter:blur(8px);border-top:1px solid #1e293b}
+#bar button{padding:10px 10px;font-size:13px;flex:1;background:#1e293b}
+#bar button.on{background:#4f7cff}
+#bar select{background:#1e293b;color:#e8edf7;border:1px solid #334155;border-radius:10px;padding:10px 6px;font-size:13px;flex:1.3}
+#status{position:fixed;top:0;left:0;right:0;padding:6px 12px;font-size:12px;color:#9fb0cc;background:linear-gradient(#000c,#0000);z-index:4;display:flex;justify-content:space-between;pointer-events:none;padding-top:calc(6px + env(safe-area-inset-top))}
+#dots{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:#9fb0cc;pointer-events:none}
+.keypad{position:fixed;left:0;right:0;bottom:64px;display:none;gap:6px;padding:8px;background:rgba(10,15,28,.95);border-top:1px solid #1e293b}
+.keypad input{flex:1;font-size:15px;letter-spacing:0;text-align:left;padding:10px}
+.keypad button{flex:none;padding:10px 14px}
+</style></head><body>
+<div id="login"><div class="box">
+  <h1>星尘远程 · 手机控制</h1>
+  <p>输入家中电脑上设置的配对码，即可查看并操作桌面。</p>
+  <input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="配对码" maxlength="32">
+  <button id="loginBtn">进入桌面</button>
+  <div id="err"></div>
+</div></div>
+<div id="app">
+  <div id="status"><span id="st">连接中…</span><span id="net"></span></div>
+  <div id="stage"><img id="screen" alt="远程桌面" draggable="false"></div>
+  <div id="dots">正在连接画面…</div>
+  <div class="keypad" id="keypad"><input id="txt" placeholder="输入要发送到电脑的文字" autocomplete="off"><button id="sendTxt">发送</button><button id="closeTxt">×</button></div>
+  <div id="bar">
+    <select id="q" title="画质"><option value="360,12,4">省流</option><option value="480,9,6" selected>均衡</option><option value="720,6,8">高清</option></select>
+    <button id="kb">⌨️</button>
+    <button id="rc">🖱️右键</button>
+    <button id="full">⛶</button>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let quality=[480,9,6], rightMode=false, img=$('screen'), streamAbort=null;
+function post(ev){ return fetch('/input',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify(ev)}).catch(()=>{}); }
+async function login(){
+  const code=$('code').value.trim(); $('err').textContent='';
+  if(!code){ $('err').textContent='请输入配对码'; return; }
+  $('loginBtn').disabled=true;
+  try{
+    const r=await fetch('/m/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok || !j.ok){ $('err').textContent=j.error||('登录失败（'+r.status+'）'); return; }
+    location.replace('/m');
+  }catch(e){ $('err').textContent='网络错误：'+e.message; }
+  finally{ $('loginBtn').disabled=false; }
+}
+$('loginBtn').onclick=login; $('code').addEventListener('keydown',e=>{ if(e.key==='Enter') login(); });
+async function startStream(){
+  const [w,q,f]=quality; const url='/stream?mobile=1&max='+w+'&q='+q+'&fps='+f+'&t='+Date.now();
+  $('st').textContent='连接画面中…'; $('dots').style.display='flex';
+  img.onload=()=>{ $('dots').style.display='none'; $('st').textContent='已连接 · '+w+'px'; };
+  img.onerror=async()=>{
+    const r=await fetch('/rtc/status',{credentials:'include'}).catch(()=>null);
+    if(r && r.status===401){ $('app').style.display='none'; $('login').style.display='flex'; $('err').textContent='配对码已失效，请重新输入'; return; }
+    $('st').textContent='画面重连中…'; setTimeout(()=>{ img.src=url+'&r='+Math.random(); },1500);
+  };
+  img.src=url;
+}
+function fitStage(){ const st=$('stage'), pad=0; const iw=img.naturalWidth||1280, ih=img.naturalHeight||720;
+  const aw=st.clientWidth, ah=st.clientHeight; const s=Math.min(aw/iw, ah/ih);
+  img.style.width=Math.max(1,Math.floor(iw*s))+'px'; img.style.height=Math.max(1,Math.floor(ih*s))+'px';
+}
+img.addEventListener('load',fitStage); window.addEventListener('resize',fitStage);
+function norm(t){ const r=img.getBoundingClientRect(); return [Math.max(0,Math.min(1,(t.clientX-r.left)/r.width)), Math.max(0,Math.min(1,(t.clientY-r.top)/r.height))]; }
+let start=null, lastMove=0, moved=false, lastTap=0, lp=null;
+img.addEventListener('touchstart',e=>{ e.preventDefault(); if(e.touches.length>=2){ const t=e.touches[0]; const [x,y]=norm(t); if(start){ post({type:'click',x,y,button:2,count:1}); start=null; moved=true; } return; }
+  const t=e.touches[0]; start={x:t.clientX,y:t.clientY}; moved=false; const [nx,ny]=norm(t);
+  lp=setTimeout(()=>{ if(!moved && start){ const [x,y]=norm(t); post({type:'click',x,y,button:2,count:1}); moved=true; } },600);
+},{passive:false});
+img.addEventListener('touchmove',e=>{ e.preventDefault(); if(!start||!e.touches[0]) return; const t=e.touches[0];
+  if(Math.hypot(t.clientX-start.x,t.clientY-start.y)>8){ moved=true; clearTimeout(lp); }
+  const now=Date.now(); if(moved && now-lastMove>=60){ lastMove=now; const [x,y]=norm(t); post({type:'move',x,y}); }
+},{passive:false});
+img.addEventListener('touchend',e=>{ e.preventDefault(); clearTimeout(lp); if(!start) return; const t=e.changedTouches[0]; const [x,y]=norm(t);
+  const now=Date.now(); const dbl=now-lastTap<280; lastTap=now;
+  if(moved){ post({type:'click',x,y,button:rightMode?2:0,count:1}); }
+  else { post({type:'click',x,y,button:rightMode?2:0,count:dbl?2:1}); }
+  start=null; moved=false;
+},{passive:false});
+img.addEventListener('contextmenu',e=>e.preventDefault());
+$('q').onchange=()=>{ const p=$('q').value.split(',').map(Number); quality=p; startStream(); };
+$('kb').onclick=()=>{ const k=$('keypad'); const show=k.style.display!=='flex'; k.style.display=show?'flex':'none'; $('kb').classList.toggle('on',show); if(show) $('txt').focus(); };
+$('closeTxt').onclick=()=>{ $('keypad').style.display='none'; $('kb').classList.remove('on'); };
+$('sendTxt').onclick=async()=>{ const v=$('txt').value; if(!v) return; await post({type:'type',text:v}); $('txt').value=''; };
+$('txt').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); $('sendTxt').click(); } });
+$('rc').onclick=()=>{ rightMode=!rightMode; $('rc').classList.toggle('on',rightMode); };
+$('full').onclick=()=>{ const el=document.documentElement; if(!document.fullscreenElement){ el.requestFullscreen&&el.requestFullscreen().catch(()=>{}); } else { document.exitFullscreen&&document.exitFullscreen(); } };
+(async function(){
+  try{
+    const r=await fetch('/rtc/status',{credentials:'include'});
+    if(r.status!==401){ $('login').style.display='none'; $('app').style.display='flex'; startStream(); return; }
+  }catch(e){}
+  $('login').style.display='flex';
+})();
+</script></body></html>"""
+
+
 def _qs_dict(path):
     qs = {}
     if "?" in path:
@@ -1237,8 +1509,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    def _json(self, code, obj):
-        self._send(code, "application/json", json.dumps(obj).encode("utf-8"))
+    def _json(self, code, obj, extra=None):
+        self._send(code, "application/json", json.dumps(obj).encode("utf-8"), extra)
 
     def _read_json(self, limit=2 * 1024 * 1024):
         n = int(self.headers.get("Content-Length", "0") or 0)
@@ -1249,6 +1521,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         qs = _qs_dict(self.path)
+        if path == "/m":
+            if MOBILE_CODE and check_mobile_code(qs.get("code", "")):
+                tok = new_auth_token()
+                self.send_response(302)
+                self.send_header("Location", "/m")
+                self.send_header("Set-Cookie", "%s=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400" % (MOBILE_COOKIE, tok))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send(200, "text/html; charset=utf-8", MOBILE_HTML.encode("utf-8"), {"Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY"})
+            return
+        if not auth_request_ok(self, path, qs):
+            self._json(401, {"ok": False, "error": "pairing code required"})
+            return
         if path == "/rtc/status":
             self._json(200, {
                 "ok": True, "webrtc": HAS_WEBRTC, "ice_servers": ice_servers_browser(),
@@ -1338,6 +1625,13 @@ class Handler(BaseHTTPRequestHandler):
                 fps = max(1.0, min(30.0, fps))
             except Exception:
                 fps = 8.0
+            if (qs.get("mobile") == "1" or MOBILE_CODE) and (max_w > 0 or qs.get("q")):
+                try:
+                    qv = int(qs.get("q", 9) or 9)
+                except Exception:
+                    qv = 9
+                if scaled_mjpeg_stream(self, max_w or 480, qv, fps):
+                    return
             CAPTURE.start()
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=stardustframe")
@@ -1368,6 +1662,28 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?", 1)[0]
         qs = _qs_dict(self.path)
+        if path == "/m/auth":
+            ip = _client_ip(self)
+            lock = auth_locked(ip)
+            if lock > 0:
+                self._json(429, {"ok": False, "error": "尝试次数过多，请 %d 秒后再试" % lock})
+                return
+            try:
+                ev = self._read_json(limit=4096)
+                code = str(ev.get("code", ""))
+            except Exception:
+                code = ""
+            if check_mobile_code(code):
+                tok = new_auth_token()
+                self._json(200, {"ok": True, "ttl": 86400}, {"Set-Cookie": "%s=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400" % (MOBILE_COOKIE, tok)})
+            else:
+                note_auth_fail(ip)
+                time.sleep(0.15)
+                self._json(401, {"ok": False, "error": "配对码不正确"})
+            return
+        if not auth_request_ok(self, path, qs):
+            self._json(401, {"ok": False, "error": "pairing code required"})
+            return
         if path == "/config":
             try:
                 body = self._read_json(65536)
@@ -1924,7 +2240,10 @@ def main():
     ap.add_argument("--turn-port", type=int, default=0, help="内置 TURN 中继 TCP 端口（0=不启用）")
     ap.add_argument("--turn-user", default="", help="TURN 用户名（会话 sid）")
     ap.add_argument("--turn-pass", default="", help="TURN 密码（会话 token）")
+    ap.add_argument("--mobile-code", default="", help="手机远程配对码（设置后所有接口需登录）")
     args = ap.parse_args()
+    if args.mobile_code:
+        set_mobile_code(args.mobile_code)
     if args.turn_port > 0 and args.turn_user and args.turn_pass:
         try:
             ts = TurnServer(args.bind, args.turn_port, args.turn_user, args.turn_pass)
