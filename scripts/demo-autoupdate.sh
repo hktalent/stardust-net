@@ -50,16 +50,20 @@ now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
 
 acquire_lock() {
   if ! mkdir "$LOCK" 2>/dev/null; then
-    # stale lock older than 3 hours → break it
-    if [ -d "$LOCK" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +180 2>/dev/null)" ]; then
-      rmdir "$LOCK" 2>/dev/null || true
+    # stale lock older than 3 hours (or from a dead pid) → break it
+    local owner alive=1
+    owner="$(cat "$LOCK/pid" 2>/dev/null || true)"
+    if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then alive=0; fi
+    if [ "$alive" = "1" ] || [ -n "$(find "$LOCK" -maxdepth 0 -mmin +180 2>/dev/null)" ]; then
+      rm -rf "$LOCK"
       mkdir "$LOCK" 2>/dev/null || return 1
     else
       return 1
     fi
   fi
   echo $$ >"$LOCK/pid" 2>/dev/null || true
-  trap 'rm -rf "$LOCK"' EXIT
+  # RETURN trap fires when update_once returns; EXIT covers script termination.
+  trap 'rm -rf "$LOCK"' RETURN EXIT
   return 0
 }
 

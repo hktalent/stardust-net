@@ -88,8 +88,10 @@ pub fn broadcast_targets(port: u16) -> Vec<SocketAddrV4> {
                 let ifa = &*cur;
                 #[cfg(target_os = "macos")]
                 let bcast = ifa.ifa_dstaddr;
+                // Linux/musl: libc exposes `ifa_ifu` as a raw `*mut sockaddr` (C's `ifu_broadaddr` is a macro
+                // that dereferences this pointer), unlike macOS which exposes `ifa_dstaddr` directly.
                 #[cfg(all(unix, not(target_os = "macos")))]
-                let bcast = ifa.ifa_ifu.ifu_broadaddr;
+                let bcast = ifa.ifa_ifu;
                 if !ifa.ifa_addr.is_null() && !bcast.is_null() {
                     let fam = (*ifa.ifa_addr).sa_family as i32;
                     if fam == libc::AF_INET && (ifa.ifa_flags & libc::IFF_BROADCAST as u32) != 0 {
