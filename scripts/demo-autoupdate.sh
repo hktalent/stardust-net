@@ -40,6 +40,9 @@ IMAGE="stardust-net-demo:local"
 ROLLBACK_IMAGE="stardust-net-demo:rollback"
 
 mkdir -p "$STATE_DIR"
+LOCK_HELD=0
+# If watch exits (SIGTERM etc.) while holding the lock, release it.
+trap '[ "$LOCK_HELD" = "1" ] && rm -rf "$LOCK"' EXIT
 
 log() {
   printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$LOG"
@@ -62,8 +65,7 @@ acquire_lock() {
     fi
   fi
   echo $$ >"$LOCK/pid" 2>/dev/null || true
-  # RETURN trap fires when update_once returns; EXIT covers script termination.
-  trap 'rm -rf "$LOCK"' RETURN EXIT
+  LOCK_HELD=1
   return 0
 }
 
@@ -120,7 +122,15 @@ fail_cooldown_active() { # $1 target sha
 }
 
 update_once() {
-  acquire_lock || { log "另一个自动更新进程正在运行，跳过本轮"; return 0; }
+  if ! acquire_lock; then log "另一个自动更新进程正在运行，跳过本轮"; return 0; fi
+  update_locked
+  local rc=$?
+  rm -rf "$LOCK"
+  LOCK_HELD=0
+  return $rc
+}
+
+update_locked() {
   if ! git -C "$ROOT" fetch --quiet "$REMOTE" "$BRANCH" 2>>"$LOG"; then
     log "WARN git fetch 失败（网络问题？稍后重试）"
     return 1
