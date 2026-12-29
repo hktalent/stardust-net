@@ -333,11 +333,12 @@ function tickCountdowns(){
     const ttlS = Math.max(1, Number(el.dataset.ttl) || 60);
     const num = el.querySelector('.ttl-num'), prog = el.querySelector('.ttl-prog');
     if(left <= 0){
-      if(num) num.textContent = t('social.ttlGone');
+      if(num) num.textContent = '…';
       if(prog) prog.style.strokeDashoffset = '56.55';
       expired = true;
     } else {
-      if(num) num.textContent = left >= 60 ? Math.floor(left/60) + 'm' + String(left%60).padStart(2,'0') + 's' : left + 's';
+      // 数字直接显示在倒计时圆圈内（总剩余秒数，不带单位后缀）
+      if(num) num.textContent = String(left);
       if(prog) prog.style.strokeDashoffset = String(56.55 * (1 - Math.min(1, left / ttlS)));
     }
   });
