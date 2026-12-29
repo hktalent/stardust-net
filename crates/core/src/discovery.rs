@@ -72,6 +72,47 @@ pub fn parse_multicast(s: &str) -> Result<SocketAddrV4, String> {
     Ok(addr)
 }
 
+/// 本机所有可用于局域网发现的广播目的地：
+/// - 受限广播 255.255.255.255（同广播域）
+/// - 每块启用 IFF_BROADCAST 的 IPv4 网卡的子网定向广播地址（例如 192.168.1.255，跨网段 VLAN 内也有效）
+/// 组播组地址由调用方单独发送，这里不重复包含。
+pub fn broadcast_targets(port: u16) -> Vec<SocketAddrV4> {
+    let mut out: Vec<SocketAddrV4> = Vec::new();
+    out.push(SocketAddrV4::new(Ipv4Addr::BROADCAST, port));
+    #[cfg(unix)]
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                #[cfg(target_os = "macos")]
+                let bcast = ifa.ifa_dstaddr;
+                #[cfg(all(unix, not(target_os = "macos")))]
+                let bcast = ifa.ifa_ifu.ifu_broadaddr;
+                if !ifa.ifa_addr.is_null() && !bcast.is_null() {
+                    let fam = (*ifa.ifa_addr).sa_family as i32;
+                    if fam == libc::AF_INET && (ifa.ifa_flags & libc::IFF_BROADCAST as u32) != 0 {
+                        let sin = &*(bcast as *const libc::sockaddr_in);
+                        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        if !ip.is_unspecified() && !ip.is_multicast() {
+                            let a = SocketAddrV4::new(ip, port);
+                            if !out.contains(&a) { out.push(a); }
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = port;
+    }
+    out
+}
+
 /// 启动局域网发现线程（阻塞 UDP 收发放在独立 OS 线程，不占用 tokio worker）。
 /// `use_loopback=true` 时也接收本机回环信标，便于同机多数据目录测试。
 pub fn spawn_lan_discovery(shared: Arc<Shared>, hub: Arc<GossipHub>, cfg: NodeConfig) {
@@ -106,6 +147,14 @@ pub fn spawn_lan_discovery(shared: Arc<Shared>, hub: Arc<GossipHub>, cfg: NodeCo
             return;
         }
     };
+    // 允许向 255.255.255.255 / 各网卡子网广播地址发送信标（同网段免配置互相发现）
+    if let Err(e) = socket.set_broadcast(true) {
+        crate::runtime::log_line("warn", &format!("启用 UDP 广播发送失败: {e}"));
+    }
+    // 组播 TTL=4：在交换机/路由允许 IGMP 代理或跨网段组播的内网中可跨三层网段发现
+    if let Err(e) = socket.set_multicast_ttl_v4(4) {
+        crate::runtime::log_line("warn", &format!("设置组播 TTL 失败: {e}"));
+    }
     if let Err(e) = socket.join_multicast_v4(group.ip(), &Ipv4Addr::UNSPECIFIED) {
         let msg = format!("加入组播组 {} 失败: {e}（仍将继续发送信标）", group.ip());
         *shared.lan_error.lock().unwrap() = Some(msg.clone());
@@ -120,16 +169,19 @@ pub fn spawn_lan_discovery(shared: Arc<Shared>, hub: Arc<GossipHub>, cfg: NodeCo
         loop {
             if last_send.elapsed() >= interval {
                 let b = build_beacon(&shared);
-                match serde_json::to_vec(&b) {
-                    Ok(bytes) => match socket.send_to(&bytes, group) {
-                        Ok(_) => {
+                if let Ok(bytes) = serde_json::to_vec(&b) {
+                    // 1) 组播（TTL=4，支持组播路由时可跨网段）
+                    match socket.send_to(&bytes, group) {
+                        Ok(_) => { shared.lan_sent.fetch_add(1, Ordering::Relaxed); }
+                        Err(e) => { *shared.lan_error.lock().unwrap() = Some(format!("发送组播信标失败: {e}")); }
+                    }
+                    // 2) 受限广播 + 每个网卡的子网定向广播（同一内网/同网段零配置发现）
+                    for dst in broadcast_targets(group.port()) {
+                        if let Ok(n) = socket.send_to(&bytes, dst) {
+                            let _ = n;
                             shared.lan_sent.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(e) => {
-                            *shared.lan_error.lock().unwrap() = Some(format!("发送组播信标失败: {e}"));
-                        }
-                    },
-                    Err(_) => {}
+                    }
                 }
                 last_send = std::time::Instant::now();
             }

@@ -300,6 +300,7 @@ stardust sync discover work on / stardust sync relay work on / stardust sync dis
 - Path safety: absolute paths, `..`, drive letters, backslashes and control characters are rejected; every written path must stay inside the sync folder.
 
 - v17 sync additions: native real-time watcher (FSEvents / inotify / ReadDirectoryChangesW, 200 ms debounce); content-defined chunking (CDC 64 KB–512 KB, 256 KB average) so a mid-file edit only transfers the affected block; preserves permission bits, mtime, owner uid:gid, xattrs (including Linux ACLs) and symlinks; no false tombstones while a remote version is being applied. Stress test: `python3 bench/bench_sync_10k.py --files 10000 --md docs/BENCH_SYNC_STRESS.md`.
+- v18 sync transport: LAN discovery now also sends limited broadcast, per-interface subnet directed broadcast and multicast TTL=4 (zero-config discovery and direct connection on the same LAN / across VLANs); CDC block fetching tracks holders and pulls missing blocks in parallel from up to 4 providers with targeted `blk_req` replies and in-flight de-duplication. Details: `docs/SYNC_TRANSPORT_OPTIMIZATION_v18.zh-CN.md`.
 
 ### 5.4 `dedup` — Duplicate / empty / temp file cleanup
 

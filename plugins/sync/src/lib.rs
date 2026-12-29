@@ -233,6 +233,8 @@ struct BlockDownload {
     dest: String,
     manifest: FileManifest,
     have: Vec<bool>,
+    /// 已在途（已发出请求但尚未收到）的块号 -> 请求时间 ms，避免重复请求同一块
+    inflight: BTreeMap<usize, u64>,
     last_req_ms: u64,
     attempts: u32,
     full: Entry,
@@ -247,6 +249,29 @@ struct ChunkBuffer {
 // ---------------------------------------------------------------------------
 // 纯函数助手（可单测）
 // ---------------------------------------------------------------------------
+
+/// 规划块请求：把缺失块按每组至多 `cap` 块切分，轮询分配给多个已知提供方（最多 4 个），
+/// 返回 `(目标提供方, 块号列表)`；没有任何提供方时返回单个 `(None, 块列表)` 走广播兼容路径。
+/// `attempts` 用于重试时轮换起始提供方，避免一直撞在同一个离线节点上。
+pub fn plan_block_requests(missing: &[usize], providers: &[String], attempts: u32, cap: usize) -> Vec<(Option<String>, Vec<usize>)> {
+    let cap = cap.max(1);
+    let miss: Vec<usize> = missing.iter().copied().take(cap.saturating_mul(4)).collect();
+    if miss.is_empty() {
+        return Vec::new();
+    }
+    if providers.is_empty() {
+        return vec![(None, miss.into_iter().take(cap).collect())];
+    }
+    let n = providers.len().min(4);
+    let rot = (attempts as usize) % n;
+    let mut out = Vec::new();
+    for (gi, chunk) in miss.chunks(cap).enumerate() {
+        if gi >= 4 { break; }
+        let p = providers[(rot + gi) % n].clone();
+        out.push((Some(p), chunk.to_vec()));
+    }
+    out
+}
 
 pub fn valid_folder_id(id: &str) -> Result<(), String> {
     if id.is_empty() || id.len() > 40 {
@@ -756,6 +781,8 @@ pub struct SyncPlugin {
     block_wait: BTreeMap<String, BlockWait>,
     /// 块级增量：进行中的块下载（key = folder|rel|hash）
     block_downloads: BTreeMap<String, BlockDownload>,
+    /// 块级增量：已知持有某文件清单的对等端（key = folder|rel|hash -> 节点集合），用于多提供方并行拉块
+    blk_owners: BTreeMap<String, BTreeSet<String>>,
     /// 原生文件系统事件监听（macOS FSEvents / Linux inotify / Windows ReadDirectoryChangesW），key = folder id
     watchers: BTreeMap<String, notify::RecommendedWatcher>,
     /// 被原生 watcher 标记为有变化的目录
@@ -2088,7 +2115,21 @@ impl SyncPlugin {
         self.merge_remote(folder_id, from, entries, cx);
     }
 
-    fn merge_remote(&mut self, folder_id: &str, _from: &str, entries: Vec<(String, Entry)>, cx: &mut Ctx) {
+    fn merge_remote(&mut self, folder_id: &str, from: &str, entries: Vec<(String, Entry)>, cx: &mut Ctx) {
+        // 记录哪些对等端宣告持有哪些文件版本，供后续块增量下载时并行向多个提供方拉块
+        if !from.is_empty() && from != self.node_id() {
+            for (rel, e) in &entries {
+                if !e.deleted && e.hash.len() == 64 {
+                    let k = format!("{}|{}|{}", folder_id, rel, e.hash);
+                    let set = self.blk_owners.entry(k).or_default();
+                    set.insert(from.to_string());
+                    while set.len() > 16 {
+                        let first = set.iter().next().cloned();
+                        match first { Some(x) => { set.remove(&x); } None => break }
+                    }
+                }
+            }
+        }
         let Some(folder) = self.folder(folder_id).cloned() else { return };
         if !folder.enabled {
             return;
@@ -2340,11 +2381,40 @@ impl SyncPlugin {
 
     fn send_blk_req(&mut self, folder: &Folder, key: &str, now: u64, cx: &mut Ctx) {
         let Some(d) = self.block_downloads.get(key).cloned() else { return };
-        let cap = if folder.limit_kbps == 0 { 8usize } else { ((folder.limit_kbps * 1000 / 8) / (BLOCK_SIZE as u64)).max(1) as usize };
-        let miss: Vec<usize> = d.have.iter().enumerate().filter(|(_, h)| !**h).map(|(i, _)| i).take(cap.min(8)).collect();
+        let per_req = if folder.limit_kbps == 0 { 8usize } else { ((folder.limit_kbps * 1000 / 8) / (BLOCK_SIZE as u64)).max(1) as usize };
+        let cap = per_req.min(8);
+        // 已知持有该文件版本的在线提供方（排除自身）；按 attempts 轮换起点
+        let me = self.node_id();
+        let mut providers: Vec<String> = self.blk_owners.get(key).map(|s| {
+            let mut v: Vec<String> = s.iter().filter(|p| **p != me && (folder.peers.is_empty() || folder.peers.contains_key(*p))).cloned().collect();
+            // 若在线过滤后为空但 peers 记录为空（旧路径），退回使用全部已知提供方
+            if v.is_empty() && folder.peers.is_empty() { v = s.iter().filter(|p| **p != me).cloned().collect(); }
+            v
+        }).unwrap_or_default();
+        providers.sort();
+        providers.dedup();
+        let attempts = d.attempts;
+        // 仅请求「尚未拥有且不在途（或已超时）」的块，避免同一块被重复请求
+        let miss: Vec<usize> = d.have.iter().enumerate()
+            .filter(|(i, h)| !**h && d.inflight.get(i).map(|t| now.saturating_sub(*t) >= BLOCK_RETRY_MS).unwrap_or(true))
+            .map(|(i, _)| i).take(cap * 4).collect();
         if miss.is_empty() { return; }
-        if let Some(dd) = self.block_downloads.get_mut(key) { dd.last_req_ms = now; dd.attempts = dd.attempts.saturating_add(1); }
-        cx.effect(eff_gossip_send(&folder.topic, json!({"t": "blk_req", "folder": d.folder_id, "rel": d.rel, "hash": d.hash, "blocks": miss, "to": self.node_id(), "device": self.node_id()})));
+        let plan = plan_block_requests(&miss, &providers, attempts, cap);
+        if plan.is_empty() { return; }
+        if let Some(dd) = self.block_downloads.get_mut(key) {
+            dd.last_req_ms = now;
+            dd.attempts = dd.attempts.saturating_add(1);
+            for (_, blocks) in &plan {
+                for b in blocks { dd.inflight.insert(*b, now); }
+            }
+        }
+        for (peer, blocks) in plan {
+            let mut msg = json!({"t": "blk_req", "folder": d.folder_id, "rel": d.rel, "hash": d.hash, "blocks": blocks, "to": self.node_id(), "device": self.node_id()});
+            if let Some(p) = peer {
+                msg["peer"] = json!(p);
+            }
+            cx.effect(eff_gossip_send(&folder.topic, msg));
+        }
     }
 
     fn on_man_req(&mut self, from: &str, folder: &Folder, data: &Value, cx: &mut Ctx) {
@@ -2356,9 +2426,16 @@ impl SyncPlugin {
         cx.effect(eff_gossip_send(&folder.topic, json!({"t": "man", "folder": folder.id, "rel": rel, "hash": hash, "manifest": mf, "to": from, "device": self.node_id()})));
     }
 
-    fn on_man(&mut self, _from: &str, folder: &Folder, data: &Value, cx: &mut Ctx) {
+    fn on_man(&mut self, from: &str, folder: &Folder, data: &Value, cx: &mut Ctx) {
         if let Some(to) = data.get("to").and_then(Value::as_str) {
             if to != self.node_id() { return; }
+        }
+        if !from.is_empty() && from != self.node_id() {
+            if let Some(h) = data.get("hash").and_then(Value::as_str).filter(|h| h.len() == 64) {
+                if let Some(rel) = data.get("rel").and_then(Value::as_str) {
+                    self.blk_owners.entry(format!("{}|{}|{}", folder.id, rel, h)).or_default().insert(from.to_string());
+                }
+            }
         }
         let Some(rel) = data.get("rel").and_then(Value::as_str).and_then(|r| safe_rel(r).ok()) else { return };
         let Some(hash) = data.get("hash").and_then(Value::as_str).filter(|h| h.len() == 64) else { return };
@@ -2402,7 +2479,7 @@ impl SyncPlugin {
         self.block_downloads.insert(key.clone(), BlockDownload {
             folder_id: w.folder_id, rel: w.rel, hash: w.hash, size: w.size, mtime_ms: w.mtime_ms,
             mode: w.mode, btime_ms: w.btime_ms,
-            dest: w.dest, manifest: mf, have, last_req_ms: 0, attempts: 0, full: w.full.clone(),
+            dest: w.dest, manifest: mf, have, inflight: BTreeMap::new(), last_req_ms: 0, attempts: 0, full: w.full.clone(),
         });
         self.send_blk_req(folder, &key, self.host.now_ms(), cx);
     }
@@ -2411,6 +2488,12 @@ impl SyncPlugin {
         let Some(rel) = data.get("rel").and_then(Value::as_str).and_then(|r| safe_rel(r).ok()) else { return };
         let Some(hash) = data.get("hash").and_then(Value::as_str).filter(|h| h.len() == 64) else { return };
         let to = data.get("to").and_then(Value::as_str).unwrap_or(from);
+        // 定向提供方约束：请求方指定了「只由某个已知持有该块的节点回包」，其余节点直接忽略，避免重复回包浪费带宽
+        if let Some(peer) = data.get("peer").and_then(Value::as_str) {
+            if peer != self.node_id() {
+                return;
+            }
+        }
         let abs = std::path::Path::new(&folder.path).join(&rel);
         let Some(mf) = self.manifest_cached(folder, &rel) else { return };
         if mf.hash != hash { return; }
@@ -2489,6 +2572,7 @@ impl SyncPlugin {
         }
         let done = if let Some(dd) = self.block_downloads.get_mut(&key) {
             dd.have[index] = true;
+            dd.inflight.remove(&index);
             dd.have.iter().all(|x| *x)
         } else { false };
         if done {
@@ -3140,6 +3224,7 @@ impl Plugin for SyncPlugin {
             pending_downloads: BTreeMap::new(),
             block_wait: BTreeMap::new(),
             block_downloads: BTreeMap::new(),
+            blk_owners: BTreeMap::new(),
             watchers: BTreeMap::new(),
             dirty: std::sync::Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             retry_downloads: Vec::new(),
@@ -3282,6 +3367,30 @@ stardust_sdk::export_plugin!(SyncPlugin);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn plan_block_requests_spreads_across_providers_and_rotates() {
+        let missing: Vec<usize> = (0..20).collect();
+        let providers = vec!["p1".to_string(), "p2".to_string(), "p3".to_string()];
+        let plan = plan_block_requests(&missing, &providers, 0, 8);
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0], (Some("p1".into()), (0..8).collect::<Vec<_>>()));
+        assert_eq!(plan[1], (Some("p2".into()), (8..16).collect::<Vec<_>>()));
+        assert_eq!(plan[2], (Some("p3".into()), (16..20).collect::<Vec<_>>()));
+        // 重试时轮换起点，避免一直撞同一提供方
+        let plan2 = plan_block_requests(&missing, &providers, 1, 8);
+        assert_eq!(plan2[0].0.as_deref(), Some("p2"));
+        // 无提供方：回退广播单个请求且最多 cap 块
+        let b = plan_block_requests(&missing, &[], 0, 8);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].0, None);
+        assert_eq!(b[0].1.len(), 8);
+        // 单提供方：按 cap 切分，最多 4 组
+        let one = vec!["solo".to_string()];
+        let p1 = plan_block_requests(&missing, &one, 0, 4);
+        assert_eq!(p1.len(), 4);
+        assert!(p1.iter().all(|(p, c)| p.as_deref() == Some("solo") && c.len() == 4));
+    }
+
     use super::*;
 
     fn e(size: u64, mtime_ms: u64, hash: &str) -> Entry {
