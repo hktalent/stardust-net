@@ -107,6 +107,12 @@ pub struct Shared {
     pub anon_received: AtomicU64,
     /// 匿名中继熔断表：节点 ID -> 冷却截止时间 ms（失败过的中继在冷却期内不被选路，避免反复选到旧版本/离线节点）
     pub anon_failed_relays: Mutex<HashMap<String, u64>>,
+    /// 当前正在处理的并发匿名中继电路数（上限 MAX_CONCURRENT_RELAYS）。
+    pub anon_relay_active: AtomicU64,
+    /// 匿名投递幂等缓存：E2E 信封 BLAKE3 -> (上次回复 JSON, 时间 ms)；防重放 + 重试不重复投递。
+    pub anon_deliver_cache: Mutex<HashMap<String, (Value, u64)>>,
+    /// 重放/重试命中幂等缓存次数。
+    pub anon_replay_hits: AtomicU64,
 }
 
 impl Shared {

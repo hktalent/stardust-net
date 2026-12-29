@@ -189,6 +189,11 @@ pub fn eff_gossip_leave(topic: &str) -> Value {
 pub fn eff_gossip_send(topic: &str, data: Value) -> Value {
     json!({"effect": "gossip_send", "topic": topic, "data": data})
 }
+
+/// 经洋葱电路向某个节点匿名投递一条事件（接收方只看到 `from: "anonymous"` / `anon: true`；不暴露发送者节点 ID）。
+pub fn eff_anon_send(to: &str, topic: &str, body: Value, req_id: &str, hops: usize) -> Value {
+    json!({"effect": "anon_send", "to": to, "topic": topic, "body": body, "req_id": req_id, "hops": hops, "timeout_ms": 20000})
+}
 pub fn eff_blob_add(req_id: &str, path: &str) -> Value {
     json!({"effect": "blob_add", "req_id": req_id, "path": path})
 }

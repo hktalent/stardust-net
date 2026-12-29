@@ -302,6 +302,7 @@ stardust sync discover work on / stardust sync relay work on / stardust sync dis
 - v17 同步增强：原生实时事件监听（macOS FSEvents / Linux inotify / Windows ReadDirectoryChangesW，200ms 防抖）；内容定义分块 CDC（64KB–512KB，平均 256KB），改写中段只重传受影响块；保留权限位 / 修改时间 / 属主 uid:gid / xattr（Linux 含 ACL）/ 符号链接；下载/冲突改名期间不误发墓碑。压测：`python3 bench/bench_sync_10k.py --files 10000 --md docs/BENCH_SYNC_STRESS.md`。
 - v18 同步加速：局域网发现新增受限广播 + 各网卡子网定向广播 + 组播 TTL=4（同内网/跨网段零配置发现即直连）；CDC 块增量支持记录持有者并对最多 4 个提供方**并行分片拉块**、`blk_req` 定向提供方回包、在途块去重。详见 `docs/SYNC_TRANSPORT_OPTIMIZATION_v18.zh-CN.md`。
 - v19 高匿与并发：核心新增洋葱电路（逐跳 X25519 + 端到端双向密钥，默认 3 跳随机中继，`anon_send` / `anon_inbox` / `anon_status` IPC 与 `anon_send` effect，中继与出口均不可读内容、接收方不可见发送者）；同步块调度升级为类 BitTorrent 多源分片并发（16 块/请求 × 8 组并行 × 8 提供方，定向回包 + 在途去重 + 失败轮换，新增 `piece_swarm` 传输协议条目）。详见 `docs/ANONYMITY_AND_SWARM_v19.zh-CN.md`。
+- v20 高匿加固：洋葱逐跳/端到端信封统一固定分桶填充（512 B / 2 KB / 8 KB / 32 KB / 128 KB / 512 KB），报文长度不再泄露；E2E 信封每次发送只生成一次，重试幂等，接收端 10 分钟重放/幂等缓存命中时直接重发加密回复；中继并发上限 64 路、每跳随机抖动 0–120 ms；匿名频道消息改为经洋葱电路逐一投递在线成员（来源固定 `anonymous`，不发签名 gossip、不回签名 ACK、不进 outbox 重试，无在线成员时拒绝发送而非降级广播）。详见 `docs/ANONYMITY_HARDENING_v20.zh-CN.md`。
 
 ### 4. `dedup` —— 重复文件 / 空文件 / 临时文件清理
 

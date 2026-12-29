@@ -487,7 +487,10 @@ pub fn trim_messages(v: &mut Vec<Message>) {
 // 插件
 // ---------------------------------------------------------------------------
 
-pub struct SocialPlugin {
+/// 匿名投递消息使用的占位来源标识（不对应任何真实节点）。
+const ANON_FROM: &str = "anonymous";
+
+struct SocialPlugin {
     host: Host,
     profile: Profile,
     channels: Vec<Channel>,
@@ -1971,6 +1974,22 @@ impl SocialPlugin {
             "gender": if ch.anon { "n" } else { self.profile.gender.as_str() },
             "ts": msg.ts_ms,
         });
+        if ch.anon {
+            // 匿名频道：绝不走签名 gossip（会暴露真实节点 ID）。改为经洋葱电路逐一对在线成员匿名投递：
+            // 每一跳只知道上一跳/下一跳，接收方只看到 from="anonymous"；不进入 ACK/重试 outbox（重试由电路层负责）。
+            let recipients: Vec<String> = ch.members.keys().filter(|k| *k != &self.node_id() && *k != "anonymous").cloned().collect();
+            if recipients.is_empty() {
+                return Err("匿名频道当前没有已发现在线成员：匿名投递需要至少 1 位在线成员，请等对方上线/加入后再发送（不会退回签名广播以免暴露身份）".into());
+            }
+            for (idx, to) in recipients.iter().enumerate() {
+                let req = format!("anon-{id}-{idx}");
+                cx.effect(eff_anon_send(to, &ch.topic, body.clone(), &req, 3));
+            }
+            self.push_message(&ch.name, msg.clone());
+            cx.effect(eff_notify("social/message", json!({"channel": ch.name, "from": msg.from, "nickname": msg.nickname, "text": text, "mine": true, "client": client_id, "ts_ms": msg.ts_ms, "id": id})));
+            cx.effect(eff_notify("social/anon_sent", json!({"channel": ch.name, "id": id, "recipients": recipients.len(), "onion": true})));
+            return Ok(json!({"sent": true, "channel": ch.name, "ts_ms": msg.ts_ms, "id": id, "onion": true, "recipients": recipients.len()}));
+        }
         self.queue_outbox(&id, &ch, body.clone());
         cx.effect(eff_gossip_send(&ch.topic, body));
         self.push_message(&ch.name, msg.clone());
@@ -2260,7 +2279,7 @@ impl SocialPlugin {
         }
     }
 
-    fn handle_channel_gossip(&mut self, topic: &str, from: &str, data: &Value, cx: &mut Ctx) {
+    fn handle_channel_gossip(&mut self, topic: &str, from: &str, data: &Value, anon_delivered: bool, cx: &mut Ctx) {
         let Some(ch) = self.find_channel_by_topic(topic).cloned() else { return };
         let now = self.host.now_ms();
         match data.get("t").and_then(Value::as_str) {
@@ -2521,8 +2540,30 @@ impl SocialPlugin {
                 cx.effect(eff_notify("social/recall", json!({"channel": ch.name, "id": id, "by": from, "remote": true})));
             }
             Some("msg") => {
+                if anon_delivered {
+                    // 洋葱电路投递的匿名消息：只接受匿名频道；绝不回签名 ACK（否则会暴露接收方与发送者的关系）
+                    if !ch.anon || ch.readonly || ch.approval {
+                        return;
+                    }
+                    // 发送者本地节点 ID 不进入该分支：以固定匿名身份入库
+                    let msg_id = self.ingest_channel_msg(&ch, ANON_FROM, data, cx);
+                    if msg_id.is_empty() {
+                        return;
+                    }
+                    let list = self.messages.get(&ch.name).cloned().unwrap_or_default();
+                    if let Some(m) = list.iter().find(|m| m.id == msg_id) {
+                        cx.effect(eff_notify("social/message", json!({
+                            "channel": ch.name, "message": m, "anon": true
+                        })));
+                    }
+                    return;
+                }
                 // 自己发出的广播被 gossip 回环/重传回来时直接忽略：本地已在 cmd_send 记账
                 if from.is_empty() || from == self.node_id() {
+                    return;
+                }
+                // 匿名频道的消息只能走洋葱电路投递：签名 gossip 到达的 msg 一律丢弃（防身份泄露/降级攻击）
+                if ch.anon {
                     return;
                 }
                 let msg_id = self.ingest_channel_msg(&ch, from, data, cx);
@@ -2552,7 +2593,12 @@ impl SocialPlugin {
         if ch.anon && !wire_ch.is_empty() {
             return String::new();
         }
-        if !Self::sender_allowed(ch, from) {
+        if from == ANON_FROM {
+            // 匿名来源无法用节点 ID 做审批/黑名单校验：仅开放型且非只读的匿名频道接受
+            if !ch.anon || ch.approval || ch.readonly {
+                return String::new();
+            }
+        } else if !Self::sender_allowed(ch, from) {
             return String::new();
         }
         let mut text = data.get("text").and_then(Value::as_str).unwrap_or("").to_string();
@@ -2565,10 +2611,12 @@ impl SocialPlugin {
             data.get("nick").and_then(Value::as_str).unwrap_or("").to_string()
         };
         if let Some(c) = self.channels.iter_mut().find(|c| c.topic == ch.topic) {
-            if let Some(m) = c.members.get_mut(from) {
-                m.last_seen_ms = now;
-            } else {
-                c.members.insert(from.to_string(), Member { node_id: from.to_string(), nickname: nick.clone(), gender: "n".into(), avatar_hash: None, last_seen_ms: now });
+            if from != ANON_FROM {
+                if let Some(m) = c.members.get_mut(from) {
+                    m.last_seen_ms = now;
+                } else {
+                    c.members.insert(from.to_string(), Member { node_id: from.to_string(), nickname: nick.clone(), gender: "n".into(), avatar_hash: None, last_seen_ms: now });
+                }
             }
             c.alone_since_ms = 0;
         }
@@ -3117,7 +3165,8 @@ impl Plugin for SocialPlugin {
                         }
                     }
                 } else {
-                    self.handle_channel_gossip(&topic, &from, data, cx);
+                    let anon_delivered = ev.get("anon").and_then(Value::as_bool).unwrap_or(false);
+                    self.handle_channel_gossip(&topic, &from, data, anon_delivered, cx);
                 }
             }
             Some("blob_added") => self.handle_blob_added(ev, cx),

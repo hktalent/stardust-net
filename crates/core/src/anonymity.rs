@@ -69,6 +69,46 @@ fn aes_open(key: &[u8; 32], nonce: &[u8; 12], ct: &[u8]) -> Result<Vec<u8>, Stri
     cipher.decrypt(Nonce::from_slice(nonce), ct).map_err(|_| "解密失败：密文被篡改或密钥不匹配".to_string())
 }
 
+/// 固定桶填充：明文长度前缀 + 零填充到 2 的幂次桶，隐藏真实报文长度（中继与外部观察者只能看到桶大小）。
+/// 桶：512B / 2KB / 8KB / 32KB / 128KB / 512KB；超过 512KB 按 512KB 向上取整。
+pub const PAD_BUCKETS: [usize; 6] = [512, 2048, 8192, 32768, 131072, 524288];
+pub const PAD_MAX_PLAIN: usize = 1024 * 1024;
+
+pub fn pad_bucket(len: usize) -> usize {
+    for b in PAD_BUCKETS {
+        if len <= b {
+            return b;
+        }
+    }
+    ((len + PAD_BUCKETS[5] - 1) / PAD_BUCKETS[5]) * PAD_BUCKETS[5]
+}
+
+/// AES-GCM 认证标签长度：密文 = 填充后明文 + 16 字节标签。
+const GCM_TAG: usize = 16;
+
+fn pad_plain(plain: &[u8]) -> Result<Vec<u8>, String> {
+    if plain.len() > PAD_MAX_PLAIN {
+        return Err("报文过大".into());
+    }
+    // 让最终密文长度恰好等于某个桶：填充明文长度 = 桶 - 标签
+    let total = pad_bucket(plain.len() + 4 + GCM_TAG).saturating_sub(GCM_TAG);
+    let mut out = vec![0u8; total];
+    out[..4].copy_from_slice(&(plain.len() as u32).to_be_bytes());
+    out[4..4 + plain.len()].copy_from_slice(plain);
+    Ok(out)
+}
+
+fn unpad_plain(buf: &[u8]) -> Result<Vec<u8>, String> {
+    if buf.len() < 4 {
+        return Err("填充块过短".into());
+    }
+    let n = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+    if n > buf.len() - 4 {
+        return Err("填充长度非法".into());
+    }
+    Ok(buf[4..4 + n].to_vec())
+}
+
 /// 单帧（逐跳层）结构。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
@@ -192,7 +232,7 @@ pub fn seal_hop(hop_node_id: &str, cid: u32, next: &str, inner: &[u8]) -> Result
     let shared = crate::mailbox::x25519_shared(&hop_pub, &eph_seed);
     let kf = hop_kdf(&shared, &epk, cid, b"fwd");
     let nonce = [0u8; 12];
-    let payload = aes_seal(&kf, &nonce, inner)?;
+    let payload = aes_seal(&kf, &nonce, &pad_plain(inner)?)?;
     Ok(Frame { typ: TYP_FORWARD, cid, epk, next: next.to_string(), payload })
 }
 
@@ -205,14 +245,14 @@ pub fn peel_hop(my_seed: &[u8; 32], frame: &Frame) -> Result<([u8; 32], Vec<u8>)
     let kf = hop_kdf(&shared, &frame.epk, frame.cid, b"fwd");
     let kr = hop_kdf(&shared, &frame.epk, frame.cid, b"rev");
     let nonce = [0u8; 12];
-    let plain = aes_open(&kf, &nonce, &frame.payload)?;
+    let plain = unpad_plain(&aes_open(&kf, &nonce, &frame.payload)?)?;
     Ok((kr, plain))
 }
 
 /// 中继回程封装：用反向密钥加密，返回 RETURN 帧。
 pub fn wrap_return(cid: u32, key_rev: &[u8; 32], data: &[u8]) -> Result<Frame, String> {
     let nonce = [0u8; 12];
-    let payload = aes_seal(key_rev, &nonce, data)?;
+    let payload = aes_seal(key_rev, &nonce, &pad_plain(data)?)?;
     Ok(Frame { typ: TYP_RETURN, cid, epk: [0u8; 32], next: String::new(), payload })
 }
 
@@ -222,7 +262,7 @@ pub fn peel_return(key_rev: &[u8; 32], frame: &Frame) -> Result<Vec<u8>, String>
         return Err("非 RETURN 帧".into());
     }
     let nonce = [0u8; 12];
-    aes_open(key_rev, &nonce, &frame.payload)
+    unpad_plain(&aes_open(key_rev, &nonce, &frame.payload)?)
 }
 
 /// 端到端加密：返回（信封字节, 回复密钥）。信封 = epk(32) || nonce(12) || AES-GCM(明文)。
@@ -233,7 +273,7 @@ pub fn e2e_seal(recipient_node_id: &str, plaintext: &[u8]) -> Result<(Vec<u8>, [
     let kf = e2e_kdf(&shared, &epk, recipient_node_id, b"fwd");
     let kr = e2e_kdf(&shared, &epk, recipient_node_id, b"rev");
     let nonce = rand12()?;
-    let ct = aes_seal(&kf, &nonce, plaintext)?;
+    let ct = aes_seal(&kf, &nonce, &pad_plain(plaintext)?)?;
     let mut env = Vec::with_capacity(44 + ct.len());
     env.extend_from_slice(&epk);
     env.extend_from_slice(&nonce);
@@ -254,14 +294,25 @@ pub fn e2e_open(my_seed: &[u8; 32], my_node_id: &str, envelope: &[u8]) -> Result
     let shared = crate::mailbox::x25519_shared(&epk, my_seed);
     let kf = e2e_kdf(&shared, &epk, my_node_id, b"fwd");
     let kr = e2e_kdf(&shared, &epk, my_node_id, b"rev");
-    let plain = aes_open(&kf, &nonce, ct)?;
+    let plain = unpad_plain(&aes_open(&kf, &nonce, ct)?)?;
     Ok((plain, kr))
+}
+
+/// 仅根据信封推导回复密钥（不解密正文），用于重放命中时直接重发同一回复。
+pub fn e2e_reply_key(my_seed: &[u8; 32], my_node_id: &str, envelope: &[u8]) -> Result<[u8; 32], String> {
+    if envelope.len() < 44 {
+        return Err("E2E 信封过短".into());
+    }
+    let mut epk = [0u8; 32];
+    epk.copy_from_slice(&envelope[..32]);
+    let shared = crate::mailbox::x25519_shared(&epk, my_seed);
+    Ok(e2e_kdf(&shared, &epk, my_node_id, b"rev"))
 }
 
 /// 接收方封装 E2E 回复：nonce(12) || AES-GCM(回复明文)。
 pub fn e2e_reply_seal(key_rev: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let nonce = rand12()?;
-    let ct = aes_seal(key_rev, &nonce, plaintext)?;
+    let ct = aes_seal(key_rev, &nonce, &pad_plain(plaintext)?)?;
     let mut out = Vec::with_capacity(12 + ct.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
@@ -275,7 +326,7 @@ pub fn e2e_reply_open(key_rev: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, String
     }
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&data[..12]);
-    aes_open(key_rev, &nonce, &data[12..])
+    unpad_plain(&aes_open(key_rev, &nonce, &data[12..])?)
 }
 
 // ---------------------------------------------------------------------------
@@ -329,6 +380,8 @@ pub async fn send_anon(shared: &Arc<Shared>, recipient: &str, payload: &[u8], ho
     // 校验接收方节点 ID 合法
     crate::mailbox::node_id_to_x25519(recipient)?;
     let known: Vec<String> = shared.known_peer_ids().into_iter().map(|id| id.to_string()).collect();
+    // E2E 信封只生成一次：重试时复用同一密文（接收方按信封哈希做幂等/防重放，不会重复投递同一条消息）
+    let (env, reply_key) = e2e_seal(recipient, payload)?;
     // 最多尝试 4 次：每次重新随机选路，并把失败电路里的中继放入 30 秒熔断冷却（兼容混跑旧版本/离线中继）
     let mut last_err = String::new();
     for attempt in 0..4u32 {
@@ -342,7 +395,7 @@ pub async fn send_anon(shared: &Arc<Shared>, recipient: &str, payload: &[u8], ho
         if relays.is_empty() {
             return Err("没有可用中继节点（至少需要 1 个已知在线节点，且均不在熔断冷却中）".into());
         }
-        match send_anon_inner(shared, &me, recipient, &relays, payload, timeout_ms).await {
+        match send_anon_inner(shared, &me, recipient, &relays, &env, &reply_key, timeout_ms).await {
             Ok(r) => return Ok(r),
             Err(e) => {
                 // 熔断该电路上的中继 30 秒，下一次换一批节点
@@ -368,14 +421,14 @@ async fn send_anon_inner(
     _me: &str,
     recipient: &str,
     relays: &[String],
-    payload: &[u8],
+    env: &[u8],
+    reply_key: &[u8; 32],
     timeout_ms: u64,
 ) -> Result<AnonResult, String> {
-    let (env, reply_key) = e2e_seal(recipient, payload)?;
     let n = relays.len();
     let mut cids = vec![0u32; n];
     let mut rev_keys: Vec<[u8; 32]> = vec![[0u8; 32]; n];
-    let mut inner = env;
+    let mut inner = env.to_vec();
     // 从最后一跳往前逐层封装，同时保留每跳的反向密钥（发起者侧）
     for i in (0..n).rev() {
         let cid = rand_cid()?;
@@ -402,7 +455,7 @@ async fn send_anon_inner(
             let fi = decode_frame(&data).ok_or_else(|| format!("回程帧损坏(i={i}, len={}, head={:?})", data.len(), &data[..data.len().min(8)]))?;
             data = peel_return(&rev_keys[i], &fi)?;
         }
-        let reply_plain = e2e_reply_open(&reply_key, &data)?;
+        let reply_plain = e2e_reply_open(reply_key, &data)?;
         let reply: Value = serde_json::from_slice(&reply_plain).map_err(|e| format!("回复不是合法 JSON: {e}"))?;
         Ok::<Value, String>(reply)
     };
@@ -420,7 +473,7 @@ pub fn seal_hop_with_reply(hop_node_id: &str, cid: u32, next: &str, inner: &[u8]
     let kf = hop_kdf(&shared, &epk, cid, b"fwd");
     let kr = hop_kdf(&shared, &epk, cid, b"rev");
     let nonce = [0u8; 12];
-    let payload = aes_seal(&kf, &nonce, inner)?;
+    let payload = aes_seal(&kf, &nonce, &pad_plain(inner)?)?;
     Ok((Frame { typ: TYP_FORWARD, cid, epk, next: next.to_string(), payload }, kr))
 }
 
@@ -445,7 +498,36 @@ async fn read_to_end_capped<R: AsyncRead + Unpin>(r: &mut R, cap: usize) -> Resu
 }
 
 /// 中继节点处理 `__anon/onion` 入站流（挂载在应用 ALPN 的入站流处理器中）。
+/// 中继并发上限：防止被滥用成无限转发放大器（超出直接拒绝）。
+pub const MAX_CONCURRENT_RELAYS: u64 = 64;
+/// 每跳转发前的随机抖动上限（毫秒）：打乱时序关联，正常使用仍远低于 RPC 超时。
+pub const RELAY_JITTER_MS: u64 = 120;
+
+fn rand_below(n: u64) -> u64 {
+    let mut b = [0u8; 8];
+    if getrandom::fill(&mut b).is_ok() {
+        u64::from_le_bytes(b) % n.max(1)
+    } else {
+        0
+    }
+}
+
+struct ActiveGuard(Arc<Shared>);
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.anon_relay_active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub async fn handle_relay_stream(shared: Arc<Shared>, peer: String, mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoint::RecvStream) {
+    // 并发闸门：先占位再检查，避免竞态；离开作用域自动释放
+    let cur = shared.anon_relay_active.fetch_add(1, Ordering::Relaxed) + 1;
+    let _guard = ActiveGuard(shared.clone());
+    if cur > MAX_CONCURRENT_RELAYS {
+        crate::log_line("warn", &format!("匿名中继繁忙（并发 {} 超过上限 {}），拒绝来自 {peer} 的电路", cur, MAX_CONCURRENT_RELAYS));
+        let _ = send.reset(iroh::endpoint::VarInt::from_u32(0));
+        return;
+    }
     let res = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let frame = read_frame(&mut recv).await?;
         if frame.typ != TYP_FORWARD {
@@ -459,6 +541,10 @@ pub async fn handle_relay_stream(shared: Arc<Shared>, peer: String, mut send: ir
         let (key_rev, plain) = peel_hop(&seed, &frame)?;
         // 内层是完整帧 → 继续中继；否则是最终 E2E 信封 → 投递给接收方
         let (proto, body) = if decode_frame(&plain).is_some() { ("onion", plain) } else { ("deliver", plain) };
+        // 时序混淆：转发前随机延迟 0..RELAY_JITTER_MS，降低逐跳时序关联的可利用性
+        if RELAY_JITTER_MS > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(rand_below(RELAY_JITTER_MS + 1))).await;
+        }
         let addr = shared.peer_addr(&next).ok_or_else(|| format!("未知下一跳 {next}"))?;
         let conn = tokio::time::timeout(std::time::Duration::from_secs(15), shared.endpoint.connect(addr, shared.app_alpn()))
             .await
@@ -496,10 +582,36 @@ pub async fn handle_deliver_stream(shared: Arc<Shared>, peer: String, mut send: 
         let env = read_to_end_capped(&mut recv, MAX_FRAME_PAYLOAD).await?;
         let seed = shared.identity.secret.to_bytes();
         let me = shared.node_id();
-        let (plain, key_rev) = e2e_open(&seed, &me, &env)?;
-        let v: Value = serde_json::from_slice(&plain).map_err(|e| format!("匿名载荷不是 JSON: {e}"))?;
-        let reply = dispatch_delivered(&shared, &v).await;
-        shared.anon_received.fetch_add(1, Ordering::Relaxed);
+        // 幂等 / 防重放：同一 E2E 信封（密文哈希相同）10 分钟内再次到达时，直接重发上次的加密回复，
+        // 不重复投递消息（发送方重试丢回包时不会造成重复消息；攻击者重放旧信封也拿不到新效果）。
+        let env_key = blake3::hash(&env).to_hex().to_string();
+        let now = crate::util::now_ms();
+        let cached: Option<Value> = {
+            let mut cache = shared.anon_deliver_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, (_, ts)| now.saturating_sub(*ts) < 600_000);
+            if cache.len() > 512 {
+                let mut keys: Vec<(String, u64)> = cache.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
+                keys.sort_by_key(|(_, ts)| *ts);
+                for (k, _) in keys.into_iter().take(cache.len() - 512) {
+                    cache.remove(&k);
+                }
+            }
+            cache.get(&env_key).map(|(r, _)| r.clone())
+        };
+        let (reply, key_rev) = match cached {
+            Some(r) => {
+                shared.anon_replay_hits.fetch_add(1, Ordering::Relaxed);
+                (r, e2e_reply_key(&seed, &me, &env)?)
+            }
+            None => {
+                let (plain, key_rev) = e2e_open(&seed, &me, &env)?;
+                let v: Value = serde_json::from_slice(&plain).map_err(|e| format!("匿名载荷不是 JSON: {e}"))?;
+                let reply = dispatch_delivered(&shared, &v).await;
+                shared.anon_deliver_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(env_key, (reply.clone(), now));
+                shared.anon_received.fetch_add(1, Ordering::Relaxed);
+                (reply, key_rev)
+            }
+        };
         let out = e2e_reply_seal(&key_rev, serde_json::to_vec(&reply).unwrap_or_default().as_slice())?;
         send.write_all(&out).await.map_err(|e| format!("写回复失败: {e}"))?;
         let _ = send.finish();
@@ -566,6 +678,41 @@ mod tests {
         let id_bytes = sk.verifying_key().to_bytes();
         let id = id_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         (sk, seed, id)
+    }
+
+    #[test]
+    fn padding_hides_exact_length_and_roundtrips() {
+        // 不同长度的明文都落入同一个 512B 桶：密文长度完全一致
+        let (_sk, seed, id) = test_identity();
+        let (e1, _) = e2e_seal(&id, b"short").unwrap();
+        let (e2, _) = e2e_seal(&id, &vec![7u8; 300]).unwrap();
+        let (e3, _) = e2e_seal(&id, &vec![7u8; 480]).unwrap();
+        assert_eq!(e1.len(), e2.len());
+        assert_eq!(e1.len(), e3.len());
+        assert_eq!((e1.len() - 44) % 512, 0);
+        assert_eq!(e1.len() - 44, 512);
+        // 跨桶：600B -> 2048B 桶
+        let (e4, _) = e2e_seal(&id, &vec![1u8; 600]).unwrap();
+        assert_eq!(e4.len() - 44, 2048);
+        assert!(e4.len() > e3.len());
+        // 解密仍还原原始明文
+        assert_eq!(e2e_open(&seed, &id, &e1).unwrap().0, b"short");
+        assert_eq!(e2e_open(&seed, &id, &e2).unwrap().0, vec![7u8; 300]);
+        assert_eq!(e2e_open(&seed, &id, &e4).unwrap().0, vec![1u8; 600]);
+        // 篡改填充长度字段会被拒绝
+        let mut bad = e1.clone();
+        bad[44] = 0xff;
+        bad[45] = 0xff;
+        assert!(e2e_open(&seed, &id, &bad).is_err());
+    }
+
+    #[test]
+    fn reply_key_is_deterministic_from_envelope_for_replay_cache() {
+        let (_sk, seed, id) = test_identity();
+        let (env, reply_key) = e2e_seal(&id, b"x").unwrap();
+        let k = e2e_reply_key(&seed, &id, &env).unwrap();
+        let encrypted = e2e_reply_seal(&k, b"cached-reply").unwrap();
+        assert_eq!(e2e_reply_open(&reply_key, &encrypted).unwrap(), b"cached-reply");
     }
 
     #[test]
@@ -636,7 +783,7 @@ mod tests {
         let (plain, rk) = e2e_open(&seed_r, &id_r, &p3).unwrap();
         assert_eq!(plain, b"secret payload");
         // 回程：接收方加密 → 每跳用自己的反向密钥再包一层 → 发起者逐层剥离
-        let mut back = e2e_reply_seal(&rk, b"{\"ok\":true}").unwrap();
+        let mut back = e2e_reply_seal(&rk, b"{\"ok\":true,\"marker\":\"synthetic-reply-marker-9182\"}").unwrap();
         for i in (0..n).rev() {
             let fr = wrap_return(cids[i], &kr_of(&[kr1, kr2, kr3][i]), &back).unwrap();
             back = encode_frame(&fr);
@@ -647,9 +794,9 @@ mod tests {
         let d2 = peel_return(&revs[1], &r2).unwrap();
         let r3 = decode_frame(&d2).unwrap();
         let d3 = peel_return(&revs[2], &r3).unwrap();
-        assert_eq!(e2e_reply_open(&reply_key, &d3).unwrap(), b"{\"ok\":true}");
+        assert_eq!(e2e_reply_open(&reply_key, &d3).unwrap(), b"{\"ok\":true,\"marker\":\"synthetic-reply-marker-9182\"}");
         // 中继 2 偷看回程：它只能用自己的一层，拿不到最终明文
-        assert!(!String::from_utf8_lossy(&r1.payload).contains("ok"));
+        assert!(!String::from_utf8_lossy(&r1.payload).contains("synthetic-reply-marker"));
     }
 
     fn kr_of(k: &[u8; 32]) -> [u8; 32] {
