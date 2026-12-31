@@ -351,6 +351,12 @@ stardust mplay reset
 
 在聊天头像/消息上右键（或控制台任意位置右键）→「发起远程协助」，或在模块表单里填写对方节点 ID。发起方启动只监听 127.0.0.1 的本机远程桌面网关（内嵌助手提供实时 MJPEG 画面 + 鼠标/键盘注入，需要 Python 3），并发出加密 gossip 邀请（会话 `sid` + 一次性 `token`）。对方通过 SSE 实时收到邀请浮层，点击「接受并打开画面」后，其本机回环端口经加密 P2P 应用流映射到发起方本地服务；发起方子模块校验 `sid + token + 对端节点 ID` 后才接通。无需额外密码，接受动作即授权。结束会话会杀掉本地助手并关闭映射。全部功能由本子模块实现，核心只提供通用 `SD.core.contextMenu.register()` 右键菜单注册表和流桥接。macOS 首次注入输入需给终端/星尘之网开「辅助功能」权限（或安装 `cliclick`）；Linux 需 `scrot`/`import` + `xdotool`；Windows 使用 PowerShell。
 
+**无需域名的手机远程控制。** 在控制台点击「开启公网手机远程（无需域名）」，或运行 `stardust assist mobile --public`；家里电脑本机助手会向 Demo 配对中继 `https://sdn.51pwn.com` 登记一个 8 位随机编号。手机浏览器打开 `https://sdn.51pwn.com/m` 输入该编号即可控制桌面：优先走 WebRTC H.264 点对点画面与触摸操作，WebRTC 不可用或 NAT 打洞失败时自动回退为经中继轮询 `/frame` 的省流 JPEG 模式。中继只在内存保存房间与小型信令/输入信封，不写磁盘、不记录编号、不执行命令、不代理任意地址，只转发 `/rtc/*`、`/input`、`/clipboard`、`/config`、`/frame`、`/health` 白名单接口；手机键盘面板还提供 Esc/Tab/回车/退格/复制/粘贴/撤销/切窗快捷键按钮。详见 [docs/ASSIST_MOBILE.zh-CN.md](docs/ASSIST_MOBILE.zh-CN.md)。
+
+**浏览器查看器的快捷键支持。** 查看器提供两种发送远端快捷键的方式：(1)「键盘捕获」— 开启后点击画面区，再按 `Ctrl+C`、`Ctrl+Shift+Tab`、`Alt+F4` 等，浏览器阻止默认行为，本机助手在操作系统层用组合键注入（macOS 需要「辅助功能」权限）；(2)「组合键发送」— 预设按钮 + 自定义输入（`ctrl+shift+tab`、`cmd+space`、`f5` 等），用于绕过浏览器/系统保留的快捷键（`Cmd+W`、`Cmd+Q`、`Cmd+Space`、`Ctrl+W`、`Ctrl+T` 等）。Windows 的 `Ctrl+Alt+Delete` 属于安全注意序列，普通用户态远程工具无法注入。
+
+**命令行原生窗口查看器（快捷键捕获更完整）。** 运行 `stardust assist join <对码>`（或 `connect`）会启动一个独立的 Tk 原生窗口，直接按对码通过 Demo 配对中继连接家里电脑，不再依赖浏览器：窗口获得焦点后可直接按 `Ctrl+C/V/X/Z/A/S/W/T`、`Cmd+...`、方向键、F1~F12 等应用级快捷键，由本机助手在操作系统层注入；底部输入框用于发送中文或整段文字。需要查看端安装 Python `tkinter` 与 `ffmpeg`。操作系统全局保留键（macOS `Cmd+Tab`/`Cmd+Space`、Windows `Alt+Tab`/`Ctrl+Alt+Delete`）仍会被本机系统抢占，可用浏览器页的「组合键发送」作补充。详见 [docs/ASSIST_CLI_VIEWER.zh-CN.md](docs/ASSIST_CLI_VIEWER.zh-CN.md)。
+
 ```bash
 stardust plugin load assist             # 默认不加载；点击加载时按需获取并验真
 stardust assist meta                    # 描述属性（中英）
@@ -359,6 +365,11 @@ stardust assist sessions                # 收到的邀请 + 进行中/已结束�
 stardust assist accept <sid>            # 建立本地回环映射，返回 local_url 用浏览器打开
 stardust assist decline <sid>
 stardust assist end <sid>
+stardust assist mobile [--code <对码>] [--public [https://sdn.51pwn.com]]
+                                        # 开启局域网/公网手机远程，留空自动生成 8 位随机编号
+stardust assist join <对码> [--server https://sdn.51pwn.com]
+stardust assist connect <对码> [--server https://sdn.51pwn.com]
+                                        # 命令行原生窗口查看器：捕获应用级快捷键，无需浏览器
 ```
 
 ### 5.8 `social` 交互更新
@@ -502,7 +513,7 @@ cargo test --workspace          # 34 个单元测试：策略/公约/信封/子�
 bash scripts/build_plugins.sh   # release 构建并把六个子程序登记到数据目录
 ```
 
-架构、子程序 ABI、协议与 Web 控制台 API 见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。深度设计审查（架构、安全、性能与缓存、按模块升级、易用性、桌面 × Docker × Web 联动与交付、路线图）见 [docs/DESIGN_REVIEW.zh-CN.md](docs/DESIGN_REVIEW.zh-CN.md)（[English](docs/DESIGN_REVIEW.md)）；双语子模块开发指南见 [docs/PLUGIN_DEV_GUIDE.zh-CN.md](docs/PLUGIN_DEV_GUIDE.zh-CN.md)（[English](docs/PLUGIN_DEV_GUIDE.md)）。主程序与各子程序的功能逐条验证矩阵（core / social / tunnel / sync / dedup / 控制台共 101 项，及验证中发现并修复的缺陷）见 [docs/VERIFICATION.zh-CN.md](docs/VERIFICATION.zh-CN.md)（[English](docs/VERIFICATION.md)）。
+架构、子程序 ABI、协议与 Web 控制台 API 见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。深度设计审查（架构、安全、性能与缓存、按模块升级、易用性、桌面 × Docker × Web 联动与交付、路线图）见 [docs/DESIGN_REVIEW.zh-CN.md](docs/DESIGN_REVIEW.zh-CN.md)（[English](docs/DESIGN_REVIEW.md)）；双语子模块开发指南见 [docs/PLUGIN_DEV_GUIDE.zh-CN.md](docs/PLUGIN_DEV_GUIDE.zh-CN.md)（[English](docs/PLUGIN_DEV_GUIDE.md)）。主程序与各子程序的功能逐条验证矩阵（core / social / tunnel / sync / dedup / 控制台共 101 项，及验证中发现并修复的缺陷）见 [docs/VERIFICATION.zh-CN.md](docs/VERIFICATION.zh-CN.md)（[English](docs/VERIFICATION.md)）。远程协助专题文档：[手机远程控制](docs/ASSIST_MOBILE.zh-CN.md)、[命令行原生查看器](docs/ASSIST_CLI_VIEWER.zh-CN.md)。
 
 ---
 

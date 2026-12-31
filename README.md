@@ -4,7 +4,7 @@
 
 A decentralized, anonymous, end-to-end encrypted P2P communication network. **No sign-up, no servers, no central authority**: a node's identity is an Ed25519 key pair generated locally, nodes connect to each other through [iroh](https://iroh.computer) (QUIC + relay hole-punching / direct connections), and every message and file travels peer to peer.
 
-> Current stage: **Phase 1 (desktop: Windows / macOS / Linux)** — a Rust host program plus four submodules shipped as dynamic libraries.
+> Current stage: **Phase 1 (desktop: Windows / macOS / Linux)** — a Rust host program plus seven on-demand submodules shipped as dynamic libraries (social, tunnel, sync, dedup, rcm, mplay, assist).
 
 ---
 
@@ -365,6 +365,11 @@ stardust assist sessions                # incoming invites + active/ended sessio
 stardust assist accept <sid>            # open loopback mapping, then open local_url in a browser
 stardust assist decline <sid>
 stardust assist end <sid>
+stardust assist mobile [--code <code>] [--public [https://sdn.51pwn.com]]
+                                        # LAN or public phone remote desktop (auto 8-digit pairing code)
+stardust assist join <code> [--server https://sdn.51pwn.com]
+stardust assist connect <code> [--server https://sdn.51pwn.com]
+                                        # native Tk CLI viewer: captures shortcuts, no browser required
 ```
 
 ### 5.8 `social` interaction updates
@@ -510,7 +515,7 @@ cargo test --workspace          # 34 unit tests: policy / covenant / envelope / 
 bash scripts/build_plugins.sh   # release build and register the six submodules in the data directory
 ```
 
-Architecture, submodule ABI, protocols and the web console API are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The deep design review (architecture, security, performance/caching, per-module upgrades, usability, desktop × Docker × web delivery, roadmap) is in [docs/DESIGN_REVIEW.md](docs/DESIGN_REVIEW.md) ([中文版](docs/DESIGN_REVIEW.zh-CN.md)); the bilingual submodule developer guide is [docs/PLUGIN_DEV_GUIDE.md](docs/PLUGIN_DEV_GUIDE.md) ([中文版](docs/PLUGIN_DEV_GUIDE.zh-CN.md)). The feature-by-feature verification matrix (101 items across core, social, tunnel, sync, dedup and the web console, plus the defects fixed during verification) is in [docs/VERIFICATION.md](docs/VERIFICATION.md) ([中文版](docs/VERIFICATION.zh-CN.md)).
+Architecture, submodule ABI, protocols and the web console API are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The deep design review (architecture, security, performance/caching, per-module upgrades, usability, desktop × Docker × web delivery, roadmap) is in [docs/DESIGN_REVIEW.md](docs/DESIGN_REVIEW.md) ([中文版](docs/DESIGN_REVIEW.zh-CN.md)); the bilingual submodule developer guide is [docs/PLUGIN_DEV_GUIDE.md](docs/PLUGIN_DEV_GUIDE.md) ([中文版](docs/PLUGIN_DEV_GUIDE.zh-CN.md)). The feature-by-feature verification matrix (101 items across core, social, tunnel, sync, dedup and the web console, plus the defects fixed during verification) is in [docs/VERIFICATION.md](docs/VERIFICATION.md) ([中文版](docs/VERIFICATION.zh-CN.md)). Remote assistance guides: [mobile remote control](docs/ASSIST_MOBILE.zh-CN.md) and [native CLI viewer](docs/ASSIST_CLI_VIEWER.zh-CN.md).
 
 ---
 
