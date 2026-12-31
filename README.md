@@ -2,7 +2,23 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+[![GitHub release](https://img.shields.io/github/v/release/hktalent/stardust-net?style=flat-square)](https://github.com/hktalent/stardust-net/releases/latest)
+[![GitHub stars](https://img.shields.io/github/stars/hktalent/stardust-net?style=flat-square)](https://github.com/hktalent/stardust-net/stargazers)
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
+[![Docker](https://img.shields.io/badge/Docker-multi--arch-blue?style=flat-square&logo=docker)](https://github.com/hktalent/stardust-net/pkgs/container/stardust-net)
+
 A decentralized, anonymous, end-to-end encrypted P2P communication network. **No sign-up, no servers, no central authority**: a node's identity is an Ed25519 key pair generated locally, nodes connect to each other through [iroh](https://iroh.computer) (QUIC + relay hole-punching / direct connections), and every message and file travels peer to peer.
+
+[![Stardust Net overview](deploy/demo/site/og.jpg)](https://sdn.51pwn.com)
+
+**Try it in 30 seconds:** [Open the live console](https://sdn.51pwn.com/console?token=sd-demo-7f3a9c1e5b2d4a60) · [Control your home computer from a phone](https://sdn.51pwn.com/m) · [Download the latest release](https://github.com/hktalent/stardust-net/releases/latest) · [Read the Chinese README](README.zh-CN.md)
+
+## Why Stardust Net?
+
+- **One small core, seven on-demand submodules** — chat & file transfer, LAN service tunnel, versioned folder sync, duplicate cleanup, remote connection manager, media library, and remote desktop. Nothing is loaded until you need it.
+- **Remote desktop without a domain** — start `stardust assist mobile --public`, get an 8-digit pairing code, and control that computer from a phone browser; use the native CLI viewer when you need full keyboard shortcuts.
+- **Built for teams** — enterprise channels with join approval, member roles, read-only announcements, kick/ban, recall, export and audit logs; folder sync keeps per-file version history and rollback.
+- **Yours to host** — single binary for Windows/macOS/Linux, a LAN multi-user Docker image, and an intranet web edition; no account, no vendor cloud.
 
 > Current stage: **Phase 1 (desktop: Windows / macOS / Linux)** — a Rust host program plus seven on-demand submodules shipped as dynamic libraries (social, tunnel, sync, dedup, rcm, mplay, assist).
 

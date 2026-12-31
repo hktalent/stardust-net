@@ -2,9 +2,25 @@
 
 [English](README.md) | **简体中文**
 
+[![GitHub release](https://img.shields.io/github/v/release/hktalent/stardust-net?style=flat-square)](https://github.com/hktalent/stardust-net/releases/latest)
+[![GitHub stars](https://img.shields.io/github/stars/hktalent/stardust-net?style=flat-square)](https://github.com/hktalent/stardust-net/stargazers)
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
+[![Docker](https://img.shields.io/badge/Docker-multi--arch-blue?style=flat-square&logo=docker)](https://github.com/hktalent/stardust-net/pkgs/container/stardust-net)
+
 去中心化、高匿名、端到端加密的 P2P 通信网络。**无注册、无服务器、无中心**：节点身份是本机生成的一对 Ed25519 密钥，节点之间用 [iroh](https://iroh.computer)（QUIC + 中继打洞 / 直连）建立加密连接，消息与文件全部点对点传输。
 
-> 当前阶段：**第一阶段（桌面端：Windows / macOS / Linux）**，Rust 主程序 + 四个以动态库形式分发的子程序。
+[![星尘之网概览](deploy/demo/site/og.jpg)](https://sdn.51pwn.com)
+
+**30 秒上手：** [打开在线控制台](https://sdn.51pwn.com/console?token=sd-demo-7f3a9c1e5b2d4a60) · [手机远程控制家里电脑](https://sdn.51pwn.com/m) · [下载最新发布版](https://github.com/hktalent/stardust-net/releases/latest) · [English README](README.md)
+
+## 为什么选择星尘之网？
+
+- **一个轻主程序 + 七个按需子程序** —— 社交与文件传输、本地服务转发、带版本历史的目录同步、重复文件清理、远程连接管理、媒体库、远程协助；不用时不加载，不占资源。
+- **无需域名的远程桌面** —— 电脑执行 `stardust assist mobile --public` 得到 8 位对码，手机浏览器打开页面即可控制；需要完整快捷键时使用命令行原生查看器。
+- **为团队而生** —— 企业频道支持加入审批、成员角色、只读公告、踢人拉黑、撤回、导出与审计日志；目录同步支持逐文件版本历史与一键回滚。
+- **数据自己掌握** —— Windows/macOS/Linux 单二进制、局域网多用户 Docker 镜像、内网 Web 版本；无需注册账号，也不依赖厂商云。
+
+> 当前阶段：**第一阶段（桌面端：Windows / macOS / Linux）**，Rust 主程序 + 七个以动态库形式分发的子程序。
 
 ---
 

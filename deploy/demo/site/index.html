@@ -3,8 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Stardust Net · 星尘之网 — Decentralized P2P Workspace</title>
-<meta name="description" content="Stardust Net — decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust + iroh. Live demo of the web console and submodule distribution index.">
+<title>Stardust Net · 星尘之网 — Decentralized Encrypted P2P Workspace</title>
+<meta name="description" content="Stardust Net（星尘之网）是 Rust + iroh 打造的去中心化、端到端加密 P2P 工作台：高匿名聊天、文件传输、工作目录同步与版本历史、内网服务转发、手机/命令行远程桌面。核心 + 7 个按需子模块，支持自托管、Docker 与一键安装。">
+<meta name="keywords" content="Stardust Net,星尘之网,P2P,去中心化,端到端加密,匿名聊天,文件同步,远程桌面,内网穿透,远程协助,Rust,iroh,self-hosted,open source">
+<link rel="canonical" href="https://sdn.51pwn.com/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Stardust Net">
+<meta property="og:title" content="Stardust Net — Decentralized Encrypted P2P Workspace">
+<meta property="og:description" content="Anonymous chat, encrypted file transfer, folder sync with version history, LAN tunneling, and phone/CLI remote desktop — all in one Rust P2P workspace.">
+<meta property="og:url" content="https://sdn.51pwn.com/">
+<meta property="og:image" content="https://sdn.51pwn.com/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Stardust Net — Decentralized Encrypted P2P Workspace">
+<meta name="twitter:description" content="Rust + iroh P2P workspace: anonymous chat, encrypted file transfer, folder sync, LAN tunneling, and remote desktop. 7 on-demand submodules, self-hostable.">
+<meta name="twitter:image" content="https://sdn.51pwn.com/og.jpg">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Stardust Net","alternateName":"星尘之网","applicationCategory":"CommunicationApplication","operatingSystem":"macOS, Linux, Windows, Docker, Web, Android, iOS","description":"Decentralized, end-to-end encrypted P2P workspace in Rust: anonymous chat, file transfer, folder sync with version history, LAN service tunneling, and remote desktop.","url":"https://sdn.51pwn.com/","downloadUrl":"https://github.com/hktalent/stardust-net/releases/latest","codeRepository":"https://github.com/hktalent/stardust-net","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+</script>
 <style>
 :root{
   --bg:#0b0d17;--panel:#121627;--panel2:#171c31;--line:#232a45;--text:#e8ebf7;--muted:#8b93b0;
@@ -114,11 +131,12 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
   <section class="hero">
     <span class="kicker" data-i18n="kicker">Live demo · decentralized · no server</span>
     <h1><span data-i18n="heroA">Stardust Net</span> <span class="muted" style="-webkit-text-fill-color:var(--muted);color:var(--muted)" data-i18n="heroB">星尘之网</span></h1>
-    <p class="sub" data-i18n="heroSub">A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat &amp; file transfer, LAN service tunneling, folder sync with version history and duplicate cleanup, all as pluggable submodules.</p>
+    <p class="sub" data-i18n="heroSub">A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat &amp; file transfer, LAN service tunneling, folder sync with version history and duplicate cleanup, plus browser/CLI remote desktop — all as pluggable submodules.</p>
     <div class="cta">
       <a class="btn primary" id="consoleLink" href="/console?token=sd-demo-7f3a9c1e5b2d4a60" target="_blank" rel="noopener">▶ <span data-i18n="openConsole">Open the live console demo</span></a>
       <a class="btn" href="/m" data-i18n="mobileCta">📱 Remote-control your home computer from a phone</a>
       <a class="btn" href="#distribution" data-i18n="viewDist">Submodule distribution index</a>
+      <a class="btn" href="https://github.com/hktalent/stardust-net/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="download">⬇ Download releases</a>
       <a class="btn" href="https://github.com/hktalent/stardust-net" target="_blank" rel="noopener noreferrer" data-i18n="viewSource">Source code</a>
     </div>
     <div class="token-note"><span data-i18n="tokenNote">The console token is already in the link above (demo node only, isolated in Docker). Endpoint:</span> <code>https://sdn.51pwn.com/console?token=…</code></div>
@@ -152,12 +170,12 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
   </section>
 
   <section>
-    <h2><span class="dot"></span><span data-i18n="modTitle">Six submodules, one core — none loaded by default</span></h2>
+    <h2><span class="dot"></span><span data-i18n="modTitle">Seven submodules, one core — none loaded by default</span></h2>
     <p class="lead" data-i18n="modLead">The core owns networking, encryption, storage, policy and the plugin host. Submodules are cdylib libraries that cannot run on their own — they are downloaded/updated from sdn · GitHub · P2P peers when you click “Load”, and ship their own UI.</p>
     <div class="grid">
       <div class="card">
         <h3>💬 <span data-i18n="m1t">Anonymous Social</span></h3>
-        <p data-i18n="m1d">Random nickname and gender, public or anonymous channels, discovery rules, inline images/voice/video, drag-and-drop &amp; paste file sending, per-message auto-delete countdown, one-click clear. Channel self-destructs when every member is offline.</p>
+        <p data-i18n="m1d">Random nickname and gender, public or anonymous channels, inline images/voice/video and encrypted file sending. Enterprise channel controls: join approval, member roster and roles, read-only announcements, kick/ban, recall, export and audit logs — while the creator is online, the channel stays online.</p>
         <span class="tag">social</span>
       </div>
       <div class="card">
@@ -184,6 +202,11 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
         <h3>🎵 <span data-i18n="m6t">mplay Media Library</span></h3>
         <p data-i18n="m6d">Wrap mplay as an on-demand submodule: a self-hosted audio/video media library and player (lyrics &amp; subtitles, DLNA / OpenSubsonic, multi-user, P2P library sharing) embedded inside the Stardust Net console, with a configurable mplay endpoint (default http://127.0.0.1:8737).</p>
         <span class="tag">mplay</span>
+      </div>
+      <div class="card">
+        <h3>📱 <span data-i18n="m7t">Remote Assist</span></h3>
+        <p data-i18n="m7d">On-demand remote desktop: start from a chat contact or a pairing code. Control a home computer from a phone at https://sdn.51pwn.com/m, or use the native CLI viewer for full keyboard-shortcut fidelity. Self-hostable; no domain required for the public pairing demo.</p>
+        <span class="tag">assist</span>
       </div>
     </div>
   </section>
@@ -225,12 +248,13 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
     en: {
       brandSub:'Stardust Net', kicker:'Live demo · decentralized · no server', heroA:'Stardust Net', heroB:'星尘之网',
       mobileCta:'📱 Remote-control your home computer from a phone',
-      heroSub:'A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat & file transfer, LAN service tunneling, folder sync with version history and duplicate cleanup, all as pluggable submodules.',
-      openConsole:'Open the live console demo', viewDist:'Submodule distribution index', viewSource:'Source code',
+      heroSub:'A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat & file transfer, LAN service tunneling, folder sync with version history and duplicate cleanup, plus browser/CLI remote desktop, all as pluggable submodules.',
+      openConsole:'Open the live console demo', viewDist:'Submodule distribution index', viewSource:'Source code', download:'⬇ Download releases',
       tokenNote:'The console token is already in the link above (demo node only, isolated in Docker). Endpoint:',
-      modTitle:'Six submodules, one core — none loaded by default',
+      modTitle:'Seven submodules, one core — none loaded by default',
       modLead:'The core owns networking, encryption, storage, policy and the plugin host. Submodules are cdylib libraries that cannot run on their own and are NOT loaded at startup: when you click “Load”, the core fetches the latest build in parallel from the GitHub Release, sdn and P2P peers, verifies it against the GitHub Release checksums.json (BLAKE3 + SHA-256) and only then loads it. Each submodule ships its own UI.',
       m6t:'mplay Media Library', m6d:'Wrap mplay as an on-demand submodule: a self-hosted audio/video media library and player (lyrics & subtitles, DLNA / OpenSubsonic, multi-user, P2P library sharing) embedded inside the Stardust Net console, with a configurable mplay endpoint (default http://127.0.0.1:8737).',
+      m7t:'Remote Assist', m7d:'On-demand remote desktop: start from a chat contact or a pairing code. Control a home computer from a phone at https://sdn.51pwn.com/m, or use the native CLI viewer for full keyboard-shortcut fidelity. Self-hostable; no domain required for the public pairing demo.',
       m5t:'Remote Connect Manager', m5d:'Wrap remote-connect-manager as an on-demand submodule: SSH / VNC / RDP / Telnet connection cards, screenshot slideshow and Web Netcat embedded inside the Stardust Net console, with a configurable RCM endpoint.',
       instTitle:'Install Stardust Net in one command',
       instLead:'One-line remote installers for the host program. Every download is verified against the GitHub Release checksums.json (SHA-256 / BLAKE3) before installation; no root required. Submodules are not loaded by default — click “Load” in the console and each one is fetched on demand and verified.',
@@ -245,7 +269,7 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
       instDockerN:'Then open http://<server-lan-ip>:9787/?token=change-me-admin. Add users with: docker exec -it stardust-net stardust web-user add alice',
       instNote:'After install: stardust init --agree-covenant then stardust web (opens the local console at http://127.0.0.1:9787). Pin a version with STARDUST_VERSION=v0.1.0 before the command.',
       copyBtn:'Copy', copied:'Copied', copyFail:'Copy failed',
-      m1t:'Anonymous Social', m1d:'Random nickname and gender, public or anonymous channels, discovery rules, inline images/voice/video, drag-and-drop & paste file sending, per-message auto-delete countdown, one-click clear. Channel self-destructs when every member is offline.',
+      m1t:'Anonymous Social & Enterprise Channels', m1d:'Random nickname and gender, public or anonymous channels, inline images/voice/video and encrypted file sending. Enterprise channel controls: join approval, member roster and roles, read-only announcements, kick/ban, recall, export and audit logs — while the creator is online, the channel stays online.',
       m2t:'Local Service Tunnel', m2d:'Expose a LAN web, SSH, RDP or database service as a name.number (txxx://) address. Public or private broadcast; any peer can discover and open it, traffic is relayed end-to-end encrypted over P2P.',
       m3t:'Work Sync', m3d:'Folder sync between home and office machines with block-level delta transfer, per-file version history and one-click rollback, trusted-device allowlist, send-only / receive-only modes, .stardustignore rules, conflict copies, pause/resume and live stats.',
       m4t:'Duplicate Cleanup', m4d:'Dry-run by default. Identical files keep one real copy and the rest become hard links; zero-byte, temp/backup files and broken symlinks go to trash. Hashes only size-colliding groups; re-runs are idempotent.',
@@ -259,12 +283,13 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
     zh: {
       brandSub:'星尘之网', kicker:'在线演示 · 去中心化 · 无服务器', heroA:'星尘之网', heroB:'Stardust Net',
       mobileCta:'📱 手机远程控制家里电脑（无需域名）',
-      heroSub:'用 Rust + iroh（QUIC）打造的去中心化、高匿名、端到端加密 P2P 工作台。无需注册、没有中心服务器——高匿名聊天与文件传输、本地服务映射转发、带版本历史与回滚的工作目录同步、重复文件清理，全部以可插拔子程序提供。',
-      openConsole:'打开在线控制台 Demo', viewDist:'子程序分发索引', viewSource:'源代码',
+      heroSub:'用 Rust + iroh（QUIC）打造的去中心化、高匿名、端到端加密 P2P 工作台。无需注册、没有中心服务器——高匿名聊天与文件传输、本地服务映射转发、带版本历史与回滚的工作目录同步、重复文件清理，以及浏览器/命令行远程桌面，全部以可插拔子程序提供。',
+      openConsole:'打开在线控制台 Demo', viewDist:'子程序分发索引', viewSource:'源代码', download:'⬇ 下载发布版',
       tokenNote:'令牌已包含在上方链接中（仅演示节点，隔离运行于 Docker）。地址：',
-      modTitle:'一个主程序，六个子程序 —— 默认全部不加载',
+      modTitle:'一个主程序，七个子程序 —— 默认全部不加载',
       modLead:'主程序负责网络、加密、存储、策略与插件宿主；子程序是 cdylib 动态库，不能独立运行，启动时也<b>不会</b>默认加载——点击“加载”时才并发从 GitHub Release、sdn、P2P 节点获取最新版本，并以 GitHub Release 的 checksums.json（BLAKE3 + SHA-256）校验通过后才加载，且各自携带界面。',
       m6t:'mplay 媒体库', m6d:'把 mplay 封装为按需加载的子模块：自托管音视频媒体库与播放器（歌词字幕、DLNA / OpenSubsonic、多用户、P2P 曲库共享）内嵌到星尘之网控制台，mplay 地址可配置（默认 http://127.0.0.1:8737）。',
+      m7t:'远程协助', m7d:'按需远程桌面：从聊天头像或输入对码发起；手机打开 https://sdn.51pwn.com/m 即可控制家中电脑，或使用命令行原生查看器保留完整快捷键体验；支持自托管，公网对码演示无需自己的域名。',
       m5t:'远程连接管理（RCM）', m5d:'把 remote-connect-manager 封装为按需加载的子模块：SSH / VNC / RDP / Telnet 连接卡片、历史截图幻灯与 Web Netcat 内嵌到星尘之网控制台，RCM 地址可配置。',
       instTitle:'一键远程安装星尘之网主程序',
       instLead:'主程序的远程一键安装命令：下载后先按 GitHub Release 的 checksums.json（SHA-256 / BLAKE3）校验再安装，无需 root。所有子模块默认不加载——在控制台点击「加载」时才按需获取并验真。',
@@ -279,7 +304,7 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
       instDockerN:'启动后访问 http://<服务器局域网IP>:9787/?token=change-me-admin；加用户：docker exec -it stardust-net stardust web-user add alice',
       instNote:'安装完成后：stardust init --agree-covenant，再执行 stardust web（打开本地控制台 http://127.0.0.1:9787）。命令前加 STARDUST_VERSION=v0.1.0 可指定版本。',
       copyBtn:'复制', copied:'已复制', copyFail:'复制失败',
-      m1t:'高匿名社交', m1d:'随机昵称与性别、公开或匿名频道、发现规则、图片/语音/视频内联播放、拖放与粘贴发送文件、按条自动删除倒计时、一键清空；所有其他成员下线后频道自动销毁。',
+      m1t:'高匿名社交与企业频道', m1d:'随机昵称与性别、公开或匿名频道、图片/语音/视频内联播放与加密文件发送；企业频道支持加入审批、成员名册与角色、只读公告、踢人拉黑、撤回、导出与审计日志——创建者在线时频道始终在线。',
       m2t:'本地服务转发', m2d:'把内网 Web、SSH、远程桌面、数据库映射为 名称.数字（txxx://）地址，公开或私有广播；任意节点可发现并打开，流量经加密 P2P 端到端转发。',
       m3t:'工作成果同步', m3d:'家庭与公司电脑之间的工作目录同步：块级增量传输、文件版本历史与一键回滚、设备信任名单、只发不收/只收不发模式、.stardustignore 忽略规则、冲突副本、暂停恢复与实时统计。',
       m4t:'重复文件清理', m4d:'默认演练不改文件。相同内容保留一份真身，其余变硬链接；0 字节、临时/备份文件与失效符号链接进回收站；仅对大小重复组按需哈希；重复执行幂等。',
