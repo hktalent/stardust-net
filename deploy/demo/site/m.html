@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0b1020">
+<title>星尘远程 · 手机控制家里电脑</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#070b14;color:#e8edf7;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overscroll-behavior:none}
+#login{height:100%;display:flex;align-items:center;justify-content:center;padding:20px}
+.box{width:100%;max-width:390px;background:#111827;border:1px solid #263147;border-radius:16px;padding:22px}
+.box h1{font-size:20px;margin:0 0 6px}.box p{color:#93a1bd;font-size:13px;margin:0 0 14px}
+.box .tip{color:#7f8dab;font-size:12px;margin-top:12px;line-height:1.6}
+input{width:100%;padding:13px 14px;border-radius:10px;border:1px solid #334155;background:#0b1220;color:#fff;font-size:20px;letter-spacing:3px;text-align:center;outline:none}
+button{border:0;border-radius:10px;background:#4f7cff;color:#fff;font-size:15px;padding:12px 14px;font-weight:600}
+button:disabled{opacity:.5}
+#loginBtn{width:100%;margin-top:12px}
+#err{color:#ff8b8b;font-size:13px;margin-top:10px;min-height:18px;text-align:center}
+#app{display:none;height:100%;flex-direction:column;background:#000}
+#stage{position:relative;flex:1;min-height:0;display:flex;align-items:center;justify-content:center;overflow:hidden;touch-action:none}
+#screen,#video{display:block;max-width:100%;max-height:100%;width:auto;height:auto;user-select:none;-webkit-user-drag:none;background:#000}
+#video{display:none}
+#bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:6px;align-items:center;padding:8px 10px calc(8px + env(safe-area-inset-bottom));background:rgba(10,15,28,.92);backdrop-filter:blur(8px);border-top:1px solid #1e293b;z-index:6}
+#bar button{padding:10px 8px;font-size:13px;flex:1;background:#1e293b}
+#bar button.on{background:#4f7cff}
+#bar select{background:#1e293b;color:#e8edf7;border:1px solid #334155;border-radius:10px;padding:10px 6px;font-size:13px;flex:1.25}
+#status{position:fixed;top:0;left:0;right:0;padding:6px 12px;font-size:12px;color:#c7d3ea;background:linear-gradient(#000d,#0000);z-index:4;display:flex;justify-content:space-between;pointer-events:none;padding-top:calc(6px + env(safe-area-inset-top))}
+#dots{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#c7d3ea;pointer-events:none;background:rgba(0,0,0,.35)}
+.keypad{position:fixed;left:0;right:0;bottom:64px;display:none;gap:6px;padding:8px;background:rgba(10,15,28,.96);border-top:1px solid #1e293b;z-index:5}
+.keypad input{flex:1;font-size:15px;letter-spacing:0;text-align:left;padding:10px}
+.keypad button{flex:none;padding:10px 14px}
+</style></head><body>
+<div id="login"><div class="box">
+  <h1>星尘远程 · 控制家里电脑</h1>
+  <p>输入家里电脑上显示的随机编号，即可通过 Demo 配对并远程操作桌面（跨城可用，无需域名）。</p>
+  <input id="code" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="随机编号" maxlength="32">
+  <button id="loginBtn">连接家里电脑</button>
+  <div id="err"></div>
+  <div class="tip">家里电脑操作：控制台 →「远程协助」→「开启公网手机远程（无需域名）」，输入或复制显示的编号。编号只用于本次配对，请勿发给不信任的人；用完后在家里电脑点击关闭。</div>
+</div></div>
+<div id="app">
+  <div id="status"><span id="st">连接中…</span><span id="net"></span></div>
+  <div id="stage"><img id="screen" alt="远程桌面" draggable="false"><video id="video" autoplay muted playsinline></video><div id="dots">正在连接画面…</div></div>
+  <div class="keypad" id="keypad"><input id="txt" placeholder="输入要发送到电脑的文字" autocomplete="off"><button id="sendTxt">发送</button><button id="closeTxt">×</button></div>
+  <div id="bar">
+    <select id="q" title="画质"><option value="360,12,4">省流</option><option value="480,9,6" selected>均衡</option><option value="720,6,8">高清</option></select>
+    <button id="kb" title="键盘">⌨</button>
+    <button id="rc" title="右键">🖱</button>
+    <button id="full" title="全屏">⛶</button>
+    <button id="exit" title="断开">断</button>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const S={code:'',peer:'',token:'',active:false,pending:new Map(),seq:0,pc:null,rtcSid:null,rtcTimer:null,frameTimer:null};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function setSt(t){ $('st').textContent=t; }
+function showErr(t){ $('err').textContent=t||''; }
+function setDots(show,t){ const d=$('dots'); d.style.display=show?'flex':'none'; if(t) d.textContent=t; }
+async function relay(op,payload,timeout){
+  const ctl=new AbortController(); const tm=setTimeout(()=>ctl.abort(), timeout||15000);
+  try{
+    const r=await fetch('/api/remote/rpc',{method:'POST',headers:{'Content-Type':'application/json'},signal:ctl.signal,body:JSON.stringify(Object.assign({op},payload||{}))});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok||!j.ok) throw new Error(j.error||('HTTP '+r.status));
+    return j;
+  } finally { clearTimeout(tm); }
+}
+function sendEnvelope(msg){
+  return relay('send',{code:S.code,peer:S.peer,token:S.token,to:'host',msg},10000);
+}
+function newRid(){ return 'r'+(++S.seq)+'-'+Math.random().toString(36).slice(2,8); }
+function rpc(method,path,body,timeout){
+  return new Promise((resolve,reject)=>{
+    if(!S.active){ reject(new Error('未连接')); return; }
+    const rid=newRid();
+    const tm=setTimeout(()=>{ if(S.pending.delete(rid)) reject(new Error('电脑响应超时')); }, timeout||15000);
+    S.pending.set(rid,{resolve,reject,timer:tm});
+    sendEnvelope({rid,method,path,body}).catch(e=>{
+      const p=S.pending.get(rid); if(p){ S.pending.delete(rid); clearTimeout(p.timer); reject(e); }
+    });
+  });
+}
+function handleMessage(item){
+  const m=(item&&item.msg)||{};
+  if(!m.rid) return;
+  const p=S.pending.get(m.rid);
+  if(!p) return;
+  S.pending.delete(m.rid); clearTimeout(p.timer);
+  if(m.status>=200&&m.status<300) p.resolve(m.body||{});
+  else p.reject(new Error((m.body&&m.body.error)||('HTTP '+m.status)));
+}
+async function pollLoop(){
+  while(S.active){
+    try{
+      const j=await relay('poll',{code:S.code,peer:S.peer,token:S.token,wait:20},28000);
+      if(!S.active) break;
+      for(const it of j.messages||[]) handleMessage(it);
+      if(j.host_online===false){ setSt('家里电脑暂时离线，等待重新上线…'); await sleep(1000); }
+    }catch(e){
+      if(!S.active) break;
+      if(/认证|不存在|过期|已离开|离线/.test(e.message)){ setSt(e.message); await sleep(1500); continue; }
+      await sleep(700);
+    }
+  }
+}
+function qs(){ const [w,q,f]=$('q').value.split(',').map(Number); return {w,q,f}; }
+function norm(el,t){
+  const r=el.getBoundingClientRect();
+  return [Math.max(0,Math.min(1,(t.clientX-r.left)/r.width)), Math.max(0,Math.min(1,(t.clientY-r.top)/r.height))];
+}
+function sendInput(ev){
+  if(!S.active) return;
+  const rid=newRid();
+  sendEnvelope({rid,method:'POST',path:'/input',body:ev}).catch(()=>{});
+}
+function fitStage(){
+  const v=$('video'), im=$('screen'), st=$('stage');
+  const el=v.style.display!=='none'?v:im;
+  const iw=el===v?(v.videoWidth||1280):(im.naturalWidth||1280);
+  const ih=el===v?(v.videoHeight||720):(im.naturalHeight||720);
+  const aw=st.clientWidth, ah=st.clientHeight;
+  const s=Math.min(aw/iw,ah/ih);
+  el.style.width=Math.max(1,Math.floor(iw*s))+'px';
+  el.style.height=Math.max(1,Math.floor(ih*s))+'px';
+}
+function bindTouch(el){
+  let start=null,lastMove=0,moved=false,lastTap=0,lp=null;
+  el.addEventListener('touchstart',e=>{
+    e.preventDefault();
+    if(e.touches.length>=2){ if(start){ const [x,y]=norm(el,e.touches[0]); sendInput({type:'click',x,y,button:2,count:1}); start=null; moved=true; } return; }
+    const t=e.touches[0]; start={x:t.clientX,y:t.clientY}; moved=false;
+    lp=setTimeout(()=>{ if(!moved&&start){ const [x,y]=norm(el,t); sendInput({type:'click',x,y,button:2,count:1}); moved=true; } },600);
+  },{passive:false});
+  el.addEventListener('touchmove',e=>{
+    e.preventDefault(); if(!start||!e.touches[0]) return; const t=e.touches[0];
+    if(Math.hypot(t.clientX-start.x,t.clientY-start.y)>8){ moved=true; clearTimeout(lp); }
+    const now=Date.now(); if(moved&&now-lastMove>=60){ lastMove=now; const [x,y]=norm(el,t); sendInput({type:'move',x,y}); }
+  },{passive:false});
+  el.addEventListener('touchend',e=>{
+    e.preventDefault(); clearTimeout(lp); if(!start) return;
+    const t=e.changedTouches[0]; const [x,y]=norm(el,t);
+    const now=Date.now(), dbl=now-lastTap<280; lastTap=now;
+    sendInput({type:'click',x,y,button:rightMode?2:0,count:(moved||!dbl)?1:2});
+    start=null; moved=false;
+  },{passive:false});
+  el.addEventListener('contextmenu',e=>e.preventDefault());
+  el.addEventListener('click',e=>{ const [x,y]=norm(el,e); sendInput({type:'click',x,y,button:e.button||0,count:1}); });
+}
+let rightMode=false;
+function stopRTC(){
+  if(S.rtcTimer){ clearTimeout(S.rtcTimer); S.rtcTimer=null; }
+  if(S.pc){ try{ S.pc.close(); }catch(e){} S.pc=null; }
+  if(S.rtcSid){ rpc('POST','/rtc/close',{sid:S.rtcSid},2000).catch(()=>{}); S.rtcSid=null; }
+}
+function stopFrames(){ if(S.frameTimer){ clearInterval(S.frameTimer); S.frameTimer=null; } }
+function startFrames(note){
+  stopRTC(); stopFrames();
+  $('video').style.display='none'; $('screen').style.display='block';
+  setSt(note||'省流图片模式连接中…'); setDots(true,'正在获取画面…');
+  let busy=false;
+  const tick=async()=>{
+    if(!S.active||busy) return; busy=true;
+    try{
+      const r=await rpc('GET','/frame',null,8000);
+      if(r.ok&&r.jpeg){
+        $('screen').src='data:image/jpeg;base64,'+r.jpeg;
+        setDots(false); setSt('省流图片模式已连接（可操作桌面）'); fitStage();
+      }
+    }catch(e){}
+    busy=false;
+  };
+  tick();
+  S.frameTimer=setInterval(tick, 350);
+}
+function waitIce(pc,ms){
+  return new Promise(res=>{
+    if(pc.iceGatheringState==='complete'){ res(); return; }
+    let done=false;
+    const fin=()=>{ if(done) return; done=true; clearTimeout(tm); try{ pc.removeEventListener('icegatheringstatechange',on); }catch(e){} res(); };
+    const on=()=>{ if(pc.iceGatheringState==='complete') fin(); };
+    pc.addEventListener('icegatheringstatechange',on);
+    const tm=setTimeout(fin,ms);
+  });
+}
+async function startRTC(st){
+  stopFrames(); stopRTC();
+  $('screen').style.display='none'; $('video').style.display='block';
+  setSt('建立 P2P 连接中…'); setDots(true,'正在协商 H.264 画面…');
+  const pc=new RTCPeerConnection({iceServers:(st&&st.ice_servers)||[],bundlePolicy:'max-bundle'});
+  S.pc=pc;
+  let tr=null;
+  try{
+    tr=pc.addTransceiver('video',{direction:'recvonly'});
+    const caps=(RTCRtpReceiver.getCapabilities&&RTCRtpReceiver.getCapabilities('video'))?RTCRtpReceiver.getCapabilities('video').codecs:[];
+    const h264=caps.filter(c=>/H264/i.test(c.mimeType));
+    if(h264.length&&tr.setCodecPreferences) tr.setCodecPreferences(h264);
+  }catch(e){}
+  pc.ontrack=e=>{
+    $('video').srcObject=e.streams[0]||new MediaStream([e.track]);
+    $('video').play().catch(()=>{});
+    setDots(false); fitStage();
+  };
+  pc.onconnectionstatechange=()=>{
+    const cs=pc.connectionState;
+    if(cs==='connected'){ if(S.rtcTimer){ clearTimeout(S.rtcTimer); S.rtcTimer=null; } setDots(false); setSt('P2P 已连接（H.264）'); }
+    else if(cs==='failed'){ setSt('P2P 连接失败，切换省流图片模式…'); startFrames('省流图片模式（中继）'); }
+    else if(cs==='connecting'||cs==='new') setSt('P2P 连接中（'+cs+'）…');
+  };
+  const offer=await pc.createOffer(); await pc.setLocalDescription(offer);
+  await waitIce(pc, 3500);
+  const q=qs();
+  const ans=await rpc('POST','/rtc/offer',{sdp:pc.localDescription.sdp,type:pc.localDescription.type,codec:'h264',max_width:q.w,fps:q.f},15000);
+  if(!ans.ok) throw new Error(ans.error||'信令失败');
+  S.rtcSid=ans.sid;
+  await pc.setRemoteDescription({type:ans.type||'answer',sdp:ans.sdp});
+  setSt('信令完成，等待 P2P 连通…');
+  if(S.rtcTimer) clearTimeout(S.rtcTimer);
+  S.rtcTimer=setTimeout(()=>{ if(S.pc&&S.pc.connectionState!=='connected'){ startFrames('当前网络无法直连，已切换省流图片模式'); } },9000);
+}
+async function start(){
+  setDots(true,'正在连接家里电脑…');
+  let st=null;
+  try{ st=await rpc('GET','/rtc/status',null,10000); }catch(e){ setSt('连接电脑失败：'+e.message); setDots(false); }
+  try{
+    if(st&&st.webrtc){ await startRTC(st); return; }
+  }catch(e){
+    console.warn('WebRTC start failed', e);
+  }
+  startFrames(st?'家里电脑未启用 WebRTC，切换省流图片模式':'省流图片模式');
+}
+async function join(){
+  const code=$('code').value.trim();
+  showErr('');
+  if(!code){ showErr('请输入家里电脑上显示的随机编号'); return; }
+  $('loginBtn').disabled=true;
+  try{
+    const j=await relay('join',{code},10000);
+    S.code=j.code; S.peer=j.peer; S.token=j.peer_token; S.active=true;
+    $('login').style.display='none'; $('app').style.display='flex';
+    $('net').textContent='配对编号 '+code;
+    pollLoop();
+    start();
+  }catch(e){
+    showErr(e.message||'连接失败');
+  }finally{ $('loginBtn').disabled=false; }
+}
+$('loginBtn').onclick=join;
+$('code').addEventListener('keydown',e=>{ if(e.key==='Enter') join(); });
+bindTouch($('screen')); bindTouch($('video'));
+$('screen').addEventListener('load',fitStage);
+$('video').addEventListener('loadedmetadata',fitStage);
+window.addEventListener('resize',fitStage);
+$('q').onchange=()=>{ if(!S.active) return; setSt('画质切换中…'); stopFrames(); start().catch(()=>{}); };
+$('kb').onclick=()=>{ const k=$('keypad'); const show=k.style.display!=='flex'; k.style.display=show?'flex':'none'; $('kb').classList.toggle('on',show); if(show) $('txt').focus(); };
+$('closeTxt').onclick=()=>{ $('keypad').style.display='none'; $('kb').classList.remove('on'); };
+$('sendTxt').onclick=async()=>{ const v=$('txt').value; if(!v) return; try{ await rpc('POST','/input',{type:'type',text:v},5000); }catch(e){} $('txt').value=''; };
+$('txt').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); $('sendTxt').click(); } });
+$('rc').onclick=()=>{ rightMode=!rightMode; $('rc').classList.toggle('on',rightMode); };
+$('full').onclick=()=>{ const el=document.documentElement; if(!document.fullscreenElement){ el.requestFullscreen&&el.requestFullscreen().catch(()=>{}); } else { document.exitFullscreen&&document.exitFullscreen(); } };
+$('exit').onclick=async()=>{
+  S.active=false; stopFrames(); stopRTC();
+  try{ await relay('leave',{code:S.code,peer:S.peer,token:S.token},5000); }catch(e){}
+  location.reload();
+};
+(function(){ const p=new URLSearchParams(location.search).get('code'); if(p){ $('code').value=p.slice(0,32); } })();
+</script></body></html>

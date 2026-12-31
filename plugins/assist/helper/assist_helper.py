@@ -50,6 +50,9 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
+import urllib.error
+import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SYS = platform.system()
@@ -137,6 +140,9 @@ def cfg_update(**kw):
 # 手机远程访问（移动端配对码 + 会话 Cookie + 独立压缩码流）
 # ---------------------------------------------------------------------------
 MOBILE_CODE = ""
+# 公网配对中继模式：由本机助手主动连接 demo 的中继服务，手机无需能直连家里电脑。
+RELAY_INTERNAL_TOKEN = secrets.token_hex(24)
+LOCAL_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 AUTH_TOKENS = set()
 AUTH_FAILS = {}
 AUTH_LOCK = threading.Lock()
@@ -208,10 +214,13 @@ def note_auth_fail(ip):
 
 
 def auth_request_ok(handler, path, qs):
-    """配对码开启时校验：Cookie 会话 token 或一次性的 ?code=。"""
-    if not MOBILE_CODE:
-        return True
+    """配对码开启时校验：本机中继内部令牌 / Cookie 会话 token / 一次性的 ?code=。"""
     if path in ("/m", "/m/auth", "/health"):
+        return True
+    internal = handler.headers.get("X-Stardust-Internal", "") or ""
+    if internal and hmac.compare_digest(internal, RELAY_INTERNAL_TOKEN):
+        return True
+    if not MOBILE_CODE:
         return True
     if token_valid(cookie_token(handler)):
         return True
@@ -990,7 +999,7 @@ except Exception as _rtc_err:  # aiortc 是可选的：未安装时退化为仅�
 
 
 def ice_server_urls():
-    raw = os.environ.get("STARDUST_ASSIST_ICE_SERVERS", "stun:stun.l.google.com:19302")
+    raw = os.environ.get("STARDUST_ASSIST_ICE_SERVERS", "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302")
     return [u.strip() for u in raw.split(",") if u.strip()]
 
 
@@ -1600,6 +1609,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/health":
             self._json(200, {"ok": True, "platform": SYS, "capture": CAPTURE.mode})
+            return
+        if path == "/frame":
+            # 低带宽回退：取共享抓屏管线最新一帧 JPEG（供无 WebRTC/aiortc 环境的手机页轮询）
+            import base64
+            CAPTURE.start()
+            data, seq = CAPTURE.latest(after_seq=-1, timeout=2.0)
+            if not data:
+                self._json(503, {"ok": False, "error": "暂时没有画面"})
+                return
+            if len(data) > 180 * 1024:
+                ff = find_ffmpeg()
+                if ff:
+                    try:
+                        p = subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-i", "-",
+                                            "-vf", "scale='min(480,iw)':-2", "-c:v", "mjpeg", "-q:v", "12",
+                                            "-f", "image2pipe", "pipe:1"], input=data, stdout=subprocess.PIPE, timeout=4)
+                        if p.returncode == 0 and p.stdout:
+                            data = p.stdout
+                    except Exception:
+                        pass
+            if len(data) > 420 * 1024:
+                self._json(503, {"ok": False, "error": "画面过大，无法在低带宽模式传输"})
+                return
+            self._json(200, {"ok": True, "seq": seq, "jpeg": base64.b64encode(data).decode("ascii")})
             return
         if path == "/":
             self._send(200, "text/html; charset=utf-8", VIEWER_HTML.encode("utf-8"))
@@ -2233,6 +2266,172 @@ class TurnConn:
             return
 
 
+
+# ---------------------------------------------------------------------------
+# 公网配对中继客户端（demo 只转发小型信令/输入信封，桌面视频由 WebRTC P2P 承载）
+# ---------------------------------------------------------------------------
+RELAY_ALLOWED_PATHS = ("/rtc/status", "/rtc/offer", "/rtc/candidates", "/rtc/close", "/input", "/clipboard", "/config", "/health", "/frame")
+RELAY_MAX_REPLY_BYTES = 512 * 1024
+
+
+def _http_json(url, payload=None, timeout=15.0, headers=None):
+    hdrs = {"Accept": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if data is not None else "GET")
+    try:
+        with LOCAL_NO_PROXY.open(req, timeout=timeout) as r:
+            raw = r.read()
+            try:
+                return r.status, json.loads(raw.decode("utf-8"))
+            except Exception:
+                return r.status, {"raw": raw.decode("utf-8", "replace")[:512]}
+    except urllib.error.HTTPError as e:
+        raw = e.read() if hasattr(e, "read") else b""
+        try:
+            j = json.loads(raw.decode("utf-8"))
+        except Exception:
+            j = {"ok": False, "error": "HTTP %s" % e.code}
+        return e.code, j
+
+
+def _write_relay_status(path, obj):
+    if not path:
+        return
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _relay_proxy_one(base, code, host_token, local_base, item):
+    peer = str(item.get("from") or "")
+    msg = item.get("msg") if isinstance(item.get("msg"), dict) else {}
+    rid = str(msg.get("rid") or "")
+    method = str(msg.get("method") or "GET").upper()
+    path = str(msg.get("path") or "")
+    body = msg.get("body")
+    if not peer or not rid or method not in ("GET", "POST"):
+        return
+    clean = path.split("?", 1)[0]
+    if clean not in RELAY_ALLOWED_PATHS:
+        status, out = 403, {"ok": False, "error": "不允许的中继接口"}
+    elif not path.startswith("/"):
+        status, out = 400, {"ok": False, "error": "非法路径"}
+    else:
+        try:
+            raw_body = None
+            if method == "POST":
+                raw_body = json.dumps(body if body is not None else {}, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                local_base + path,
+                data=raw_body,
+                headers={"X-Stardust-Internal": RELAY_INTERNAL_TOKEN, "Content-Type": "application/json", "Accept": "application/json"},
+                method=method,
+            )
+            try:
+                with LOCAL_NO_PROXY.open(req, timeout=20) as r:
+                    raw = r.read(RELAY_MAX_REPLY_BYTES + 1)
+                    status = r.status
+                    if len(raw) > RELAY_MAX_REPLY_BYTES:
+                        out = {"ok": False, "error": "响应过大"}
+                    else:
+                        try:
+                            out = json.loads(raw.decode("utf-8"))
+                        except Exception:
+                            out = {"ok": True, "raw": raw.decode("utf-8", "replace")[:256]}
+            except urllib.error.HTTPError as e:
+                status = e.code
+                raw = e.read(8192) if hasattr(e, "read") else b""
+                try:
+                    out = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    out = {"ok": False, "error": "HTTP %s" % status}
+            except Exception as e:
+                status, out = 502, {"ok": False, "error": "本地桌面服务错误: %s" % str(e)[:160]}
+        except Exception as e:
+            status, out = 400, {"ok": False, "error": str(e)[:160]}
+    reply = {"rid": rid, "status": status, "body": out}
+    try:
+        _http_json(base + "/api/remote/rpc", {
+            "op": "send", "code": code, "peer": "host", "token": host_token,
+            "to": peer, "msg": reply,
+        }, timeout=10.0)
+    except Exception:
+        pass
+
+
+def relay_loop(port, code, relay_url, status_file):
+    base = relay_url.rstrip("/")
+    local_base = "http://127.0.0.1:%d" % port
+    sys.stderr.write("[assist relay] starting code=%s url=%s\n" % (code, base))
+    sys.stderr.flush()
+
+    def register():
+        last = "无法连接配对服务"
+        for i in range(6):
+            try:
+                st, j = _http_json(base + "/api/remote/rpc", {
+                    "op": "register", "code": code, "name": platform.node() or "home-pc",
+                }, timeout=10.0)
+                if st == 200 and j.get("ok") and j.get("host_token"):
+                    return j["host_token"], ""
+                last = str(j.get("error") or ("HTTP %s" % st))
+                if st in (400, 409):
+                    return "", last
+            except Exception as e:
+                last = str(e)[:160]
+            time.sleep(min(4.0, 1.0 + i * 0.6))
+        return "", last
+
+    host_token, err = register()
+    if not host_token:
+        sys.stderr.write("[assist relay] register failed: %s\n" % err)
+        sys.stderr.flush()
+        _write_relay_status(status_file, {"ok": False, "error": err})
+        return
+    _write_relay_status(status_file, {"ok": True, "code": code, "public_url": base + "/m"})
+    consecutive_errors = 0
+    while True:
+        try:
+            st, j = _http_json(base + "/api/remote/rpc", {
+                "op": "poll", "code": code, "peer": "host", "token": host_token, "wait": 20,
+            }, timeout=30.0)
+            if st in (403, 404):
+                # 中继重启或房间过期：重新注册同一编号
+                nt, ne = register()
+                if not nt:
+                    _write_relay_status(status_file, {"ok": False, "error": ne or "配对已失效"})
+                    time.sleep(3.0)
+                    continue
+                host_token = nt
+                _write_relay_status(status_file, {"ok": True, "code": code, "public_url": base + "/m"})
+                continue
+            if st != 200 or not j.get("ok"):
+                consecutive_errors += 1
+                time.sleep(min(3.0, 0.5 * consecutive_errors))
+                continue
+            consecutive_errors = 0
+            for item in j.get("messages") or []:
+                _relay_proxy_one(base, code, host_token, local_base, item)
+        except Exception:
+            time.sleep(1.5)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, required=True)
@@ -2241,6 +2440,9 @@ def main():
     ap.add_argument("--turn-user", default="", help="TURN 用户名（会话 sid）")
     ap.add_argument("--turn-pass", default="", help="TURN 密码（会话 token）")
     ap.add_argument("--mobile-code", default="", help="手机远程配对码（设置后所有接口需登录）")
+    ap.add_argument("--relay-url", default="", help="公网配对中继地址，例如 https://sdn.51pwn.com")
+    ap.add_argument("--relay-code", default="", help="在中继上登记的随机编号")
+    ap.add_argument("--relay-status-file", default="", help="中继注册结果状态文件（供子模块读取）")
     args = ap.parse_args()
     if args.mobile_code:
         set_mobile_code(args.mobile_code)
@@ -2253,6 +2455,8 @@ def main():
     CAPTURE.start()
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     srv.daemon_threads = True
+    if args.relay_url and args.relay_code:
+        threading.Thread(target=relay_loop, args=(args.port, args.relay_code, args.relay_url, args.relay_status_file), daemon=True).start()
     try:
         srv.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:

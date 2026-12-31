@@ -83,6 +83,9 @@ pub struct Session {
     /// 手机可打开的远程桌面地址（http://<局域网IP>:port/m）。
     #[serde(default)]
     pub mobile_url: String,
+    /// 公网配对入口（例如 https://sdn.51pwn.com/m），手机输入随机编号即可跨网配对。
+    #[serde(default)]
+    pub public_url: String,
 }
 
 /// 校验 host:port 形式的本机/内网目标（仅允许回环或私有地址由策略决定，这里做基本格式校验）。
@@ -107,11 +110,11 @@ pub fn valid_mobile_code(c: &str) -> bool {
     (6..=32).contains(&c.len()) && c.chars().all(|ch| ch.is_ascii_alphanumeric())
 }
 
-/// 生成 6 位数字配对码（使用宿主 CSPRNG 提供的随机十六进制）。
+/// 生成 8 位数字随机编号（使用宿主 CSPRNG 提供的随机十六进制）。
 pub fn gen_mobile_code(random_hex: &str) -> String {
     let b = random_hex.as_bytes();
-    let mut out = String::with_capacity(6);
-    for i in 0..6 {
+    let mut out = String::with_capacity(8);
+    for i in 0..8 {
         let v = b.get(i).copied().unwrap_or(b'0');
         out.push(char::from(b'0' + (v % 10)));
     }
@@ -220,7 +223,7 @@ impl AssistPlugin {
         cx.effect(eff_gossip_send(&self.topic, v));
     }
 
-    fn spawn_helper(&self, sid: &str, token: &str, mobile_code: Option<&str>) -> Result<(String, String, Child), String> {
+    fn spawn_helper(&self, sid: &str, token: &str, mobile_code: Option<&str>, relay_url: Option<&str>) -> Result<(String, String, Child), String> {
         let dir = std::path::PathBuf::from(self.host.storage_dir());
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建子模块数据目录失败: {e}"))?;
         let script = dir.join("assist_helper.py");
@@ -242,9 +245,19 @@ impl AssistPlugin {
             .arg(sid)
             .arg("--turn-pass")
             .arg(token);
+        let mut relay_status_path: Option<std::path::PathBuf> = None;
         if let Some(code) = mobile_code {
             // 手机模式：显式监听所有网卡，配对码开启后才允许访问画面/输入接口。
             cmd.arg("--bind").arg("0.0.0.0").arg("--mobile-code").arg(code);
+            if let Some(url) = relay_url {
+                // 公网配对：由本机助手主动连到 demo 中继登记随机编号，手机无需直连本机端口。
+                let sp = dir.join(format!("relay-{sid}.json"));
+                let _ = std::fs::remove_file(&sp);
+                cmd.arg("--relay-url").arg(url)
+                    .arg("--relay-code").arg(code)
+                    .arg("--relay-status-file").arg(&sp);
+                relay_status_path = Some(sp);
+            }
         }
         let mut child = cmd
             .stdin(Stdio::null())
@@ -252,8 +265,8 @@ impl AssistPlugin {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("启动本地远程桌面服务失败（{py}）: {e}"))?;
-        // 等待本地 HTTP 服务与内置 TURN 中继就绪（最多约 2.5 秒）
-        let deadline = Instant::now() + Duration::from_millis(2500);
+        // 等待本地 HTTP 服务与内置 TURN 中继就绪（最多 8 秒，兼容较慢的 Python 启动环境）
+        let deadline = Instant::now() + Duration::from_millis(8000);
         let mut ready_http = false;
         let mut ready_turn = false;
         while Instant::now() < deadline {
@@ -279,7 +292,38 @@ impl AssistPlugin {
         if !ready_http {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("本地远程桌面服务在 2.5 秒内未就绪".into());
+            return Err("本地远程桌面服务在 8 秒内未就绪".into());
+        }
+        if let Some(sp) = relay_status_path {
+            // 等待助手把随机编号登记到公网配对中继（demo）；失败则直接回滚，避免界面显示一个连不上的编号。
+            let deadline = Instant::now() + Duration::from_millis(10000);
+            let mut relay_state: Option<Value> = None;
+            while Instant::now() < deadline {
+                if let Ok(Some(st)) = child.try_wait() {
+                    return Err(format!("本地助手中继客户端提前退出（状态 {st}）"));
+                }
+                if let Ok(txt) = std::fs::read_to_string(&sp) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        relay_state = Some(v);
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            match relay_state {
+                Some(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {}
+                Some(v) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let msg = v.get("error").and_then(Value::as_str).unwrap_or("未知错误");
+                    return Err(format!("公网配对注册失败：{msg}"));
+                }
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("公网配对服务注册超时，请检查网络后重试".into());
+                }
+            }
         }
         self.host.log("info", &format!("[assist] 本地远程桌面服务已启动 sid={sid} -> 127.0.0.1:{port}，TURN 中继 127.0.0.1:{turn_port}（就绪={ready_turn}）"));
         Ok((format!("127.0.0.1:{port}"), if ready_turn { format!("127.0.0.1:{turn_port}") } else { String::new() }, child))
@@ -316,7 +360,7 @@ impl AssistPlugin {
             }
             (t, String::new(), None)
         } else {
-            let (target, turn, child) = self.spawn_helper(&sid, &token, None)?;
+            let (target, turn, child) = self.spawn_helper(&sid, &token, None, None)?;
             (target, turn, Some(child))
         };
         let sess = Session {
@@ -338,6 +382,7 @@ impl AssistPlugin {
             kind: String::new(),
             mobile_code: String::new(),
             mobile_url: String::new(),
+            public_url: String::new(),
         };
         if let Some(c) = child {
             self.children.insert(sid.clone(), c);
@@ -353,11 +398,26 @@ impl AssistPlugin {
 
     /// 开启“手机远程访问”：生成/设置配对码，启动仅本机/局域网可访问的移动端远程桌面网关。
     fn cmd_mobile(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
-        let (pos, flags) = parse_args(args, &["code"]);
+        let (pos, flags) = parse_args(args, &["code", "public"]);
+        let relay_url: Option<String> = match flags.get("public").map(|s| s.trim()) {
+            None => None,
+            Some("") | Some("1") => Some("https://sdn.51pwn.com".to_string()),
+            Some(u) => {
+                if u.len() > 200 || u.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || !(u.starts_with("https://") || u.starts_with("http://"))
+                {
+                    return Err("--public 需为 http:// 或 https:// 开头的配对服务地址，例如 https://sdn.51pwn.com".into());
+                }
+                Some(u.trim_end_matches('/').to_string())
+            }
+        };
         let code = if let Some(c) = flags.get("code").or_else(|| pos.first()) {
             let c = c.trim().to_string();
             if !valid_mobile_code(&c) {
                 return Err("配对码需为 6~32 位字母或数字".into());
+            }
+            if relay_url.is_some() && c.len() < 8 {
+                return Err("公网随机编号至少 8 位，避免被枚举；留空会自动生成 8 位随机编号".into());
             }
             c
         } else {
@@ -372,9 +432,10 @@ impl AssistPlugin {
         }
         let sid = format!("mb-{}", self.host.random_hex(6));
         let token = self.host.random_hex(16);
-        let (target, turn_service, child) = self.spawn_helper(&sid, &token, Some(&code))?;
+        let (target, turn_service, child) = self.spawn_helper(&sid, &token, Some(&code), relay_url.as_deref())?;
         let port = target.rsplit(':').next().unwrap_or("0").to_string();
         let mobile_url = format!("http://{}:{}/m", local_ipv4(), port);
+        let public_url = relay_url.as_ref().map(|u| format!("{u}/m")).unwrap_or_default();
         let me = self.node_id();
         let sess = Session {
             sid: sid.clone(),
@@ -395,13 +456,18 @@ impl AssistPlugin {
             kind: "mobile".into(),
             mobile_code: code,
             mobile_url,
+            public_url,
         };
         self.children.insert(sid.clone(), child);
         self.sessions.insert(sid.clone(), sess.clone());
         self.save();
         cx.effect(eff_notify("assist/sessions", json!({"action": "mobile_started", "sid": sid, "mobile_url": sess.mobile_url})));
         let mut out = self.session_view(&sess);
-        out["message"] = json!("手机远程已开启：同一 Wi-Fi 下用手机打开下方地址并输入配对码；跨网请在路由器/内网穿透中把该端口映射到本机");
+        out["message"] = if sess.public_url.is_empty() {
+            json!("手机远程已开启：同一 Wi-Fi 下用手机打开下方地址并输入配对码；跨网可改用「开启公网手机远程（无需域名）」")
+        } else {
+            json!(format!("公网手机远程已开启：手机跨网打开 {} 输入随机编号 {} 即可配对；同一 Wi-Fi 也可打开下方局域网地址", sess.public_url, sess.mobile_code))
+        };
         Ok(out)
     }
 
@@ -507,6 +573,7 @@ impl AssistPlugin {
         if s.kind == "mobile" {
             v["mobile_url"] = json!(s.mobile_url);
             v["mobile_code"] = json!(s.mobile_code);
+            v["public_url"] = json!(s.public_url);
         }
         if s.role == "viewer" {
             v["remote"] = json!(s.peer);
@@ -560,6 +627,7 @@ impl AssistPlugin {
                     kind: String::new(),
                     mobile_code: String::new(),
                     mobile_url: String::new(),
+                    public_url: String::new(),
                 };
                 self.sessions.insert(sid.clone(), sess.clone());
                 self.save();
@@ -827,7 +895,7 @@ mod tests {
         assert!(!valid_mobile_code("abc def"));
         assert!(!valid_mobile_code("中文123456"));
         let c = gen_mobile_code("0123456789abcdef");
-        assert_eq!(c.len(), 6);
+        assert_eq!(c.len(), 8);
         assert!(c.chars().all(|x| x.is_ascii_digit()));
         assert!(valid_mobile_code(&c));
     }

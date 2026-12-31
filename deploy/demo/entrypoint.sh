@@ -38,6 +38,11 @@ case "${STARDUST_WEB_ALLOW_LAN:-0}" in
   1|true|yes|TRUE|YES) EXTRA="--lan" ;;
 esac
 
+# 公网手机远程配对中继（仅内存、只读根文件系统可运行；听 127.0.0.1，由共享网络命名空间的 nginx 转发 /api/remote/）
+if [ "${STARDUST_REMOTE_RELAY:-1}" = "1" ] && [ -f /opt/stardust/relay.py ]; then
+  (python3 -B /opt/stardust/relay.py --listen 127.0.0.1:${STARDUST_RELAY_PORT:-9786} &) || true
+fi
+
 echo "[stardust] starting web console on ${LISTEN} (lan=${STARDUST_WEB_ALLOW_LAN:-0})"
 # shellcheck disable=SC2086
 exec "$BIN" --data-dir "$DATA" web --listen "$LISTEN" --no-open --token "$TOKEN" --plugin-dir "$PLUGDIR" $EXTRA

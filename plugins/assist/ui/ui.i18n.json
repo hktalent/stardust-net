@@ -46,16 +46,19 @@
   "assist.incomingToast": "{who} 发来远程协助邀请，点击接受即可查看对方桌面",
   "assist.mobileTitle": "手机远程控制这台电脑",
   "assist.mobileSub": "提前设好配对码，手机浏览器打开即可看桌面并操作（移动端极致压缩画面）",
-  "assist.mobileCodePh": "配对码（6~32 位字母数字，留空自动生成）",
+  "assist.mobileCodePh": "随机编号/配对码（6~32 位字母数字，留空自动生成）",
   "assist.mobileStart": "开启手机远程",
-  "assist.mobileHint": "开启后本机生成手机访问地址与配对码：手机输入配对码登录，之后触摸即可操作桌面（单击、拖动、双击、长按右键、键盘输入），并可切换省流/均衡/高清三档画质。同一 Wi-Fi 直接打开；跨网需在路由器端口映射或把该本地端口接入内网穿透。请勿把配对码发给不信任的人。",
+  "assist.mobileHint": "开启后本机生成手机访问地址与配对码：手机输入配对码登录，之后触摸即可操作桌面（单击、拖动、双击、长按右键、键盘输入），并可切换省流/均衡/高清三档画质。同一 Wi-Fi 直接打开；跨网可用「开启公网手机远程」由 Demo 用随机编号协助完成 P2P 配对，无需域名。请勿把配对码发给不信任的人。",
   "assist.mobileUrl": "手机访问地址",
   "assist.mobileCode": "配对码",
   "assist.mobileStop": "关闭手机远程",
   "assist.mobileOpenHint": "在手机浏览器打开上面的地址，输入配对码即可登录控制。",
   "assist.mobileStarted": "手机远程已开启",
   "assist.copy": "复制",
-  "assist.copied": "已复制"
+  "assist.copied": "已复制",
+  "assist.mobilePublicStart": "开启公网手机远程",
+  "assist.mobilePublicUrl": "公网配对入口",
+  "assist.mobilePublicStarted": "公网手机远程已开启：手机打开 Demo 输入随机编号即可配对"
  },
  "en": {
   "assist.start": "Start remote assistance",
@@ -104,15 +107,18 @@
   "assist.incomingToast": "{who} sent a remote assistance invite — accept to view their desktop",
   "assist.mobileTitle": "Control this computer from your phone",
   "assist.mobileSub": "Set a pairing code in advance; open the address on your phone to view and control the desktop with extreme mobile compression",
-  "assist.mobileCodePh": "Pairing code (6–32 letters/digits, blank = auto)",
+  "assist.mobileCodePh": "Random code / pairing code (6–32 letters/digits, blank = auto)",
   "assist.mobileStart": "Enable mobile access",
-  "assist.mobileHint": "Enabling creates a phone URL and pairing code. Enter the code on your phone, then operate the desktop by touch (tap, drag, double-tap, long-press right click, keyboard input) with three quality presets. Works directly on the same Wi-Fi; across networks map this port on your router or expose it through a tunnel. Never share the code with untrusted people.",
+  "assist.mobileHint": "Enabling creates a phone URL and pairing code. Enter the code on your phone, then operate the desktop by touch (tap, drag, double-tap, long-press right click, keyboard input) with three quality presets. Works directly on the same Wi-Fi; across networks use “Enable public mobile access” so the demo pairs you with a random code — no domain required. Never share the code with untrusted people.",
   "assist.mobileUrl": "Phone URL",
   "assist.mobileCode": "Pairing code",
   "assist.mobileStop": "Stop mobile access",
   "assist.mobileOpenHint": "Open the URL in your phone browser and enter the pairing code to sign in.",
   "assist.mobileStarted": "Mobile access enabled",
   "assist.copy": "Copy",
-  "assist.copied": "Copied"
+  "assist.copied": "Copied",
+  "assist.mobilePublicStart": "Enable public mobile access",
+  "assist.mobilePublicUrl": "Public pairing page",
+  "assist.mobilePublicStarted": "Public mobile access enabled: open the demo on your phone and enter the random code to pair"
  }
 }

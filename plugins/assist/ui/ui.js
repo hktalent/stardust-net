@@ -21,20 +21,22 @@ function renderAssistMobile(list){
   const m = (list || []).find(s => s.kind === 'mobile' && (s.status === 'active' || s.status === 'pending'));
   if(!m){ box.innerHTML = ''; return; }
   box.innerHTML = `<div class="as-mobile-info">
+    ${m.public_url ? `<div><b>${esc(t('assist.mobilePublicUrl'))}：</b><span class="as-url">${esc(m.public_url)}</span> <button class="sm ghost" onclick="copyText('${q(m.public_url||'')}', '${q(t('assist.copied'))}')">${esc(t('assist.copy'))}</button></div>` : ''}
     <div><b>${esc(t('assist.mobileUrl'))}：</b><span class="as-url">${esc(m.mobile_url||'')}</span> <button class="sm ghost" onclick="copyText('${q(m.mobile_url||'')}', '${q(t('assist.copied'))}')">${esc(t('assist.copy'))}</button></div>
     <div><b>${esc(t('assist.mobileCode'))}：</b><span class="as-code">${esc(m.mobile_code||'')}</span> <button class="sm ghost" onclick="copyText('${q(m.mobile_code||'')}', '${q(t('assist.copied'))}')">${esc(t('assist.copy'))}</button>
       <button class="sm danger" style="margin-left:6px" onclick="assistEnd(decodeURIComponent('${q(m.sid)}'))">${esc(t('assist.mobileStop'))}</button></div>
     <div class="hint">${esc(t('assist.mobileOpenHint'))}</div>
   </div>`;
 }
-window.assistMobileStart = async () => {
+window.assistMobileStart = async (publicMode) => {
   const el = $('as-mobile-code');
   const code = el ? el.value.trim() : '';
   try{
     const args = ['mobile']; if(code) args.push('--code', code);
+    if(publicMode) args.push('--public', 'https://sdn.51pwn.com');
     const r = await call('assist', ...args);
     if(el) el.value = '';
-    toast(t('assist.mobileStarted'), 'ok');
+    toast(publicMode ? t('assist.mobilePublicStarted') : t('assist.mobileStarted'), 'ok');
     await refreshAssist();
     return r;
   }catch(e){ toast(e.message, 'err'); }

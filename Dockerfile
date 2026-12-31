@@ -72,6 +72,7 @@ COPY --from=builder /out/libstardust_plugin_dedup.so /opt/stardust/plugins/
 COPY --from=builder /out/libstardust_plugin_rcm.so /opt/stardust/plugins/
 COPY --from=builder /out/libstardust_plugin_mplay.so /opt/stardust/plugins/
 COPY --from=builder /out/libstardust_plugin_assist.so /opt/stardust/plugins/
+COPY deploy/demo/relay.py /opt/stardust/relay.py
 COPY deploy/demo/entrypoint.sh /usr/local/bin/stardust-entrypoint
 RUN chmod 0755 /usr/local/bin/stardust-entrypoint \
  && ln -sf /opt/stardust/stardust /usr/local/bin/stardust

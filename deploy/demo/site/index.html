@@ -117,6 +117,7 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
     <p class="sub" data-i18n="heroSub">A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat &amp; file transfer, LAN service tunneling, folder sync with version history and duplicate cleanup, all as pluggable submodules.</p>
     <div class="cta">
       <a class="btn primary" id="consoleLink" href="/console?token=sd-demo-7f3a9c1e5b2d4a60" target="_blank" rel="noopener">▶ <span data-i18n="openConsole">Open the live console demo</span></a>
+      <a class="btn" href="/m" data-i18n="mobileCta">📱 Remote-control your home computer from a phone</a>
       <a class="btn" href="#distribution" data-i18n="viewDist">Submodule distribution index</a>
       <a class="btn" href="https://github.com/hktalent/stardust-net" target="_blank" rel="noopener noreferrer" data-i18n="viewSource">Source code</a>
     </div>
@@ -223,6 +224,7 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
   var I18N = {
     en: {
       brandSub:'Stardust Net', kicker:'Live demo · decentralized · no server', heroA:'Stardust Net', heroB:'星尘之网',
+      mobileCta:'📱 Remote-control your home computer from a phone',
       heroSub:'A decentralized, anonymous, end-to-end encrypted P2P workspace built with Rust and iroh (QUIC). No registration, no central server — anonymous chat & file transfer, LAN service tunneling, folder sync with version history and duplicate cleanup, all as pluggable submodules.',
       openConsole:'Open the live console demo', viewDist:'Submodule distribution index', viewSource:'Source code',
       tokenNote:'The console token is already in the link above (demo node only, isolated in Docker). Endpoint:',
@@ -256,6 +258,7 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
     },
     zh: {
       brandSub:'星尘之网', kicker:'在线演示 · 去中心化 · 无服务器', heroA:'星尘之网', heroB:'Stardust Net',
+      mobileCta:'📱 手机远程控制家里电脑（无需域名）',
       heroSub:'用 Rust + iroh（QUIC）打造的去中心化、高匿名、端到端加密 P2P 工作台。无需注册、没有中心服务器——高匿名聊天与文件传输、本地服务映射转发、带版本历史与回滚的工作目录同步、重复文件清理，全部以可插拔子程序提供。',
       openConsole:'打开在线控制台 Demo', viewDist:'子程序分发索引', viewSource:'源代码',
       tokenNote:'令牌已包含在上方链接中（仅演示节点，隔离运行于 Docker）。地址：',

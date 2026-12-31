@@ -4,8 +4,9 @@
     <div class="row" style="margin-bottom:8px">
       <input type="text" id="as-mobile-code" maxlength="32" data-i-ph="assist.mobileCodePh" placeholder="配对码（6~32 位字母数字，留空自动生成）" style="flex:1">
       <button class="primary" onclick="assistMobileStart()" data-i="assist.mobileStart">开启手机远程</button>
+      <button class="primary" onclick="assistMobileStart(true)" data-i="assist.mobilePublicStart">开启公网手机远程</button>
     </div>
-    <div class="hint" data-i="assist.mobileHint">开启后本机生成手机访问地址与配对码：手机输入配对码登录，之后触摸即可操作桌面（单击、拖动、双击、长按右键、键盘输入），并可切换省流/均衡/高清三档画质。同一 Wi-Fi 直接打开；跨网需在路由器端口映射或把该本地端口接入内网穿透。请勿把配对码发给不信任的人。</div>
+    <div class="hint" data-i="assist.mobileHint">开启后本机生成手机访问地址与配对码：手机输入配对码登录，之后触摸即可操作桌面（单击、拖动、双击、长按右键、键盘输入），并可切换省流/均衡/高清三档画质。同一 Wi-Fi 直接打开；跨网可用「开启公网手机远程」由 Demo 用随机编号协助完成 P2P 配对，无需域名。请勿把配对码发给不信任的人。</div>
     <div id="as-mobile-box"></div>
   </div>
   <div class="grid g2" style="margin-bottom:16px">
