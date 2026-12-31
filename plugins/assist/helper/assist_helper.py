@@ -609,23 +609,98 @@ def inject_move(x, y):
         run(["powershell", "-NoProfile", "-Command", ps], timeout=2)
 
 
-def inject_key(key):
-    key = (key or "").lower()
-    if SYS == "Darwin":
-        code = {"enter": 36, "esc": 53, "tab": 48, "delete": 51, "space": 49}.get(key)
-        if code is not None:
-            run(["osascript", "-e", f'tell application "System Events" to key code {code}'], timeout=3)
-        else:
-            run(["osascript", "-e", f'tell application "System Events" to keystroke "{key}"'], timeout=3)
-    elif SYS == "Linux" and shutil.which("xdotool"):
-        k = {"enter": "Return", "esc": "Escape", "tab": "Tab", "delete": "BackSpace", "space": "space"}.get(key, key)
-        run(["xdotool", "key", k], timeout=2)
-    elif SYS == "Windows":
-        ps = "Add-Type -AssemblyName System.Windows.Forms;[System.Windows.Forms.SendKeys]::SendWait('%s')" % (
-            "{ENTER}" if key == "enter" else ("{ESC}" if key == "esc" else key)
-        )
-        run(["powershell", "-NoProfile", "-Command", ps], timeout=3)
+_KEY_ALIASES = {
+    "return": "enter", "escape": "esc", "backspace": "delete", "del": "forwarddelete",
+    "spacebar": "space", "arrowup": "up", "arrowdown": "down", "arrowleft": "left",
+    "arrowright": "right", "pgup": "pageup", "pgdn": "pagedown", "ins": "insert",
+}
 
+
+def _parse_chord(spec):
+    """把 'ctrl+shift+tab' / 'cmd+space' / 'enter' 解析为 (修饰键列表, 主键)。"""
+    raw = str(spec or "").strip()
+    if not raw:
+        return [], ""
+    mods, key = [], ""
+    for part in (p.strip().lower() for p in raw.split("+") if p.strip()):
+        if part in ("cmd", "command", "meta", "super", "win", "windows"):
+            if "cmd" not in mods:
+                mods.append("cmd")
+        elif part in ("ctrl", "control"):
+            if "ctrl" not in mods:
+                mods.append("ctrl")
+        elif part in ("alt", "option", "opt"):
+            if "alt" not in mods:
+                mods.append("alt")
+        elif part == "shift":
+            if "shift" not in mods:
+                mods.append("shift")
+        else:
+            key = _KEY_ALIASES.get(part, part)
+    return mods, key
+
+
+def inject_key(key):
+    """注入单个按键或组合键。返回 (ok, err)。"""
+    mods, k = _parse_chord(key)
+    if not k:
+        return False, "空按键"
+    if SYS == "Darwin":
+        codes = {
+            "enter": 36, "esc": 53, "tab": 48, "delete": 51, "forwarddelete": 117,
+            "space": 49, "up": 126, "down": 125, "left": 123, "right": 124,
+            "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+            "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+            "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+        }
+        using = ""
+        if mods:
+            names = {"cmd": "command", "ctrl": "control", "alt": "option", "shift": "shift"}
+            using = " using {" + ", ".join(names[m] + " down" for m in mods if m in names) + "}"
+        if k in codes:
+            script = f'tell application "System Events" to key code {codes[k]}{using}'
+        elif len(k) == 1:
+            safe = k.replace("\\", "\\\\").replace('"', '\\"')
+            script = f'tell application "System Events" to keystroke "{safe}"{using}'
+        else:
+            return False, f"不支持的按键: {k}"
+        rc, _ = run(["osascript", "-e", script], timeout=3)
+        return rc == 0, ("" if rc == 0 else "按键注入失败（需要辅助功能权限）")
+    if SYS == "Linux" and shutil.which("xdotool"):
+        xmap = {
+            "enter": "Return", "esc": "Escape", "tab": "Tab", "delete": "BackSpace",
+            "forwarddelete": "Delete", "space": "space", "up": "Up", "down": "Down",
+            "left": "Left", "right": "Right", "home": "Home", "end": "End",
+            "pageup": "Prior", "pagedown": "Next",
+        }
+        keypart = xmap.get(k, k.upper() if k.startswith("f") and k[1:].isdigit() else k)
+        xmods = {"cmd": "super", "ctrl": "ctrl", "alt": "alt", "shift": "shift"}
+        combo = "+".join([xmods[m] for m in mods if m in xmods] + [keypart])
+        rc, _ = run(["xdotool", "key", combo], timeout=2)
+        return rc == 0, ("" if rc == 0 else "xdotool 按键注入失败")
+    if SYS == "Windows":
+        if "cmd" in mods:
+            return False, "Windows 不支持 Cmd/Win 组合键，请改用 Ctrl"
+        prefix = ("^" if "ctrl" in mods else "") + ("%" if "alt" in mods else "") + ("+" if "shift" in mods else "")
+        wmap = {
+            "enter": "{ENTER}", "esc": "{ESC}", "tab": "{TAB}", "delete": "{BACKSPACE}",
+            "forwarddelete": "{DELETE}", "space": " ", "up": "{UP}", "down": "{DOWN}",
+            "left": "{LEFT}", "right": "{RIGHT}", "home": "{HOME}", "end": "{END}",
+            "pageup": "{PGUP}", "pagedown": "{PGDN}",
+        }
+        if k in wmap:
+            body = wmap[k]
+        elif len(k) == 1:
+            body = ("{" + k + "}") if k in "+^%~(){}" else k
+        elif k.startswith("f") and k[1:].isdigit():
+            body = "{" + k.upper() + "}"
+        else:
+            return False, f"不支持的按键: {k}"
+        send = (prefix + body).replace("'", "''")
+        ps = "Add-Type -AssemblyName System.Windows.Forms;[System.Windows.Forms.SendKeys]::SendWait('%s')" % send
+        rc, _ = run(["powershell", "-NoProfile", "-Command", ps], timeout=3)
+        return rc == 0, ("" if rc == 0 else "PowerShell 按键注入失败")
+    return False, "不支持的平台"
 
 def inject_text(text):
     text = str(text or "")[:2000]
@@ -1180,7 +1255,9 @@ VIEWER_HTML = r"""<!doctype html>
 body{margin:0;background:#0b0f1a;color:#e8ebf5;font:13px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;height:100vh;display:flex;flex-direction:column}
 header{display:flex;align-items:center;gap:10px;padding:8px 12px;background:#121829;border-bottom:1px solid #26304a;flex:none;flex-wrap:wrap}
 header b{font-size:14px}.dot{width:8px;height:8px;border-radius:50%;background:#f5b942}.dot.ok{background:#3ddc97}
-#stage{flex:1;min-height:0;display:grid;place-items:center;background:#05070d;overflow:hidden;position:relative}
+#stage{flex:1;min-height:0;display:grid;place-items:center;background:#05070d;overflow:hidden;position:relative;outline:none}
+#stage:focus{box-shadow:inset 0 0 0 2px #4a3fd6}
+#capBtn.on{background:#2b8a5b!important;border-color:#3ddc97!important}
 #screen{max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;user-select:none;-webkit-user-drag:none}
 #msg{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:#8b96b0;font-size:14px}
 #kb{padding:8px 12px;display:flex;gap:8px;align-items:center;background:#121829;border-top:1px solid #26304a;flex:none;flex-wrap:wrap}
@@ -1196,11 +1273,15 @@ header b{font-size:14px}.dot{width:8px;height:8px;border-radius:50%;background:#
 a{color:#8ea8ff}
 .hint{color:#8b96b0;font-size:12px}
 </style></head><body>
-<header><b>星尘之网 · 远程协助</b><span class="dot" id="dot"></span><span class="hint" id="state">正在连接画面…</span><span style="margin-left:auto" class="hint">左键点击 / 双击 / 右键；下方输入框发送键盘文字</span></header>
-<div id="stage"><img id="screen" alt="" draggable="false"><video id="screen-v" autoplay muted playsinline style="display:none;max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;user-select:none"></video><div id="msg">等待对方画面…</div></div>
+<header><b>星尘之网 · 远程协助</b><span class="dot" id="dot"></span><span class="hint" id="state">正在连接画面…</span><span style="margin-left:auto" class="hint">左键点击 / 双击 / 右键；键盘快捷键请用下方「键盘捕获」或「组合键发送」</span></header>
+<div id="stage" tabindex="0"><img id="screen" alt="" draggable="false"><video id="screen-v" autoplay muted playsinline style="display:none;max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;user-select:none"></video><div id="msg">等待对方画面…</div></div>
 <div id="kb"><span class="hint">画面：</span><button onclick="setMode('mjpeg')">MJPEG（兼容）</button><button onclick="setMode('h264')">H.264（低带宽）</button><button onclick="setMode('mse')">H.264·MSE</button><button onclick="setMode('rtc')">WebRTC·H.264（低延迟）</button><span class="hint" id="codec">MJPEG</span>
 <span class="hint" style="margin-left:8px">画质：</span><select id="res"><option value="0">原始分辨率</option><option value="1920">1080p</option><option value="1280" selected>720p</option><option value="960">540p</option></select><span class="hint">帧率：</span><select id="fps"><option value="4">4</option><option value="8" selected>8</option><option value="15">15</option></select><button class="ghost" onclick="applyCfg()">应用</button></div>
-<div id="kb"><span class="hint">键盘输入：</span><input id="text" placeholder="输入文字后回车发送到对方系统"><button onclick="sendText()">发送</button><button class="ghost" onclick="sendSpecial('enter')">回车</button><button class="ghost" onclick="sendSpecial('esc')">Esc</button></div>
+<div id="kb"><span class="hint">键盘输入：</span><input id="text" placeholder="输入文字后回车发送到对方系统（中文/批量文字用这里）"><button onclick="sendText()">发送</button><button class="ghost" onclick="sendSpecial('enter')">回车</button><button class="ghost" onclick="sendSpecial('esc')">Esc</button></div>
+<div id="kb" style="border-top:none"><button id="capBtn" class="ghost" onclick="toggleCapture()">键盘捕获：关</button><span class="hint">开启后点击画面区再按快捷键，会直接发到对方电脑（浏览器/系统保留的组合键请用右侧发送）</span></div>
+<div id="kb" style="border-top:none"><span class="hint">组合键发送（可绕过浏览器快捷键冲突）：</span>
+<button class="ghost" onclick="sendCombo('ctrl+c')">Ctrl+C</button><button class="ghost" onclick="sendCombo('ctrl+v')">Ctrl+V</button><button class="ghost" onclick="sendCombo('ctrl+x')">Ctrl+X</button><button class="ghost" onclick="sendCombo('ctrl+z')">Ctrl+Z</button><button class="ghost" onclick="sendCombo('ctrl+a')">Ctrl+A</button><button class="ghost" onclick="sendCombo('ctrl+s')">Ctrl+S</button><button class="ghost" onclick="sendCombo('alt+tab')">Alt+Tab</button><button class="ghost" onclick="sendCombo('cmd+tab')">Cmd/Win+Tab</button>
+<input id="combo" placeholder="自定义：如 ctrl+shift+tab / cmd+space / f5 / alt+f4" style="flex:0 1 300px"><button onclick="sendCombo()">发送组合键</button><span class="hint" id="capLast"></span></div>
 <div id="kb" style="border-top:none"><span class="hint">剪贴板：</span><input id="clip" placeholder="读取/发送文本到对方剪贴板"><button onclick="getClip()">读取对方</button><button onclick="setClip()">发送到对方</button></div>
 <div id="kb" style="border-top:none"><div id="xferbox">
 <div id="xferrow"><span class="hint">文件传输：</span><input id="file" type="file" multiple style="flex:0 1 240px"><button onclick="enqueueFiles(document.getElementById('file').files);document.getElementById('file').value=''">发送到对方</button><button class="ghost" id="cancelUp" onclick="cancelUpload()" disabled>取消上传</button><span class="hint" id="upStatus"></span></div>
@@ -1308,6 +1389,46 @@ let mv=0; el.addEventListener('mousemove',e=>{ const now=Date.now(); if(now-mv<1
 }
 function sendText(){ const el=document.getElementById('text'); const v=el.value; if(!v) return; send({type:'type',text:v}); el.value=''; }
 function sendSpecial(k){ send({type:'key',key:k}); }
+// 键盘捕获：普通按键/快捷键在浏览器层 preventDefault 后按组合键发给远端；浏览器/系统保留组合键用上面的按钮发送。
+let capOn=false;
+function setCapUi(){ const b=document.getElementById('capBtn'); if(b){ b.textContent='键盘捕获：'+(capOn?'开（点画面后按键）':'关'); b.classList.toggle('on',capOn); } if(capOn){ const stg=document.getElementById('stage'); if(stg) stg.focus(); } }
+function toggleCapture(){ capOn=!capOn; setCapUi(); }
+function sendCombo(v){
+  const el=document.getElementById('combo'); const spec=String(v||(el&&el.value)||'').trim();
+  if(!spec) return;
+  send({type:'key',key:spec});
+  const last=document.getElementById('capLast'); if(last) last.textContent='已发送：'+spec;
+  if(!v && el) el.value='';
+}
+function normKeyEvent(e){
+  const mods=[]; if(e.ctrlKey) mods.push('ctrl'); if(e.altKey) mods.push('alt'); if(e.metaKey) mods.push('cmd');
+  const named={Escape:'esc',Enter:'enter',Tab:'tab',Backspace:'delete',Delete:'forwarddelete',ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right',Home:'home',End:'end',PageUp:'pageup',PageDown:'pagedown',Insert:'insert'};
+  let key='';
+  if(e.key===' ') key='space';
+  else if(e.key.length===1){
+    const ch=e.key;
+    if(/[A-Za-z]/.test(ch)){
+      if(e.shiftKey){ key=ch.toLowerCase(); mods.push('shift'); }
+      else key=ch===' '?'space':ch;
+    } else key=ch;
+  } else if(named[e.key]) { key=named[e.key]; if(e.shiftKey) mods.push('shift'); }
+  else if(/^F([1-9]|1[0-2])$/.test(e.key)) { key=e.key.toLowerCase(); if(e.shiftKey) mods.push('shift'); }
+  else return '';
+  // 防止顺序变成如 ctrl+shift+c 以外的重复修饰
+  return mods.concat([key]).join('+');
+}
+function onCaptureKey(e){
+  if(!capOn || e.isComposing) return;
+  const t=e.target; if(t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+  if(['Control','Shift','Alt','Meta','CapsLock'].includes(e.key)) return;
+  const spec=normKeyEvent(e); if(!spec) return;
+  e.preventDefault(); e.stopPropagation();
+  send({type:'key',key:spec});
+  const last=document.getElementById('capLast'); if(last) last.textContent='已发送：'+spec;
+}
+window.addEventListener('keydown', onCaptureKey, true);
+document.getElementById('stage').addEventListener('click',()=>{ if(capOn) document.getElementById('stage').focus(); });
+document.getElementById('combo').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); sendCombo(); } });
 async function getClip(){ try{ const r=await fetch('/clipboard').then(x=>x.json()); if(r.ok){ document.getElementById('clip').value=r.text||''; try{ await navigator.clipboard.writeText(r.text||''); }catch(e){} st.textContent='已读取对方剪贴板（并尝试写入本地剪贴板）'; }else st.textContent='读取失败: '+(r.error||''); }catch(e){ st.textContent='读取失败'; } }
 async function setClip(){ const v=document.getElementById('clip').value; try{ const r=await fetch('/clipboard',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})}).then(x=>x.json()); st.textContent=r.ok?'已发送到对方剪贴板':'发送失败: '+(r.error||''); }catch(e){ st.textContent='发送失败'; } }
 async function listFiles(){ try{ const r=await fetch('/file').then(x=>x.json()); const sel=document.getElementById('remoteFiles'); const cur=sel.value; sel.innerHTML='<option value="">对方文件（点击刷新）</option>'; (r.files||[]).forEach(f=>{ const o=document.createElement('option'); o.value=f.name; o.textContent=f.name+' ('+fmtSize(f.size)+')'; sel.appendChild(o); }); if(cur) sel.value=cur; st.textContent='对方文件 '+(r.files||[]).length+' 个，上限 '+fmtSize(r.max_bytes||0); }catch(e){ st.textContent='刷新失败'; } }
@@ -1411,7 +1532,7 @@ button:disabled{opacity:.5}
 </div></div>
 <div id="app">
   <div id="status"><span id="st">连接中…</span><span id="net"></span></div>
-  <div id="stage"><img id="screen" alt="远程桌面" draggable="false"></div>
+  <div id="stage" tabindex="0"><img id="screen" alt="远程桌面" draggable="false"></div>
   <div id="dots">正在连接画面…</div>
   <div class="keypad" id="keypad"><input id="txt" placeholder="输入要发送到电脑的文字" autocomplete="off"><button id="sendTxt">发送</button><button id="closeTxt">×</button></div>
   <div id="bar">
@@ -1882,7 +2003,7 @@ class Handler(BaseHTTPRequestHandler):
             elif t == "type":
                 ok, err = inject_text(ev.get("text", ""))
             elif t == "key":
-                inject_key(ev.get("key", ""))
+                ok, err = inject_key(ev.get("key", ""))
             else:
                 ok, err = False, "unknown input type"
         except Exception as e:
