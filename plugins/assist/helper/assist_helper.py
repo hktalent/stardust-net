@@ -2275,7 +2275,8 @@ RELAY_MAX_REPLY_BYTES = 512 * 1024
 
 
 def _http_json(url, payload=None, timeout=15.0, headers=None):
-    hdrs = {"Accept": "application/json"}
+    # 显式 UA：部分 CDN/WAF 会直接 403 默认的 Python-urllib User-Agent（Cloudflare 1010）
+    hdrs = {"Accept": "application/json", "User-Agent": "StardustNet/1.0"}
     if headers:
         hdrs.update(headers)
     data = None
