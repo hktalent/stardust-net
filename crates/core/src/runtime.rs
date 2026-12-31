@@ -1345,7 +1345,7 @@ pub async fn run_daemon(
                 }
                 // 加密信箱：每 10 秒推送发件箱、拉取寄给本节点的信封
                 if tick % 10 == 0 {
-                    crate::mailbox::tick(&shared, &hub, tick % 30 == 0).await;
+                    crate::mailbox::tick(&shared, &hub, true).await;
                 }
                 // 多端同步：每秒把本地新消息广播到同步组；每 15 秒确保同步/配对主题已订阅
                 {

@@ -82,8 +82,9 @@ stardust tunnel quick-status            # 查看活动转发
 stardust tunnel quick-stop [id]         # 停止全部或指定转发
 ```
 
-- 内置帧协议 `stardust-mux/1`：5 字节头（type + u32 长度）+ OPEN / DATA / CLOSE / JSON 心跳；每条 `-L` 规则对应远端一个监听端口，按需为每个连接建立 OPEN 流并双向转发。
-- 服务端校验 token，可限制端口范围（`--allow-ports 2000-3000`）。
+- 内置帧协议 `stardust-mux/2-aead`：5 字节头（type + u32 密文长度）+ OPEN / DATA / CLOSE / JSON 心跳；每条 `-L` 规则对应远端一个监听端口，按需为每个连接建立 OPEN 流并双向转发。
+- 传输安全：握手阶段不发送明文 token，只用共享密钥派生的认证摘要 + 双方随机盐完成双向认证；随后所有帧使用 AES-256-GCM 加密并携带头部附加认证数据，每个方向独立密钥与递增 nonce，篡改或重放会直接断开。旧版明文握手会被服务端拒绝。
+- 服务端可限制发布端口范围（`--allow-ports 2000-3000`）。
 
 ### 3.2 转发服务器（内置）
 
@@ -99,6 +100,7 @@ server_addr = SERVER_IP
 server_port = 8080
 token = <令牌>
 
+# 也兼容 bind_addr / bind_port / auth.token / local_addr 别名及行内注释
 [ssh]
 type = tcp
 local_ip = 127.0.0.1

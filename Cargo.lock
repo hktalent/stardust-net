@@ -3590,6 +3590,9 @@ dependencies = [
 name = "stardust-plugin-tunnel"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "blake3",
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
  "stardust-sdk",
