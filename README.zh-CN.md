@@ -526,7 +526,7 @@ stardust quality --json                  # 原始快照（控制台使用）
 ```bash
 cargo test --workspace          # 34 个单元测试：策略/公约/信封/子程序纯函数/计划生成
 ./scripts/e2e_smoke.sh          # 双节点端到端冒烟：社交文本+文件、tunnel 转发、sync 双向、dedup
-bash scripts/build_plugins.sh   # release 构建并把六个子程序登记到数据目录
+bash scripts/build_plugins.sh   # release 构建并把七个子程序登记到数据目录
 ```
 
 架构、子程序 ABI、协议与 Web 控制台 API 见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。深度设计审查（架构、安全、性能与缓存、按模块升级、易用性、桌面 × Docker × Web 联动与交付、路线图）见 [docs/DESIGN_REVIEW.zh-CN.md](docs/DESIGN_REVIEW.zh-CN.md)（[English](docs/DESIGN_REVIEW.md)）；双语子模块开发指南见 [docs/PLUGIN_DEV_GUIDE.zh-CN.md](docs/PLUGIN_DEV_GUIDE.zh-CN.md)（[English](docs/PLUGIN_DEV_GUIDE.md)）。主程序与各子程序的功能逐条验证矩阵（core / social / tunnel / sync / dedup / 控制台共 101 项，及验证中发现并修复的缺陷）见 [docs/VERIFICATION.zh-CN.md](docs/VERIFICATION.zh-CN.md)（[English](docs/VERIFICATION.md)）。远程协助专题文档：[手机远程控制](docs/ASSIST_MOBILE.zh-CN.md)、[命令行原生查看器](docs/ASSIST_CLI_VIEWER.zh-CN.md)。
