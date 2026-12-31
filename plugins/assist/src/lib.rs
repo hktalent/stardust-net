@@ -23,6 +23,7 @@ pub const PLUGIN_NAME: &str = "assist";
 const SIGNAL_DOMAIN: &str = "stardust.assist.signal.v1";
 const INVITE_TTL_MS: u64 = 10 * 60 * 1000;
 const HELPER_SRC: &str = include_str!("../helper/assist_helper.py");
+const VIEWER_SRC: &str = include_str!("../helper/assist_viewer.py");
 
 pub fn meta() -> Value {
     json!({
@@ -471,6 +472,41 @@ impl AssistPlugin {
         Ok(out)
     }
 
+    /// 命令行查看器：按对码加入公网配对中继，启动原生 Tk 窗口（可捕获应用级快捷键）。
+    fn cmd_join(&mut self, args: &[String], _cx: &mut Ctx) -> Result<Value, String> {
+        let (pos, flags) = parse_args(args, &["code", "server"]);
+        let code = flags.get("code").cloned().or_else(|| pos.first().cloned())
+            .ok_or("用法: assist join <对码> [--server https://sdn.51pwn.com]")?;
+        let code = code.trim().to_string();
+        if !valid_mobile_code(&code) || code.len() < 6 {
+            return Err("对码需为 6~32 位字母或数字（家里电脑「开启公网手机远程」后显示的 8 位编号）".into());
+        }
+        let server = flags.get("server").cloned().unwrap_or_else(|| "https://sdn.51pwn.com".to_string());
+        let server = server.trim().trim_end_matches('/').to_string();
+        if server.len() > 200 || server.chars().any(|c| c.is_whitespace() || c.is_control())
+            || !(server.starts_with("https://") || server.starts_with("http://"))
+        {
+            return Err("--server 需为 http:// 或 https:// 开头的配对服务地址".into());
+        }
+        let dir = std::path::PathBuf::from(self.host.storage_dir());
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建子模块数据目录失败: {e}"))?;
+        let script = dir.join("assist_viewer.py");
+        let changed = std::fs::read_to_string(&script).map(|s| s != VIEWER_SRC).unwrap_or(true);
+        if changed {
+            let mut f = std::fs::File::create(&script).map_err(|e| format!("写入命令行查看器脚本失败: {e}"))?;
+            f.write_all(VIEWER_SRC.as_bytes()).map_err(|e| format!("写入命令行查看器脚本失败: {e}"))?;
+        }
+        let py = python_bin()?;
+        let mut cmd = Command::new(&py);
+        cmd.arg(&script).arg("--code").arg(&code).arg("--server").arg(&server)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let child = cmd.spawn().map_err(|e| format!("启动命令行远程协助窗口失败: {e}"))?;
+        Ok(json!({
+            "ok": true, "code": code, "server": server, "pid": child.id(),
+            "message": format!("已启动原生远程协助窗口（对码 {code}）；窗口内点击画面后可直接按快捷键，关闭窗口即结束"),
+        }))
+    }
+
     fn cmd_accept(&mut self, sid: &str, cx: &mut Ctx) -> Result<Value, String> {
         let Some(s) = self.sessions.get(sid).cloned() else { return Err(format!("未找到远程协助会话 {sid}")) };
         if s.role != "viewer" || s.status != "pending" {
@@ -787,6 +823,7 @@ impl Plugin for AssistPlugin {
             })),
             "invite" => self.cmd_invite(args, cx),
             "mobile" | "phone" => self.cmd_mobile(args, cx),
+            "join" | "connect" => self.cmd_join(args, cx),
             "accept" => {
                 let sid = args.first().ok_or("用法: assist accept <sid>")?;
                 self.cmd_accept(sid, cx)
@@ -810,7 +847,7 @@ impl Plugin for AssistPlugin {
                 self.cmd_end(sid, cx)
             }
             "sessions" | "list" | "ls" => Ok(self.cmd_sessions()),
-            other => Err(format!("未知命令: {other}（可用: invite, accept, decline, mobile, end, sessions, info, meta, ui）")),
+            other => Err(format!("未知命令: {other}（可用: invite, join/connect, accept, decline, mobile, end, sessions, info, meta, ui）")),
         }
     }
 

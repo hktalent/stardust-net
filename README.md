@@ -355,6 +355,8 @@ Right-click a chat avatar/message (or anywhere in the console) → **Start remot
 
 **Keyboard shortcuts in the browser viewer.** The viewer has two ways to send remote hotkeys: (1) **Keyboard capture** (`键盘捕获`) — turn it on, click the screen area, then press shortcuts such as `Ctrl+C`, `Ctrl+Shift+Tab`, `Alt+F4`; the browser event is prevented and the helper injects the chord at OS level (macOS Accessibility is required). (2) **Combo sender** (`组合键发送`) — preset buttons plus a free-form field (`ctrl+shift+tab`, `cmd+space`, `f5`...). Use the combo sender for browser/OS reserved shortcuts such as `Cmd+W`, `Cmd+Q`, `Cmd+Space`, `Ctrl+W`, `Ctrl+T`, and `Alt+Tab` on systems where the browser cannot intercept them; `Ctrl+Alt+Delete` (Windows secure attention) cannot be injected by any normal user-space remote tool. The mobile keypad also has Esc/Tab/Enter/Backspace/Ctrl+C/Ctrl+V/Ctrl+Z/Alt+Tab buttons.
 
+**Native CLI viewer (better shortcut capture).** Run `stardust assist join <code>` (or `connect`) to start a native Tk window instead of a browser tab: it joins the same public pairing code, renders the remote screen, captures application-level shortcut combinations (Ctrl+C/V/X/Z/A/S/W/T, Cmd+..., arrows, F-keys) in the window and injects them at OS level. It needs Python `tkinter` and `ffmpeg` on the viewer machine. OS-global shortcuts (macOS Cmd+Tab/Cmd+Space, Windows Alt+Tab/Ctrl+Alt+Delete) can still be intercepted by the local system; the browser viewer's combo-sender buttons remain the fallback for those. See `docs/ASSIST_CLI_VIEWER.zh-CN.md`.
+
 ```bash
 stardust plugin load assist             # not loaded by default; fetched + verified on demand
 stardust assist meta                    # descriptor with zh/en description
