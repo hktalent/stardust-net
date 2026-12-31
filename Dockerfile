@@ -30,12 +30,16 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup
 
-RUN sed -i -e 's|deb.debian.org|mirrors.aliyun.com|g' -e 's|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list 2>/dev/null || true \
- && apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config \
- && rm -rf /var/lib/apt/lists/* \
- && curl -fsSL https://rsproxy.cn/rustup-init.sh | sh -s -- -y --profile minimal --default-toolchain stable
 ENV PATH=/usr/local/cargo/bin:$PATH
+RUN set -eux; \
+    sed -i -e 's|deb.debian.org|mirrors.aliyun.com|g' -e 's|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list 2>/dev/null || true; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config; \
+    rm -rf /var/lib/apt/lists/*; \
+    curl -fsSL --retry 5 --retry-delay 3 https://rsproxy.cn/rustup-init.sh -o /tmp/rustup-init.sh; \
+    sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable; \
+    rm -f /tmp/rustup-init.sh; \
+    cargo --version
 
 WORKDIR /src
 COPY . .
