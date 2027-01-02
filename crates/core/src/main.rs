@@ -188,8 +188,8 @@ enum LanSyncCmd {
         /// 对方地址，如 http://192.168.1.10:9791
         #[arg(long)]
         peer: String,
-        /// 访问口令（与 serve 一致）
-        #[arg(long)]
+        /// 访问口令（与 serve 一致；也可用环境变量 STARDUST_LANSYNC_TOKEN）
+        #[arg(long, default_value = "")]
         token: String,
         /// 双向 both | 只上传 push | 只下载 pull
         #[arg(long, default_value = "both")]
@@ -214,7 +214,8 @@ enum LanSyncCmd {
     Info {
         #[arg(long)]
         peer: String,
-        #[arg(long)]
+        /// 访问口令（也可用环境变量 STARDUST_LANSYNC_TOKEN）
+        #[arg(long, default_value = "")]
         token: String,
         #[arg(long)]
         json: bool,

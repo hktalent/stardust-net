@@ -464,8 +464,11 @@ pub async fn run_serve(root: PathBuf, listen: String, token: Option<String>, nam
             }
             t
         }
-        None => format!("ls-{}", random_hex(16)),
+        None => std::env::var("STARDUST_LANSYNC_TOKEN").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| format!("ls-{}", random_hex(16))),
     };
+    if let Err(e) = validate_token(&token) {
+        anyhow::bail!(e);
+    }
     let cfg = Arc::new(ServeConfig::new(root.clone(), token.clone(), name, read_only));
     let listener = TcpListener::bind(&listen).await.map_err(|e| anyhow::anyhow!("监听 {listen} 失败: {e}"))?;
     let addr = listener.local_addr()?;
@@ -1386,6 +1389,7 @@ pub async fn sync_cli(
     concurrency: usize,
 ) -> anyhow::Result<i32> {
     let mode = SyncMode::parse(&mode).map_err(|e| anyhow::anyhow!(e))?;
+    let token = if token.trim().is_empty() { std::env::var("STARDUST_LANSYNC_TOKEN").unwrap_or_default() } else { token };
     if let Err(e) = validate_token(&token) {
         anyhow::bail!(e);
     }
@@ -1433,6 +1437,7 @@ pub async fn sync_cli(
 }
 
 pub async fn info_cli(peer: String, token: String, json_out: bool) -> anyhow::Result<i32> {
+    let token = if token.trim().is_empty() { std::env::var("STARDUST_LANSYNC_TOKEN").unwrap_or_default() } else { token };
     let p = match parse_peer(&peer) {
         Ok(p) => p,
         Err(e) => {
