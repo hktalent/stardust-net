@@ -1959,11 +1959,15 @@ mod platform {
     }
     pub fn input_trusted() -> bool { false }
     pub fn inject_event(_ev: &Value) -> (bool, String) { (false, "Rust 原生输入暂仅在 macOS 启用".into()) }
+    pub fn encode_raw_jpeg(_raw: &RawFrame, _max_width: u32, _quality: u8) -> Result<Frame, String> {
+        Err("Rust 原生抓屏暂仅在 macOS 启用，其它平台回退原助手".into())
+    }
     pub struct PushCapture;
     impl PushCapture {
         pub fn start() -> Result<Self, String> { Err("当前平台未启用推流抓屏".into()) }
         pub fn stopped(&self) -> bool { true }
         pub fn next_jpeg(&self, _after: &mut u64, _mw: u32, _q: u8, _t: Duration) -> Result<Option<Frame>, String> { Ok(None) }
+        pub fn next_raw(&self, _after: &mut u64, _t: Duration) -> Option<RawFrame> { None }
     }
 }
 
