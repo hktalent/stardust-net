@@ -149,9 +149,76 @@ enum Cmd {
         #[command(subcommand)]
         sub: WebUserCmd,
     },
+    /// 同网络直连同步（非 P2P）：在 NAS/另一台电脑上启动直连服务，本机按目录双向同步
+    #[command(name = "lansync", alias = "lan-sync")]
+    LanSync {
+        #[command(subcommand)]
+        sub: LanSyncCmd,
+    },
     /// 启动本地 Web 控制台（桌面界面：策略/参数/子模块加载与运行；默认自动打开系统浏览器）
     #[command(external_subcommand)]
     Ext(Vec<String>),
+}
+
+#[derive(Subcommand, Debug)]
+enum LanSyncCmd {
+    /// 在 NAS / 被连接一方启动直连同步服务（HTTP + 口令鉴权）
+    Serve {
+        /// 同步目录（对方/本机将在这里读写文件；版本与回收站保存在其 `.stardust-lan/` 下）
+        #[arg(long)]
+        dir: std::path::PathBuf,
+        /// 监听地址（默认 0.0.0.0:9791，局域网可访问）
+        #[arg(long, default_value = "0.0.0.0:9791")]
+        listen: String,
+        /// 访问口令（至少 8 位；不指定则随机生成并打印）
+        #[arg(long)]
+        token: Option<String>,
+        /// 显示名称（默认主机名）
+        #[arg(long)]
+        name: Option<String>,
+        /// 只读模式：只允许下载，拒绝上传与删除
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// 本机目录与 NAS/另一台电脑双向同步（含备份、版本归档与可选删除传播）
+    Sync {
+        /// 本地目录
+        #[arg(long)]
+        dir: std::path::PathBuf,
+        /// 对方地址，如 http://192.168.1.10:9791
+        #[arg(long)]
+        peer: String,
+        /// 访问口令（与 serve 一致）
+        #[arg(long)]
+        token: String,
+        /// 双向 both | 只上传 push | 只下载 pull
+        #[arg(long, default_value = "both")]
+        mode: String,
+        /// 传播删除（仅当文件自上次同步后未再修改时才删除；删除进 `.stardust-lan/trash/`）
+        #[arg(long)]
+        delete: bool,
+        /// 演练：只打印计划，不实际上传/下载/删除
+        #[arg(long)]
+        dry_run: bool,
+        /// 每 N 秒重复同步（0 = 只执行一次）
+        #[arg(long, default_value_t = 0)]
+        watch: u64,
+        /// 并发传输数
+        #[arg(long, default_value_t = 4)]
+        concurrency: usize,
+        /// 输出 JSON 报告
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查询对方同步服务信息
+    Info {
+        #[arg(long)]
+        peer: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -676,6 +743,16 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
             ipc::subscribe(&paths, topics, raw).await?;
             Ok(0)
         }
+        Cmd::LanSync { sub } => match sub {
+            LanSyncCmd::Serve { dir, listen, token, name, read_only } => {
+                stardust_core::lansync::serve_cli(dir, listen, token, name, read_only).await?;
+                Ok(0)
+            }
+            LanSyncCmd::Sync { dir, peer, token, mode, delete, dry_run, watch, concurrency, json } => {
+                stardust_core::lansync::sync_cli(dir, peer, token, mode, delete, dry_run, watch, json, concurrency).await
+            }
+            LanSyncCmd::Info { peer, token, json } => stardust_core::lansync::info_cli(peer, token, json).await,
+        },
         Cmd::Ext(args) => {
             let Some(plugin) = args.first().cloned() else {
                 eprintln!("缺少子程序名");

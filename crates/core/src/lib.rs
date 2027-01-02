@@ -30,6 +30,7 @@ pub mod identity;
 pub mod mailbox;
 pub mod msgstore;
 pub mod ipc;
+pub mod lansync;
 pub mod plugins;
 pub mod plugin_update;
 pub mod quality;
