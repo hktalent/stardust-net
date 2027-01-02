@@ -43,7 +43,7 @@ use tokio::net::{TcpListener, TcpStream};
 const META_DIR: &str = ".stardust-lan";
 const PROTO_VERSION: u32 = 1;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
+const MAX_JSON_BYTES: usize = 512 * 1024 * 1024;
 const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 const KEEP_VERSION_BATCHES: usize = 30;
 const TMP_PREFIX: &str = ".stardust-lan-tmp-";
