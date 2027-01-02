@@ -46,6 +46,13 @@
 - 触摸操作：单击、拖动、双击、长按右键、工具栏切换右键模式、文字输入框批量发送、全屏；画面按手机屏幕等比适配。
 - 手机键盘面板新增常用控制键：Esc、Tab、回车、退格、复制（Ctrl+C）、粘贴（Ctrl+V）、撤销（Ctrl+Z）、切换窗口（Alt+Tab）；由家里电脑助手按操作系统级组合键注入。
 
+## Rust 原生媒体引擎
+
+- macOS 上会话默认使用 Rust 原生媒体服务抓屏/JPEG 编码/输入注入（CoreGraphics + ImageIO + CGEvent），Python 助手只保留控制面与协议能力；`/rtc/status` 的 `engine` 字段会显示 `rust-native` 或 `python`。
+- `/frame` 优先返回原生抓屏管线的最新帧；`/input` 的鼠标、键盘、文字注入在原生层校验辅助功能权限并在仅查看模式下返回 403。
+- 抓屏与输入分别需要 macOS「屏幕录制」「辅助功能」权限；未授权时 `/health` 与 `/input` 会返回明确提示。
+- 性能基线与下一阶段（ScreenCaptureKit + VideoToolbox 硬件编码）见 [ASSIST_PERFORMANCE.zh-CN.md](ASSIST_PERFORMANCE.zh-CN.md)。
+
 ## 验证
 
 - `bench/test_assist_mobile.py`：本地手机页可打开、未登录 401、错误配对码 401、正确登录 Cookie、状态接口 200、`/stream?mobile=1` 返回 multipart 压缩流、`/m?code=` 自动登录跳转、连续 5 次错误后 429 限速。

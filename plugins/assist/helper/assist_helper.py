@@ -145,6 +145,73 @@ MOBILE_VIEW_ONLY = False
 # 公网配对中继模式：由本机助手主动连接 demo 的中继服务，手机无需能直连家里电脑。
 RELAY_INTERNAL_TOKEN = secrets.token_hex(24)
 LOCAL_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# Rust 原生媒体引擎（抓屏/JPEG 编码/输入注入）：由主程序插件启动并通过 --native-url 注入。
+NATIVE_URL = ""
+NATIVE_TOKEN = ""
+_NATIVE_CFG_SENT = None
+_NATIVE_CFG_LOCK = threading.Lock()
+
+
+def native_enabled():
+    return bool(NATIVE_URL)
+
+
+def _native_request(path, method="GET", obj=None, timeout=6.0):
+    data = None
+    headers = {"X-Stardust-Native": NATIVE_TOKEN}
+    if obj is not None:
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(NATIVE_URL.rstrip("/") + path, data=data, headers=headers, method=method)
+    try:
+        with LOCAL_NO_PROXY.open(req, timeout=timeout) as r:
+            raw = r.read()
+            try:
+                return r.status, json.loads(raw.decode("utf-8"))
+            except Exception:
+                return r.status, {"ok": r.status == 200, "raw": raw[:200]}
+    except urllib.error.HTTPError as e:
+        raw = e.read(4096) if hasattr(e, "read") else b""
+        try:
+            return e.code, json.loads(raw.decode("utf-8"))
+        except Exception:
+            return e.code, {"ok": False, "error": "HTTP %s" % e.code}
+    except Exception as e:
+        return 0, {"ok": False, "error": str(e)[:160]}
+
+
+def native_input(event):
+    """把输入事件交给 Rust 原生引擎；返回 (ok, err)。"""
+    if not NATIVE_URL:
+        return None
+    st, j = _native_request("/input", "POST", event, timeout=4.0)
+    if st == 200:
+        return bool(j.get("ok")), str(j.get("error") or "")
+    return False, str(j.get("error") or ("原生输入服务不可用（HTTP %s）" % st))
+
+
+def _sync_native_config():
+    global _NATIVE_CFG_SENT
+    if not NATIVE_URL:
+        return
+    try:
+        fps = int(max(1, min(30, int(round(float(cfg_get("fps", 8) or 8))))))
+    except Exception:
+        fps = 8
+    mw = int(cfg_get("max_width", 0) or 0)
+    try:
+        q = int(cfg_get("quality", 0) or 0)
+    except Exception:
+        q = 0
+    q = max(2, min(20, q if q > 0 else 6))
+    # 把 ffmpeg qscale(2..20) 映射为 JPEG 质量百分比；原生默认抓屏档位更清晰，后续缩放/重编码由客户端参数决定
+    quality = int(max(35, min(95, 100 - q * 4)))
+    key = (fps, mw, quality)
+    with _NATIVE_CFG_LOCK:
+        if key == _NATIVE_CFG_SENT:
+            return
+        _NATIVE_CFG_SENT = key
+    _native_request("/config", "POST", {"fps": fps, "max_width": mw, "quality": quality}, timeout=3.0)
 AUTH_TOKENS = set()
 AUTH_FAILS = {}
 AUTH_LOCK = threading.Lock()
@@ -311,6 +378,9 @@ class ScreenCapture:
 
     def reconfigure(self):
         """画质/帧率变更后重启底层抓屏进程。"""
+        global _NATIVE_CFG_SENT
+        with _NATIVE_CFG_LOCK:
+            _NATIVE_CFG_SENT = None
         with self._proc_lock:
             p = self._proc
         if p is not None:
@@ -400,9 +470,58 @@ class ScreenCapture:
                 pass
         return got
 
+    def _native_loop(self):
+        """从 Rust 原生媒体引擎读取 MJPEG 流，喂给现有共享抓屏管线。"""
+        got = False
+        fails = 0
+        while not self._stop.is_set():
+            try:
+                _sync_native_config()
+                try:
+                    fps = int(max(1, min(30, int(round(float(cfg_get("fps", 8) or 8))))))
+                except Exception:
+                    fps = 8
+                url = NATIVE_URL.rstrip("/") + "/stream?fps=%d" % fps
+                req = urllib.request.Request(url, headers={"X-Stardust-Native": NATIVE_TOKEN})
+                with LOCAL_NO_PROXY.open(req, timeout=10.0) as r:
+                    if r.status != 200:
+                        raise RuntimeError("native stream HTTP %s" % r.status)
+                    ctype = r.headers.get("Content-Type", "")
+                    if "multipart" not in ctype:
+                        raise RuntimeError("native stream returned %s" % ctype[:60])
+                    self.mode = "rust-native"
+                    fails = 0
+                    buf = b""
+                    while not self._stop.is_set():
+                        chunk = r.read(65536)
+                        if not chunk:
+                            raise RuntimeError("native stream closed")
+                        buf += chunk
+                        if len(buf) > 4 * 1024 * 1024:
+                            buf = buf[-1024 * 1024:]
+                        frames, buf = _split_jpeg(buf)
+                        for fr in frames:
+                            got = True
+                            fails = 0
+                            self.set_frame(fr)
+            except Exception as e:
+                if self._stop.is_set():
+                    break
+                fails += 1
+                self.mode = "rust-native-reconnect"
+                try:
+                    sys.stderr.write("[assist capture] rust-native stream error (%d): %s\n" % (fails, str(e)[:160]))
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+                if fails >= 3 and not got:
+                    return False
+                self._stop.wait(min(1.5, 0.25 * fails))
+        return got or self._stop.is_set()
+
     def _fallback_loop(self):
         self.mode = "screencapture" if SYS == "Darwin" else "fallback"
-        fps = max(1.0, min(15.0, float(cfg_get("fps", 8) or 8)))
+        fps = max(1.0, min(30.0, float(cfg_get("fps", 8) or 8)))
         while not self._stop.is_set():
             t0 = time.time()
             mw = int(cfg_get("max_width", 0) or 0)
@@ -416,6 +535,16 @@ class ScreenCapture:
                 time.sleep(0.05)
 
     def _loop(self):
+        while not self._stop.is_set() and NATIVE_URL:
+            if self._native_loop():
+                if self._stop.is_set():
+                    break
+                time.sleep(0.1)
+                continue
+            if self._stop.is_set():
+                break
+            # 原生引擎连续失败且从未出帧：回退到 ffmpeg / 系统抓屏
+            break
         ff = find_ffmpeg()
         while not self._stop.is_set():
             if ff:
@@ -558,6 +687,9 @@ def dims():
 
 
 def inject_mouse(x, y, button=0, count=1):
+    native = native_input({"type": "click", "x": float(x), "y": float(y), "button": int(button), "count": int(count)})
+    if native is not None:
+        return native
     px, py = int(x * dims()[0]), int(y * dims()[1])
     if SYS == "Darwin":
         if shutil.which("cliclick"):
@@ -601,6 +733,8 @@ def inject_mouse(x, y, button=0, count=1):
 
 
 def inject_move(x, y):
+    if native_input({"type": "move", "x": float(x), "y": float(y)}) is not None:
+        return
     px, py = int(x * dims()[0]), int(y * dims()[1])
     if SYS == "Darwin" and shutil.which("cliclick"):
         run(["cliclick", f"m:{px},{py}"], timeout=2)
@@ -644,6 +778,9 @@ def _parse_chord(spec):
 
 def inject_key(key):
     """注入单个按键或组合键。返回 (ok, err)。"""
+    native = native_input({"type": "key", "key": str(key)})
+    if native is not None:
+        return native
     mods, k = _parse_chord(key)
     if not k:
         return False, "空按键"
@@ -708,6 +845,9 @@ def inject_text(text):
     text = str(text or "")[:2000]
     if not text:
         return False, ""
+    native = native_input({"type": "type", "text": text})
+    if native is not None:
+        return native
     if SYS == "Darwin":
         safe = text.replace("\\", "\\\\").replace('"', '\\"')
         # 中文等非 ASCII 通过剪贴板 + Cmd-V 注入更可靠
@@ -925,7 +1065,7 @@ def h264_stream(handler, max_w, fps):
     ff = find_ffmpeg()
     if not ff:
         return False
-    fps = max(1.0, min(15.0, float(fps)))
+    fps = max(1.0, min(30.0, float(fps)))
     handler.send_response(200)
     handler.send_header("Content-Type", "video/mp4")
     handler.send_header("Cache-Control", "no-store")
@@ -996,7 +1136,7 @@ def scaled_mjpeg_stream(handler, max_w, quality, fps):
         return False
     max_w = max(160, min(1280, int(max_w or 480)))
     quality = max(2, min(31, int(quality or 9)))
-    fps = max(1.0, min(15.0, float(fps or 6)))
+    fps = max(1.0, min(30.0, float(fps or 6)))
     handler.send_response(200)
     handler.send_header("Content-Type", "multipart/x-mixed-replace; boundary=stardustframe")
     handler.send_header("Cache-Control", "no-store")
@@ -1118,7 +1258,7 @@ if HAS_WEBRTC:
             super().__init__()
             self._stopped = threading.Event()
             self._max_w = int(max_width if max_width is not None else (cfg_get("max_width", 0) or 0))
-            self._fps = max(1.0, min(15.0, float(fps if fps is not None else (cfg_get("fps", 8) or 8))))
+            self._fps = max(1.0, min(30.0, float(fps if fps is not None else (cfg_get("fps", 8) or 8))))
             self._last = -1
             CAPTURE.start()
 
@@ -1278,7 +1418,7 @@ a{color:#8ea8ff}
 <header><b>星尘之网 · 远程协助</b><span class="dot" id="dot"></span><span class="hint" id="state">正在连接画面…</span><span style="margin-left:auto" class="hint">左键点击 / 双击 / 右键；键盘快捷键请用下方「键盘捕获」或「组合键发送」</span></header>
 <div id="stage" tabindex="0"><img id="screen" alt="" draggable="false"><video id="screen-v" autoplay muted playsinline style="display:none;max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;user-select:none"></video><div id="msg">等待对方画面…</div></div>
 <div id="kb"><span class="hint">画面：</span><button onclick="setMode('mjpeg')">MJPEG（兼容）</button><button onclick="setMode('h264')">H.264（低带宽）</button><button onclick="setMode('mse')">H.264·MSE</button><button onclick="setMode('rtc')">WebRTC·H.264（低延迟）</button><span class="hint" id="codec">MJPEG</span>
-<span class="hint" style="margin-left:8px">画质：</span><select id="res"><option value="0">原始分辨率</option><option value="1920">1080p</option><option value="1280" selected>720p</option><option value="960">540p</option></select><span class="hint">帧率：</span><select id="fps"><option value="4">4</option><option value="8" selected>8</option><option value="15">15</option></select><button class="ghost" onclick="applyCfg()">应用</button></div>
+<span class="hint" style="margin-left:8px">画质：</span><select id="res"><option value="0">原始分辨率</option><option value="1920">1080p</option><option value="1280" selected>720p</option><option value="960">540p</option></select><span class="hint">帧率：</span><select id="fps"><option value="4">4</option><option value="8" selected>8</option><option value="15">15</option><option value="30">30</option></select><button class="ghost" onclick="applyCfg()">应用</button></div>
 <div id="kb"><span class="hint">键盘输入：</span><input id="text" placeholder="输入文字后回车发送到对方系统（中文/批量文字用这里）"><button onclick="sendText()">发送</button><button class="ghost" onclick="sendSpecial('enter')">回车</button><button class="ghost" onclick="sendSpecial('esc')">Esc</button></div>
 <div id="kb" style="border-top:none"><button id="capBtn" class="ghost" onclick="toggleCapture()">键盘捕获：关</button><span class="hint">开启后点击画面区再按快捷键，会直接发到对方电脑（浏览器/系统保留的组合键请用右侧发送）</span></div>
 <div id="kb" style="border-top:none"><span class="hint">组合键发送（可绕过浏览器快捷键冲突）：</span>
@@ -1672,7 +1812,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {
                 "ok": True, "webrtc": HAS_WEBRTC, "ice_servers": ice_servers_browser(),
                 "sessions": len(_rtc.sessions) if _rtc else 0,
-                "capture": CAPTURE.mode, "view_only": MOBILE_VIEW_ONLY, "config": {"max_width": cfg_get("max_width", 0), "fps": cfg_get("fps", 8), "bitrate": cfg_get("bitrate", 1200)},
+                "capture": CAPTURE.mode, "engine": "rust-native" if (NATIVE_URL and CAPTURE.mode.startswith("rust-native")) else "python", "view_only": MOBILE_VIEW_ONLY, "config": {"max_width": cfg_get("max_width", 0), "fps": cfg_get("fps", 8), "bitrate": cfg_get("bitrate", 1200)},
             })
             return
         if path == "/clipboard":
@@ -1734,7 +1874,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
         if path == "/health":
-            self._json(200, {"ok": True, "platform": SYS, "capture": CAPTURE.mode})
+            self._json(200, {"ok": True, "platform": SYS, "capture": CAPTURE.mode, "native_engine": native_enabled()})
             return
         if path == "/frame":
             # 低带宽回退：取共享抓屏管线最新一帧 JPEG（供无 WebRTC/aiortc 环境的手机页轮询）
@@ -1863,7 +2003,7 @@ class Handler(BaseHTTPRequestHandler):
                 if "max_width" in body:
                     cfg_update(max_width=max(0, min(3840, int(body.get("max_width") or 0))))
                 if "fps" in body:
-                    cfg_update(fps=max(1.0, min(15.0, float(body.get("fps") or 8))))
+                    cfg_update(fps=max(1.0, min(30.0, float(body.get("fps") or 8))))
                 if "bitrate" in body:
                     cfg_update(bitrate=max(200, min(12000, int(body.get("bitrate") or 1200))))
                 if "quality" in body:
@@ -2653,7 +2793,12 @@ def main():
     ap.add_argument("--relay-status-file", default="", help="中继注册结果状态文件（供子模块读取）")
     ap.add_argument("--relay-ctl-dir", default="", help="公网配对审批控制目录（待确认列表/批准/拒绝）")
     ap.add_argument("--view-only", action="store_true", help="仅查看模式：手机只能看画面，不能控制鼠标键盘或传文件")
+    ap.add_argument("--native-url", default="", help="Rust 原生媒体引擎地址（127.0.0.1:port）")
+    ap.add_argument("--native-token", default="", help="Rust 原生媒体引擎一次性访问令牌")
     args = ap.parse_args()
+    global NATIVE_URL, NATIVE_TOKEN
+    NATIVE_URL = str(args.native_url or "").strip()
+    NATIVE_TOKEN = str(args.native_token or "").strip()
     if args.mobile_code:
         set_mobile_code(args.mobile_code)
     global MOBILE_VIEW_ONLY

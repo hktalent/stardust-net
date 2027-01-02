@@ -11,6 +11,8 @@
 //!
 //! 该子模块默认不加载，由用户在控制台/CLI 按需加载；卸载时其界面、右键菜单与本地助手全部清理。
 
+mod native;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use stardust_sdk::{eff_gossip_join, eff_gossip_send, eff_notify, eff_stream_close, Ctx, Host, Plugin};
@@ -205,6 +207,7 @@ pub struct AssistPlugin {
     topic: String,
     sessions: BTreeMap<String, Session>,
     children: BTreeMap<String, Child>,
+    natives: BTreeMap<String, native::NativeHandle>,
     tick: u64,
     last_prune_ms: u64,
 }
@@ -240,7 +243,7 @@ impl AssistPlugin {
         cx.effect(eff_gossip_send(&self.topic, v));
     }
 
-    fn spawn_helper(&self, sid: &str, token: &str, mobile_code: Option<&str>, relay_url: Option<&str>, view_only: bool) -> Result<(String, String, Child), String> {
+    fn spawn_helper(&mut self, sid: &str, token: &str, mobile_code: Option<&str>, relay_url: Option<&str>, view_only: bool) -> Result<(String, String, Child), String> {
         let dir = std::path::PathBuf::from(self.host.storage_dir());
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建子模块数据目录失败: {e}"))?;
         let script = dir.join("assist_helper.py");
@@ -250,6 +253,13 @@ impl AssistPlugin {
             f.write_all(HELPER_SRC.as_bytes()).map_err(|e| format!("写入远程助手脚本失败: {e}"))?;
         }
         let py = python_bin()?;
+        // 原生媒体引擎：抓屏/JPEG 编码/输入注入在 Rust 进程内完成；失败时回退 Python 助手。
+        let native = if native::supported() {
+            match native::start(view_only) {
+                Ok(h) => Some(h),
+                Err(e) => { self.host.log("warn", &format!("[assist] Rust 原生媒体引擎启动失败，将使用回退引擎: {e}")); None }
+            }
+        } else { None };
         let port = pick_free_port()?;
         let turn_port = pick_free_port()?;
         let mut cmd = Command::new(&py);
@@ -265,6 +275,9 @@ impl AssistPlugin {
         let mut relay_status_path: Option<std::path::PathBuf> = None;
         if view_only {
             cmd.arg("--view-only");
+        }
+        if let Some(h) = &native {
+            cmd.arg("--native-url").arg(h.base_url()).arg("--native-token").arg(h.token());
         }
         if let Some(code) = mobile_code {
             // 手机模式：显式监听所有网卡，配对码开启后才允许访问画面/输入接口。
@@ -350,7 +363,11 @@ impl AssistPlugin {
                 }
             }
         }
-        self.host.log("info", &format!("[assist] 本地远程桌面服务已启动 sid={sid} -> 127.0.0.1:{port}，TURN 中继 127.0.0.1:{turn_port}（就绪={ready_turn}）"));
+        let engine = if native.is_some() { "rust-native" } else { "python" };
+        if let Some(h) = native {
+            self.natives.insert(sid.to_string(), h);
+        }
+        self.host.log("info", &format!("[assist] 本地远程桌面服务已启动 sid={sid} -> 127.0.0.1:{port}，TURN 中继 127.0.0.1:{turn_port}（就绪={ready_turn}，媒体引擎={engine}）"));
         Ok((format!("127.0.0.1:{port}"), if ready_turn { format!("127.0.0.1:{turn_port}") } else { String::new() }, child))
     }
 
@@ -385,6 +402,9 @@ impl AssistPlugin {
     }
 
     fn kill_helper(&mut self, sid: &str) {
+        if let Some(h) = self.natives.remove(sid) {
+            h.stop();
+        }
         if let Some(mut c) = self.children.remove(sid) {
             let _ = c.kill();
             let _ = c.wait();
@@ -871,7 +891,7 @@ impl Plugin for AssistPlugin {
             }
             sessions.insert(s.sid.clone(), s);
         }
-        AssistPlugin { host, topic, sessions, children: BTreeMap::new(), tick: 0, last_prune_ms: 0 }
+        AssistPlugin { host, topic, sessions, children: BTreeMap::new(), natives: BTreeMap::new(), tick: 0, last_prune_ms: 0 }
     }
 
     fn command(&mut self, cmd: &str, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
