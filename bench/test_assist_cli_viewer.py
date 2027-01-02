@@ -50,6 +50,9 @@ def main():
     relay = subprocess.Popen([sys.executable, "-B", RELAY, "--listen", f"127.0.0.1:{rport}"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     sf = os.path.join("/tmp", f"sd-cli-viewer-{os.getpid()}.json")
+    ctl_dir = os.path.join("/tmp", f"sd-cli-viewer-ctl-{os.getpid()}")
+    import shutil
+    shutil.rmtree(ctl_dir, ignore_errors=True); os.makedirs(ctl_dir, exist_ok=True)
     try:
         for _ in range(80):
             try:
@@ -61,14 +64,32 @@ def main():
         helper = subprocess.Popen([
             sys.executable, "-B", HELPER, "--port", str(hport), "--bind", "127.0.0.1",
             "--mobile-code", CODE, "--relay-url", f"http://127.0.0.1:{rport}",
-            "--relay-code", CODE, "--relay-status-file", sf,
+            "--relay-code", CODE, "--relay-status-file", sf, "--relay-ctl-dir", ctl_dir,
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             assert wait_file(sf, 15), "helper did not register"
             assert json.load(open(sf)).get("ok") is True
             c = mod.RelayClient(f"http://127.0.0.1:{rport}", CODE)
             try:
-                r = c.call("/rtc/status", "GET", None, timeout=10.0)
+                # 主人审批：等待助手写出待确认请求后写入批准命令，再调用桌面接口
+                pend_file = os.path.join(ctl_dir, "relay-pending.json")
+                ok = False; end = time.time() + 8
+                while time.time() < end:
+                    try:
+                        if any(p.get("peer") == c.peer for p in (json.load(open(pend_file)).get("pending") or [])): ok = True; break
+                    except Exception: pass
+                    time.sleep(0.15)
+                assert ok, "pending request not delivered"
+                tmp = os.path.join(ctl_dir, f"cmd-{c.peer}.json.tmp")
+                json.dump({"peer": c.peer, "allow": True}, open(tmp, "w")); os.replace(tmp, os.path.join(ctl_dir, f"cmd-{c.peer}.json"))
+                end = time.time() + 8
+                while time.time() < end:
+                    try:
+                        r = c.call("/rtc/status", "GET", None, timeout=10.0)
+                        if r.get("status") == 200: break
+                    except RuntimeError as e:
+                        if "等待" not in str(e): raise
+                    time.sleep(0.25)
                 assert r.get("status") == 200 and r["body"].get("ok") is True and r["body"].get("webrtc") is True, r
             finally:
                 c.close()
@@ -85,6 +106,7 @@ def main():
         relay.kill(); relay.wait(timeout=3)
         try: os.remove(sf)
         except OSError: pass
+        shutil.rmtree(ctl_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

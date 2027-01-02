@@ -91,11 +91,23 @@ function handleMessage(item){
   if(m.status>=200&&m.status<300) p.resolve(m.body||{});
   else p.reject(new Error((m.body&&m.body.error)||('HTTP '+m.status)));
 }
+async function waitApproval(){
+  while(S.active){
+    const st=await relay('status',{code:S.code,peer:S.peer,token:S.token},12000);
+    if(st.approved) return true;
+    if(st.denied) throw new Error('主人已拒绝本次连接');
+    setSt('等待家里电脑主人确认连接…');
+    setDots(true,'等待确认…');
+    await sleep(1200);
+  }
+  return false;
+}
 async function pollLoop(){
   while(S.active){
     try{
       const j=await relay('poll',{code:S.code,peer:S.peer,token:S.token,wait:20},28000);
       if(!S.active) break;
+      if(j.pending){ setSt('等待家里电脑主人确认连接…'); await sleep(900); continue; }
       for(const it of j.messages||[]) handleMessage(it);
       if(j.host_online===false){ setSt('家里电脑暂时离线，等待重新上线…'); await sleep(1000); }
     }catch(e){
@@ -223,6 +235,7 @@ async function start(){
   setDots(true,'正在连接家里电脑…');
   let st=null;
   try{ st=await rpc('GET','/rtc/status',null,10000); }catch(e){ setSt('连接电脑失败：'+e.message); setDots(false); }
+  if(st&&st.view_only){ $('net').textContent='配对编号 '+S.code+' · 仅查看'; }
   try{
     if(st&&st.webrtc){ await startRTC(st); return; }
   }catch(e){
@@ -236,10 +249,19 @@ async function join(){
   if(!code){ showErr('请输入家里电脑上显示的随机编号'); return; }
   $('loginBtn').disabled=true;
   try{
-    const j=await relay('join',{code},10000);
+    const j=await relay('join',{code,name:'手机浏览器'},10000);
     S.code=j.code; S.peer=j.peer; S.token=j.peer_token; S.active=true;
     $('login').style.display='none'; $('app').style.display='flex';
     $('net').textContent='配对编号 '+code;
+    if(j.pending){
+      setDots(true,'等待确认…'); setSt('等待家里电脑主人确认连接…');
+      try{ await waitApproval(); }catch(e){
+        S.active=false; $('login').style.display='block'; $('app').style.display='none';
+        setDots(false); showErr(e.message||'连接被拒绝'); return;
+      }
+      if(!S.active) return;
+      setDots(true,'正在连接家里电脑…');
+    }
     pollLoop();
     start();
   }catch(e){

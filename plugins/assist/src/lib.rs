@@ -87,6 +87,9 @@ pub struct Session {
     /// 公网配对入口（例如 https://sdn.51pwn.com/m），手机输入随机编号即可跨网配对。
     #[serde(default)]
     pub public_url: String,
+    /// 仅查看模式：手机只能看画面，不能注入鼠标键盘、读写剪贴板或传文件。
+    #[serde(default)]
+    pub view_only: bool,
 }
 
 /// 校验 host:port 形式的本机/内网目标（仅允许回环或私有地址由策略决定，这里做基本格式校验）。
@@ -139,20 +142,33 @@ pub fn local_ipv4() -> String {
 
 /// 从参数列表中解析 `--flag value` / 位置参数。
 fn parse_args(args: &[String], flags: &[&str]) -> (Vec<String>, BTreeMap<String, String>) {
+    parse_args_ex(args, flags, &[])
+}
+
+/// 解析 `--key value`（value_flags）与无值开关（bool_flags）；布尔开关不会吞掉后面的 `--public` 等选项。
+fn parse_args_ex(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> (Vec<String>, BTreeMap<String, String>) {
     let mut pos = Vec::new();
     let mut map = BTreeMap::new();
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if let Some(k) = a.strip_prefix("--") {
-            if flags.contains(&k) {
-                if let Some(v) = args.get(i + 1) {
-                    map.insert(k.to_string(), v.clone());
-                    i += 2;
-                    continue;
+            if bool_flags.contains(&k) {
+                map.insert(k.to_string(), "1".into());
+            } else if value_flags.contains(&k) {
+                match args.get(i + 1) {
+                    Some(v) if !v.starts_with("--") => {
+                        map.insert(k.to_string(), v.clone());
+                        i += 2;
+                        continue;
+                    }
+                    _ => {
+                        map.insert(k.to_string(), "1".into());
+                    }
                 }
+            } else {
+                map.insert(k.to_string(), "1".into());
             }
-            map.insert(k.to_string(), "1".into());
         } else {
             pos.push(a.clone());
         }
@@ -224,7 +240,7 @@ impl AssistPlugin {
         cx.effect(eff_gossip_send(&self.topic, v));
     }
 
-    fn spawn_helper(&self, sid: &str, token: &str, mobile_code: Option<&str>, relay_url: Option<&str>) -> Result<(String, String, Child), String> {
+    fn spawn_helper(&self, sid: &str, token: &str, mobile_code: Option<&str>, relay_url: Option<&str>, view_only: bool) -> Result<(String, String, Child), String> {
         let dir = std::path::PathBuf::from(self.host.storage_dir());
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建子模块数据目录失败: {e}"))?;
         let script = dir.join("assist_helper.py");
@@ -247,6 +263,9 @@ impl AssistPlugin {
             .arg("--turn-pass")
             .arg(token);
         let mut relay_status_path: Option<std::path::PathBuf> = None;
+        if view_only {
+            cmd.arg("--view-only");
+        }
         if let Some(code) = mobile_code {
             // 手机模式：显式监听所有网卡，配对码开启后才允许访问画面/输入接口。
             cmd.arg("--bind").arg("0.0.0.0").arg("--mobile-code").arg(code);
@@ -254,9 +273,14 @@ impl AssistPlugin {
                 // 公网配对：由本机助手主动连到 demo 中继登记随机编号，手机无需直连本机端口。
                 let sp = dir.join(format!("relay-{sid}.json"));
                 let _ = std::fs::remove_file(&sp);
+                // 审批控制目录：助手写入待确认列表，主界面写入批准/拒绝命令，由助手转交中继。
+                let ctl = self.relay_ctl_dir(sid);
+                let _ = std::fs::remove_dir_all(&ctl);
+                let _ = std::fs::create_dir_all(&ctl);
                 cmd.arg("--relay-url").arg(url)
                     .arg("--relay-code").arg(code)
-                    .arg("--relay-status-file").arg(&sp);
+                    .arg("--relay-status-file").arg(&sp)
+                    .arg("--relay-ctl-dir").arg(&ctl);
                 relay_status_path = Some(sp);
             }
         }
@@ -330,6 +354,36 @@ impl AssistPlugin {
         Ok((format!("127.0.0.1:{port}"), if ready_turn { format!("127.0.0.1:{turn_port}") } else { String::new() }, child))
     }
 
+    fn relay_ctl_dir(&self, sid: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(self.host.storage_dir()).join(format!("relay-ctl-{sid}"))
+    }
+
+    fn relay_pending_for(&self, sid: &str) -> Vec<Value> {
+        let fp = self.relay_ctl_dir(sid).join("relay-pending.json");
+        let Ok(txt) = std::fs::read_to_string(fp) else { return Vec::new() };
+        let Ok(v) = serde_json::from_str::<Value>(&txt) else { return Vec::new() };
+        v.get("pending").and_then(Value::as_array).cloned().unwrap_or_default()
+    }
+
+    fn cmd_approval(&mut self, args: &[String], allow: bool) -> Result<Value, String> {
+        let sid = args.first().ok_or("用法: assist mobile-approve <sid> <peer>")?;
+        let peer = args.get(1).ok_or("缺少待确认连接的 peer")?;
+        if peer.is_empty() || peer.len() > 64 || !peer.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err("非法的连接标识".into());
+        }
+        let Some(s) = self.sessions.get(sid) else { return Err(format!("未找到手机会话 {sid}")) };
+        if s.kind != "mobile" || s.public_url.is_empty() {
+            return Err("该会话不是公网手机远程".into());
+        }
+        let ctl = self.relay_ctl_dir(sid);
+        std::fs::create_dir_all(&ctl).map_err(|e| format!("创建审批目录失败: {e}"))?;
+        let fp = ctl.join(format!("cmd-{peer}.json"));
+        let tmp = ctl.join(format!("cmd-{peer}.json.tmp"));
+        std::fs::write(&tmp, json!({"peer": peer, "allow": allow}).to_string()).map_err(|e| format!("写入审批命令失败: {e}"))?;
+        std::fs::rename(&tmp, &fp).map_err(|e| format!("提交审批命令失败: {e}"))?;
+        Ok(json!({"ok": true, "sid": sid, "peer": peer, "approved": allow}))
+    }
+
     fn kill_helper(&mut self, sid: &str) {
         if let Some(mut c) = self.children.remove(sid) {
             let _ = c.kill();
@@ -361,7 +415,7 @@ impl AssistPlugin {
             }
             (t, String::new(), None)
         } else {
-            let (target, turn, child) = self.spawn_helper(&sid, &token, None, None)?;
+            let (target, turn, child) = self.spawn_helper(&sid, &token, None, None, false)?;
             (target, turn, Some(child))
         };
         let sess = Session {
@@ -384,6 +438,7 @@ impl AssistPlugin {
             mobile_code: String::new(),
             mobile_url: String::new(),
             public_url: String::new(),
+            view_only: false,
         };
         if let Some(c) = child {
             self.children.insert(sid.clone(), c);
@@ -399,7 +454,8 @@ impl AssistPlugin {
 
     /// 开启“手机远程访问”：生成/设置配对码，启动仅本机/局域网可访问的移动端远程桌面网关。
     fn cmd_mobile(&mut self, args: &[String], cx: &mut Ctx) -> Result<Value, String> {
-        let (pos, flags) = parse_args(args, &["code", "public"]);
+        let (pos, flags) = parse_args_ex(args, &["code", "public"], &["view-only"]);
+        let view_only = flags.contains_key("view-only");
         let relay_url: Option<String> = match flags.get("public").map(|s| s.trim()) {
             None => None,
             Some("") | Some("1") => Some("https://sdn.51pwn.com".to_string()),
@@ -433,7 +489,7 @@ impl AssistPlugin {
         }
         let sid = format!("mb-{}", self.host.random_hex(6));
         let token = self.host.random_hex(16);
-        let (target, turn_service, child) = self.spawn_helper(&sid, &token, Some(&code), relay_url.as_deref())?;
+        let (target, turn_service, child) = self.spawn_helper(&sid, &token, Some(&code), relay_url.as_deref(), view_only)?;
         let port = target.rsplit(':').next().unwrap_or("0").to_string();
         let mobile_url = format!("http://{}:{}/m", local_ipv4(), port);
         let public_url = relay_url.as_ref().map(|u| format!("{u}/m")).unwrap_or_default();
@@ -458,16 +514,18 @@ impl AssistPlugin {
             mobile_code: code,
             mobile_url,
             public_url,
+            view_only,
         };
         self.children.insert(sid.clone(), child);
         self.sessions.insert(sid.clone(), sess.clone());
         self.save();
         cx.effect(eff_notify("assist/sessions", json!({"action": "mobile_started", "sid": sid, "mobile_url": sess.mobile_url})));
         let mut out = self.session_view(&sess);
+        let mode = if view_only { "（仅查看模式）" } else { "" };
         out["message"] = if sess.public_url.is_empty() {
-            json!("手机远程已开启：同一 Wi-Fi 下用手机打开下方地址并输入配对码；跨网可改用「开启公网手机远程（无需域名）」")
+            json!(format!("手机远程已开启{mode}：同一 Wi-Fi 下用手机打开下方地址并输入配对码；跨网可改用「开启公网手机远程（无需域名）」"))
         } else {
-            json!(format!("公网手机远程已开启：手机跨网打开 {} 输入随机编号 {} 即可配对；同一 Wi-Fi 也可打开下方局域网地址", sess.public_url, sess.mobile_code))
+            json!(format!("公网手机远程已开启{mode}：手机跨网打开 {} 输入随机编号 {} 发起连接，需要在本页面点击「批准」后手机才能看到画面；同一 Wi-Fi 也可打开下方局域网地址", sess.public_url, sess.mobile_code))
         };
         Ok(out)
     }
@@ -610,6 +668,10 @@ impl AssistPlugin {
             v["mobile_url"] = json!(s.mobile_url);
             v["mobile_code"] = json!(s.mobile_code);
             v["public_url"] = json!(s.public_url);
+            v["view_only"] = json!(s.view_only);
+            if !s.public_url.is_empty() {
+                v["pending"] = json!(self.relay_pending_for(&s.sid));
+            }
         }
         if s.role == "viewer" {
             v["remote"] = json!(s.peer);
@@ -664,6 +726,7 @@ impl AssistPlugin {
                     mobile_code: String::new(),
                     mobile_url: String::new(),
                     public_url: String::new(),
+                    view_only: false,
                 };
                 self.sessions.insert(sid.clone(), sess.clone());
                 self.save();
@@ -846,8 +909,10 @@ impl Plugin for AssistPlugin {
                 let sid = args.first().ok_or("用法: assist end <sid>")?;
                 self.cmd_end(sid, cx)
             }
+            "mobile-approve" => self.cmd_approval(args, true),
+            "mobile-deny" => self.cmd_approval(args, false),
             "sessions" | "list" | "ls" => Ok(self.cmd_sessions()),
-            other => Err(format!("未知命令: {other}（可用: invite, join/connect, accept, decline, mobile, end, sessions, info, meta, ui）")),
+            other => Err(format!("未知命令: {other}（可用: invite, join/connect, accept, decline, mobile, mobile-approve, mobile-deny, end, sessions, info, meta, ui）")),
         }
     }
 
@@ -935,6 +1000,16 @@ mod tests {
         assert_eq!(c.len(), 8);
         assert!(c.chars().all(|x| x.is_ascii_digit()));
         assert!(valid_mobile_code(&c));
+    }
+
+    #[test]
+    fn parses_mobile_view_only_flag() {
+        let args: Vec<String> = ["--code", "12345678", "--public", "--view-only"].iter().map(|s| s.to_string()).collect();
+        let (pos, flags) = parse_args_ex(&args, &["code", "public"], &["view-only"]);
+        assert!(pos.is_empty());
+        assert_eq!(flags.get("code").unwrap(), "12345678");
+        assert!(flags.contains_key("public"));
+        assert!(flags.contains_key("view-only"));
     }
 
     #[test]

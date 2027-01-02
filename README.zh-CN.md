@@ -367,7 +367,7 @@ stardust mplay reset
 
 在聊天头像/消息上右键（或控制台任意位置右键）→「发起远程协助」，或在模块表单里填写对方节点 ID。发起方启动只监听 127.0.0.1 的本机远程桌面网关（内嵌助手提供实时 MJPEG 画面 + 鼠标/键盘注入，需要 Python 3），并发出加密 gossip 邀请（会话 `sid` + 一次性 `token`）。对方通过 SSE 实时收到邀请浮层，点击「接受并打开画面」后，其本机回环端口经加密 P2P 应用流映射到发起方本地服务；发起方子模块校验 `sid + token + 对端节点 ID` 后才接通。无需额外密码，接受动作即授权。结束会话会杀掉本地助手并关闭映射。全部功能由本子模块实现，核心只提供通用 `SD.core.contextMenu.register()` 右键菜单注册表和流桥接。macOS 首次注入输入需给终端/星尘之网开「辅助功能」权限（或安装 `cliclick`）；Linux 需 `scrot`/`import` + `xdotool`；Windows 使用 PowerShell。
 
-**无需域名的手机远程控制。** 在控制台点击「开启公网手机远程（无需域名）」，或运行 `stardust assist mobile --public`；家里电脑本机助手会向 Demo 配对中继 `https://sdn.51pwn.com` 登记一个 8 位随机编号。手机浏览器打开 `https://sdn.51pwn.com/m` 输入该编号即可控制桌面：优先走 WebRTC H.264 点对点画面与触摸操作，WebRTC 不可用或 NAT 打洞失败时自动回退为经中继轮询 `/frame` 的省流 JPEG 模式。中继只在内存保存房间与小型信令/输入信封，不写磁盘、不记录编号、不执行命令、不代理任意地址，只转发 `/rtc/*`、`/input`、`/clipboard`、`/config`、`/frame`、`/health` 白名单接口；手机键盘面板还提供 Esc/Tab/回车/退格/复制/粘贴/撤销/切窗快捷键按钮。详见 [docs/ASSIST_MOBILE.zh-CN.md](docs/ASSIST_MOBILE.zh-CN.md)。
+**无需域名的手机远程控制。** 在控制台点击「开启公网手机远程（无需域名）」，或运行 `stardust assist mobile --public`；家里电脑本机助手会向 Demo 配对中继 `https://sdn.51pwn.com` 登记一个 8 位随机编号。手机浏览器打开 `https://sdn.51pwn.com/m` 输入该编号后会先进入「等待主人确认」：**只有家里电脑的主人在控制台「远程协助」卡片点击「批准」后，手机才能拿到画面并操作**（只知道编号无法连接，陌生请求可点「拒绝」）。开启时可勾选「仅查看」（或 `--view-only`），此时手机只能看画面，鼠标键盘注入、剪贴板与文件传输都会被本机助手拒绝。批准后优先走 WebRTC H.264 点对点画面与触摸操作，WebRTC 不可用或 NAT 打洞失败时自动回退为经中继轮询 `/frame` 的省流 JPEG 模式。中继只在内存保存房间与小型信令/输入信封，不写磁盘、不记录编号、不执行命令、不代理任意地址，只转发 `/rtc/*`、`/input`、`/clipboard`、`/config`、`/frame`、`/health` 白名单接口；手机键盘面板还提供 Esc/Tab/回车/退格/复制/粘贴/撤销/切窗快捷键按钮。详见 [docs/ASSIST_MOBILE.zh-CN.md](docs/ASSIST_MOBILE.zh-CN.md)。
 
 **浏览器查看器的快捷键支持。** 查看器提供两种发送远端快捷键的方式：(1)「键盘捕获」— 开启后点击画面区，再按 `Ctrl+C`、`Ctrl+Shift+Tab`、`Alt+F4` 等，浏览器阻止默认行为，本机助手在操作系统层用组合键注入（macOS 需要「辅助功能」权限）；(2)「组合键发送」— 预设按钮 + 自定义输入（`ctrl+shift+tab`、`cmd+space`、`f5` 等），用于绕过浏览器/系统保留的快捷键（`Cmd+W`、`Cmd+Q`、`Cmd+Space`、`Ctrl+W`、`Ctrl+T` 等）。Windows 的 `Ctrl+Alt+Delete` 属于安全注意序列，普通用户态远程工具无法注入。
 
@@ -382,7 +382,9 @@ stardust assist accept <sid>            # 建立本地回环映射，返回 loca
 stardust assist decline <sid>
 stardust assist end <sid>
 stardust assist mobile [--code <对码>] [--public [https://sdn.51pwn.com]]
-                                        # 开启局域网/公网手机远程，留空自动生成 8 位随机编号
+                                        # 开启局域网/公网手机远程，留空自动生成 8 位随机编号；可加 --view-only 仅查看
+stardust assist mobile-approve <sid> <peer>   # 批准一个待确认的公网手机/CLI 连接请求
+stardust assist mobile-deny <sid> <peer>      # 拒绝待确认请求
 stardust assist join <对码> [--server https://sdn.51pwn.com]
 stardust assist connect <对码> [--server https://sdn.51pwn.com]
                                         # 命令行原生窗口查看器：捕获应用级快捷键，无需浏览器

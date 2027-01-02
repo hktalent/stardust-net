@@ -3,6 +3,7 @@
     <h3><span data-i="assist.mobileTitle">手机远程控制这台电脑</span> <span class="sub" data-i="assist.mobileSub">提前设好配对码，手机浏览器打开即可看桌面并操作（移动端极致压缩画面）</span></h3>
     <div class="row" style="margin-bottom:8px">
       <input type="text" id="as-mobile-code" maxlength="32" data-i-ph="assist.mobileCodePh" placeholder="配对码（6~32 位字母数字，留空自动生成）" style="flex:1">
+      <label class="row" style="gap:4px;align-items:center;white-space:nowrap" title="勾选后手机只能看画面，不能移动鼠标、打字、读写剪贴板或传文件"><input type="checkbox" id="as-mobile-viewonly" style="flex:0 0 auto"><span data-i="assist.mobileViewOnly">仅查看</span></label>
       <button class="primary" onclick="assistMobileStart()" data-i="assist.mobileStart">开启手机远程</button>
       <button class="primary" onclick="assistMobileStart(true)" data-i="assist.mobilePublicStart">开启公网手机远程</button>
     </div>

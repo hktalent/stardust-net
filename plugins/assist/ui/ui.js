@@ -28,13 +28,31 @@ function renderAssistMobile(list){
     <div><b>${esc(t('assist.mobileCode'))}：</b><span class="as-code">${esc(m.mobile_code||'')}</span> <button class="sm ghost" onclick="assistCopy('${q(m.mobile_code||'')}', '${q(t('assist.copied'))}')">${esc(t('assist.copy'))}</button>
       <button class="sm danger" style="margin-left:6px" onclick="assistEnd(decodeURIComponent('${q(m.sid)}'))">${esc(t('assist.mobileStop'))}</button></div>
     <div class="hint">${esc(t('assist.mobileOpenHint'))}</div>
+    ${(m.pending && m.pending.length) ? `<div class="as-pending" style="margin-top:10px;padding:10px;border:1px solid #f59e0b;border-radius:8px">
+      <div><b>${esc(t('assist.mobilePendingTitle'))}</b></div>
+      <div class="hint">${esc(t('assist.mobilePendingHint'))}</div>
+      ${m.pending.map(p => `<div class="row" style="gap:6px;align-items:center;margin-top:6px">
+        <span style="flex:1">${esc(t('assist.mobilePendingItem', {name: p.name || '?', peer: p.peer || '?'}))}</span>
+        <button class="sm primary" onclick="assistMobileApprove(decodeURIComponent('${q(m.sid)}'), decodeURIComponent('${q(p.peer||'')}'), true)">${esc(t('assist.mobileApprove'))}</button>
+        <button class="sm danger" onclick="assistMobileApprove(decodeURIComponent('${q(m.sid)}'), decodeURIComponent('${q(p.peer||'')}'), false)">${esc(t('assist.mobileDeny'))}</button>
+      </div>`).join('')}
+    </div>` : ''}
   </div>`;
 }
+window.assistMobileApprove = async (sid, peer, allow) => {
+  try{
+    await call('assist', allow ? 'mobile-approve' : 'mobile-deny', sid, peer);
+    toast(allow ? t('assist.mobileApproved') : t('assist.mobileDenied'), 'ok');
+    await refreshAssist();
+  }catch(e){ toast(e.message, 'err'); }
+};
 window.assistMobileStart = async (publicMode) => {
   const el = $('as-mobile-code');
   const code = el ? el.value.trim() : '';
+  const vo = $('as-mobile-viewonly');
   try{
     const args = ['mobile']; if(code) args.push('--code', code);
+    if(vo && vo.checked) args.push('--view-only');
     if(publicMode) args.push('--public', 'https://sdn.51pwn.com');
     const r = await call('assist', ...args);
     if(el) el.value = '';

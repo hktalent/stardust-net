@@ -88,7 +88,7 @@ class RelayClient:
         return rpc(self.base, payload, timeout=timeout)
 
     def join(self):
-        st, j = self._rpc({"op": "join", "code": self.code})
+        st, j = self._rpc({"op": "join", "code": self.code, "name": "桌面查看器（CLI）"})
         if st != 200 or not j.get("ok"):
             raise RuntimeError(str(j.get("error") or ("HTTP %s" % st)))
         self.peer = j["peer"]
@@ -110,6 +110,10 @@ class RelayClient:
                         time.sleep(1.0)
                         continue
                 if st == 200 and j.get("ok"):
+                    if j.get("pending"):
+                        self.last_error = "等待家里电脑主人确认连接"
+                        time.sleep(0.6)
+                        continue
                     self.last_error = ""
                     for m in j.get("messages") or []:
                         msg = m.get("msg") if isinstance(m.get("msg"), dict) else {}

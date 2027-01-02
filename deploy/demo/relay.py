@@ -110,9 +110,60 @@ def process(req):
                 return 429, {"ok": False, "error": "该编号连接数已满"}
             pid = "p-" + secrets.token_hex(6)
             ptoken = secrets.token_urlsafe(24)
-            room.peers[pid] = {"token": ptoken, "last": now, "q": []}
+            # 审批制：知道编号也只能进入“待确认”，必须由家里电脑的主人批准后才放行信令/输入。
+            room.peers[pid] = {"token": ptoken, "last": now, "q": [], "approved": False, "denied": False}
+            room.host_queue.append({
+                "id": secrets.token_hex(8), "from": "system",
+                "msg": {"kind": "join_request", "peer": pid,
+                        "name": str(req.get("name") or "手机/远程查看器")[:48]},
+                "ts": now,
+            })
+            trim_queue_locked(room.host_queue, now)
+            cv.notify_all()
             return 200, {"ok": True, "code": code, "peer": pid, "peer_token": ptoken,
-                         "host_name": room.host_name, "host_online": True}
+                         "pending": True, "host_name": room.host_name, "host_online": True}
+
+    if op == "approve":
+        code = str(req.get("code") or "")
+        peer = str(req.get("peer") or "")
+        token = str(req.get("token") or "")
+        allow = bool(req.get("allow", True))
+        with cv:
+            auth, err = auth_room_locked(code, "host", token)
+            if err:
+                return 403, {"ok": False, "error": err}
+            room, _ = auth
+            target = room.peers.get(peer)
+            if not target:
+                return 404, {"ok": False, "error": "该连接请求已失效"}
+            target["last"] = now
+            if allow:
+                target["approved"] = True
+                target["denied"] = False
+            else:
+                target["denied"] = True
+                target["approved"] = False
+            cv.notify_all()
+            return 200, {"ok": True, "peer": peer, "approved": allow}
+
+    if op == "status":
+        code = str(req.get("code") or "")
+        peer = str(req.get("peer") or "")
+        token = str(req.get("token") or "")
+        with cv:
+            auth, err = auth_room_locked(code, peer, token)
+            if err:
+                return 403, {"ok": False, "error": err}
+            room, who = auth
+            if who == "host":
+                return 200, {"ok": True, "host_online": True}
+            p = room.peers.get(who)
+            if not p:
+                return 404, {"ok": False, "error": "连接已结束"}
+            p["last"] = now
+            return 200, {"ok": True, "pending": not p["approved"] and not p["denied"],
+                         "approved": p["approved"], "denied": p["denied"],
+                         "host_online": host_online(room, now)}
 
     if op == "send":
         code = str(req.get("code") or "")
@@ -136,9 +187,14 @@ def process(req):
             else:
                 if to != "host":
                     return 403, {"ok": False, "error": "只能发送给配对的电脑"}
+                p = room.peers[sender]
+                if p.get("denied"):
+                    return 403, {"ok": False, "error": "主人已拒绝本次连接"}
+                if not p.get("approved"):
+                    return 403, {"ok": False, "error": "等待主人确认连接", "pending": True}
                 if not host_online(room, now):
                     return 404, {"ok": False, "error": "家里电脑已离线"}
-                room.peers[sender]["last"] = now
+                p["last"] = now
                 q = room.host_queue
             q.append({"id": secrets.token_hex(8), "from": sender, "msg": msg, "ts": now})
             trim_queue_locked(q, now)
@@ -163,6 +219,21 @@ def process(req):
                 room.host_last = time.time()
             else:
                 room.peers[who]["last"] = time.time()
+            if who != "host":
+                p = room.peers.get(who)
+                if not p:
+                    return 404, {"ok": False, "error": "连接已结束"}
+                while not p["approved"] and not p["denied"] and host_online(room, now):
+                    rem = deadline - time.time()
+                    if rem <= 0:
+                        break
+                    p["last"] = time.time()
+                    cv.wait(timeout=min(rem, 1.0))
+                if p["denied"]:
+                    return 403, {"ok": False, "error": "主人已拒绝本次连接"}
+                if not p["approved"]:
+                    return 200, {"ok": True, "messages": [], "pending": True,
+                                 "host_online": host_online(room, now), "peers": len(room.peers)}
             q = room.host_queue if who == "host" else room.peers[who]["q"]
             while True:
                 trim_queue_locked(q, time.time())

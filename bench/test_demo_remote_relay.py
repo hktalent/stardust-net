@@ -39,10 +39,18 @@ def wait_health(port, timeout=8):
 
 
 def main():
+    # 手机页必须呈现“等待主人确认”，而不是输入编号后直接进入桌面
+    mhtml = open(os.path.join(ROOT, "deploy", "demo", "site", "m.html"), encoding="utf-8").read()
+    assert "等待家里电脑主人确认连接" in mhtml and "waitApproval" in mhtml
+    uijs = open(os.path.join(ROOT, "plugins", "assist", "ui", "ui.js"), encoding="utf-8").read()
+    assert "assistMobileApprove" in uijs and "mobile-approve" in uijs
     rport = free_port(); hport = free_port()
     relay = subprocess.Popen([sys.executable, "-B", RELAY, "--listen", f"127.0.0.1:{rport}"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     status_file = os.path.join("/tmp", f"sd-relay-test-{os.getpid()}.json")
+    ctl_dir = os.path.join("/tmp", f"sd-relay-ctl-{os.getpid()}")
+    import shutil
+    shutil.rmtree(ctl_dir, ignore_errors=True); os.makedirs(ctl_dir, exist_ok=True)
     try:
         assert wait_health(rport), "relay did not start"
         try: os.remove(status_file)
@@ -51,6 +59,7 @@ def main():
             sys.executable, "-B", HELPER, "--port", str(hport), "--bind", "127.0.0.1",
             "--mobile-code", CODE, "--relay-url", f"http://127.0.0.1:{rport}",
             "--relay-code", CODE, "--relay-status-file", status_file,
+            "--relay-ctl-dir", ctl_dir,
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             deadline = time.time() + 15
@@ -66,9 +75,34 @@ def main():
             st, j = rpc(rport, {"op": "join", "code": CODE})
             assert st == 200 and j.get("ok"), (st, j)
             peer, tok = j["peer"], j["peer_token"]
+            assert j.get("pending") is True, j
             # 手机不能直接向其他手机发消息
             st, j = rpc(rport, {"op": "send", "code": CODE, "peer": peer, "token": tok, "to": "other", "msg": {"rid": "x"}})
             assert st == 403, (st, j)
+            # 未获主人批准前，手机不能发信令/输入（只知道编号也无法连接）
+            st, j = rpc(rport, {"op": "send", "code": CODE, "peer": peer, "token": tok, "to": "host",
+                                "msg": {"rid": "early", "method": "GET", "path": "/rtc/status", "body": None}})
+            assert st == 403 and j.get("pending") is True, (st, j)
+            # 家里电脑助手收到待确认请求并写入审批列表
+            pend_file = os.path.join(ctl_dir, "relay-pending.json")
+            pending = []; deadline = time.time() + 8
+            while time.time() < deadline:
+                try:
+                    pending = json.load(open(pend_file)).get("pending") or []
+                except Exception:
+                    pending = []
+                if any(p.get("peer") == peer for p in pending): break
+                time.sleep(0.15)
+            assert any(p.get("peer") == peer for p in pending), (pending, peer)
+            # 所有者批准
+            tmp = os.path.join(ctl_dir, f"cmd-{peer}.json.tmp")
+            json.dump({"peer": peer, "allow": True}, open(tmp, "w")); os.replace(tmp, os.path.join(ctl_dir, f"cmd-{peer}.json"))
+            approved = False; deadline = time.time() + 10
+            while time.time() < deadline:
+                st, sj = rpc(rport, {"op": "status", "code": CODE, "peer": peer, "token": tok})
+                if st == 200 and sj.get("approved"): approved = True; break
+                time.sleep(0.2)
+            assert approved, "peer was not approved in time"
             rid = "relay-test-1"
             rpc(rport, {"op": "send", "code": CODE, "peer": peer, "token": tok, "to": "host",
                         "msg": {"rid": rid, "method": "GET", "path": "/rtc/status", "body": None}})
@@ -104,6 +138,7 @@ def main():
         except Exception: pass
         try: os.remove(status_file)
         except OSError: pass
+        shutil.rmtree(ctl_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

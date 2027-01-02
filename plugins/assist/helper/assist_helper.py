@@ -140,6 +140,8 @@ def cfg_update(**kw):
 # 手机远程访问（移动端配对码 + 会话 Cookie + 独立压缩码流）
 # ---------------------------------------------------------------------------
 MOBILE_CODE = ""
+# 权限模式：True 时手机只能看画面，不能注入鼠标键盘、改剪贴板或上传/下载文件。
+MOBILE_VIEW_ONLY = False
 # 公网配对中继模式：由本机助手主动连接 demo 的中继服务，手机无需能直连家里电脑。
 RELAY_INTERNAL_TOKEN = secrets.token_hex(24)
 LOCAL_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -1670,10 +1672,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {
                 "ok": True, "webrtc": HAS_WEBRTC, "ice_servers": ice_servers_browser(),
                 "sessions": len(_rtc.sessions) if _rtc else 0,
-                "capture": CAPTURE.mode, "config": {"max_width": cfg_get("max_width", 0), "fps": cfg_get("fps", 8), "bitrate": cfg_get("bitrate", 1200)},
+                "capture": CAPTURE.mode, "view_only": MOBILE_VIEW_ONLY, "config": {"max_width": cfg_get("max_width", 0), "fps": cfg_get("fps", 8), "bitrate": cfg_get("bitrate", 1200)},
             })
             return
         if path == "/clipboard":
+            if MOBILE_VIEW_ONLY:
+                self._json(403, {"ok": False, "error": "当前为仅查看模式，剪贴板不可用"})
+                return
             ok, text = get_clipboard()
             self._json(200 if ok else 500, {"ok": ok, "text": text if ok else "", "error": "" if ok else text})
             return
@@ -1837,6 +1842,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not auth_request_ok(self, path, qs):
             self._json(401, {"ok": False, "error": "pairing code required"})
+            return
+        if MOBILE_VIEW_ONLY and (path in ("/input", "/clipboard") or path == "/file" or path.startswith("/file/")):
+            # 读掉请求体，避免 keep-alive 连接上残留数据影响下一次请求
+            try:
+                n = int(self.headers.get("Content-Length", "0") or 0)
+                if 0 < n <= 8 * 1024 * 1024:
+                    self.rfile.read(n)
+            except Exception:
+                pass
+            self._json(403, {"ok": False, "error": "当前为仅查看模式：仅可观看画面"})
             return
         if path == "/config":
             try:
@@ -2497,7 +2512,65 @@ def _relay_proxy_one(base, code, host_token, local_base, item):
         pass
 
 
-def relay_loop(port, code, relay_url, status_file):
+def _ctl_atomic(path, obj):
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _relay_ctl_process(base, code, host_token, ctl_dir, pending):
+    """处理桌面端写入的审批命令（cmd-<peer>.json），并同步待确认列表。"""
+    if not ctl_dir:
+        return
+    try:
+        names = [n for n in os.listdir(ctl_dir) if n.startswith("cmd-") and n.endswith(".json")]
+    except Exception:
+        names = []
+    changed = False
+    for n in names:
+        fp = os.path.join(ctl_dir, n)
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                cmd = json.load(f)
+        except Exception:
+            cmd = {}
+        peer = str(cmd.get("peer") or "")
+        allow = bool(cmd.get("allow", False))
+        try:
+            os.remove(fp)
+        except Exception:
+            pass
+        if not peer:
+            continue
+        try:
+            st, j = _http_json(base + "/api/remote/rpc", {
+                "op": "approve", "code": code, "peer": peer, "token": host_token, "allow": allow,
+            }, timeout=10.0)
+            if st == 200 and j.get("ok"):
+                pending.pop(peer, None)
+                changed = True
+        except Exception:
+            pass
+    if changed:
+        _ctl_atomic(os.path.join(ctl_dir, "relay-pending.json"), {"pending": list(pending.values())})
+
+
+def relay_loop(port, code, relay_url, status_file, ctl_dir=""):
+    pending = {}
+
+    def publish_pending():
+        if not ctl_dir:
+            return
+        items = sorted(pending.values(), key=lambda x: x.get("ts", 0))
+        _ctl_atomic(os.path.join(ctl_dir, "relay-pending.json"), {"pending": items})
+
     base = relay_url.rstrip("/")
     local_base = "http://127.0.0.1:%d" % port
     sys.stderr.write("[assist relay] starting code=%s url=%s\n" % (code, base))
@@ -2528,11 +2601,14 @@ def relay_loop(port, code, relay_url, status_file):
         return
     _write_relay_status(status_file, {"ok": True, "code": code, "public_url": base + "/m"})
     consecutive_errors = 0
+    if ctl_dir:
+        _ctl_atomic(os.path.join(ctl_dir, "relay-pending.json"), {"pending": []})
     while True:
         try:
+            _relay_ctl_process(base, code, host_token, ctl_dir, pending)
             st, j = _http_json(base + "/api/remote/rpc", {
-                "op": "poll", "code": code, "peer": "host", "token": host_token, "wait": 20,
-            }, timeout=30.0)
+                "op": "poll", "code": code, "peer": "host", "token": host_token, "wait": 3,
+            }, timeout=15.0)
             if st in (403, 404):
                 # 中继重启或房间过期：重新注册同一编号
                 nt, ne = register()
@@ -2549,7 +2625,17 @@ def relay_loop(port, code, relay_url, status_file):
                 continue
             consecutive_errors = 0
             for item in j.get("messages") or []:
+                if item.get("from") == "system":
+                    m = item.get("msg") if isinstance(item.get("msg"), dict) else {}
+                    if m.get("kind") == "join_request" and m.get("peer"):
+                        peer = str(m.get("peer"))
+                        pending[peer] = {"peer": peer, "name": str(m.get("name") or "手机/远程查看器")[:48],
+                                         "ts": time.time(), "host_name": platform.node() or "home-pc"}
+                        publish_pending()
+                    continue
                 _relay_proxy_one(base, code, host_token, local_base, item)
+            if ctl_dir:
+                _relay_ctl_process(base, code, host_token, ctl_dir, pending)
         except Exception:
             time.sleep(1.5)
 
@@ -2565,9 +2651,13 @@ def main():
     ap.add_argument("--relay-url", default="", help="公网配对中继地址，例如 https://sdn.51pwn.com")
     ap.add_argument("--relay-code", default="", help="在中继上登记的随机编号")
     ap.add_argument("--relay-status-file", default="", help="中继注册结果状态文件（供子模块读取）")
+    ap.add_argument("--relay-ctl-dir", default="", help="公网配对审批控制目录（待确认列表/批准/拒绝）")
+    ap.add_argument("--view-only", action="store_true", help="仅查看模式：手机只能看画面，不能控制鼠标键盘或传文件")
     args = ap.parse_args()
     if args.mobile_code:
         set_mobile_code(args.mobile_code)
+    global MOBILE_VIEW_ONLY
+    MOBILE_VIEW_ONLY = bool(args.view_only)
     if args.turn_port > 0 and args.turn_user and args.turn_pass:
         try:
             ts = TurnServer(args.bind, args.turn_port, args.turn_user, args.turn_pass)
@@ -2578,7 +2668,7 @@ def main():
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     srv.daemon_threads = True
     if args.relay_url and args.relay_code:
-        threading.Thread(target=relay_loop, args=(args.port, args.relay_code, args.relay_url, args.relay_status_file), daemon=True).start()
+        threading.Thread(target=relay_loop, args=(args.port, args.relay_code, args.relay_url, args.relay_status_file, args.relay_ctl_dir), daemon=True).start()
     try:
         srv.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
