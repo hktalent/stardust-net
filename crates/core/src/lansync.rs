@@ -1855,6 +1855,20 @@ pub async fn info_cli(peer: String, token: String, json_out: bool) -> anyhow::Re
     Ok(0)
 }
 
+/// 供主程序 Web 控制台调用：向对方 `/v1/status` 查询状态，返回原始 JSON（不包含任何本地口令）。
+pub async fn query_status(peer: &str, token: &str) -> Result<Value, String> {
+    let p = parse_peer(peer)?;
+    let (status, headers, mut rd) = send_request(&p, token, "GET", "/v1/status", &[], ReqBody::None).await?;
+    let v = read_resp_json(&mut rd, &headers).await.unwrap_or_else(|e| json!({"ok": false, "error": e}));
+    if status == 200 && v.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(v)
+    } else if status == 401 {
+        Err("同步口令错误或缺失（HTTP 401）".into())
+    } else {
+        Err(format!("查询失败（HTTP {status}）: {}", v.get("error").and_then(Value::as_str).unwrap_or("未知错误")))
+    }
+}
+
 /// 查询对方同步状态与最近一次进度，并给出状态面板地址。
 pub async fn status_cli(peer: String, token: String, json_out: bool) -> anyhow::Result<i32> {
     let token = if token.trim().is_empty() { std::env::var("STARDUST_LANSYNC_TOKEN").unwrap_or_default() } else { token };

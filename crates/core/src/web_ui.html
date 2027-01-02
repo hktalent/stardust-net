@@ -197,6 +197,7 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       <div class="nav-sep" data-i="nav.sec.core">主程序</div>
       <div class="nav-item" data-view="policy"><div class="ic">🛡</div><span data-i="nav.policy">安全与权限</span></div>
       <div class="nav-item" data-view="config"><div class="ic">⚙</div><span data-i="nav.config">设备设置</span></div>
+      <div class="nav-item" data-view="lansync"><div class="ic">⇅</div><span data-i="nav.lansync">同网络同步</span></div>
       <div class="nav-item" data-view="net"><div class="ic">🌐</div><span data-i="nav.net">加速节点与升级</span></div>
     </nav>
     <div class="side-foot">
@@ -295,6 +296,14 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
 
       <!-- ============ Plugin views (injected by loaded submodules) ============ -->
       <div id="plugin-views"></div>
+
+      <!-- ============ LAN Sync (same-network direct sync, e.g. NAS) ============ -->
+      <section class="view" id="view-lansync">
+        <div class="card" style="margin-bottom:16px">
+          <h3><span data-i="ln.title">同网络直连同步（如家里 NAS）</span> <span class="sub" data-i="ln.sub">不经过 P2P，通过局域网 HTTP 直连对方；配置文件位于数据目录 lansync.json</span></h3>
+          <div id="ln-root"><div class="empty" data-i="ln.loading">加载中…</div></div>
+        </div>
+      </section>
 
       <!-- ============ Role playbooks ============ -->
       <section class="view" id="view-roles">
@@ -486,6 +495,45 @@ const I18N = {
   "nav.sec.core": "主程序",
   "nav.policy": "安全与权限",
   "nav.config": "设备设置",
+  "nav.lansync": "同网络同步",
+  "ln.title": "同网络直连同步（如家里 NAS）",
+  "ln.sub": "不经过 P2P，通过局域网 HTTP 直连对方；配置文件位于数据目录 lansync.json",
+  "ln.cfg": "同步配置",
+  "ln.dir": "本机目录",
+  "ln.peer": "对方地址",
+  "ln.mode": "同步模式",
+  "ln.mode.push": "单向推送到对方（push）",
+  "ln.mode.pull": "从对方拉取（pull）",
+  "ln.mode.both": "双向同步（both）",
+  "ln.delete": "删除策略",
+  "ln.deleteOn": "镜像删除（--delete，被删文件归档）",
+  "ln.deleteOff": "不删除多余文件",
+  "ln.concurrency": "并发数",
+  "ln.watch": "后台定时间隔",
+  "ln.token": "访问口令",
+  "ln.tokenSet": "已配置（隐藏）",
+  "ln.tokenMissing": "未配置",
+  "ln.dirMissing": "目录不存在",
+  "ln.state": "连接状态",
+  "ln.reachable": "已连接对方",
+  "ln.unreachable": "无法连接对方",
+  "ln.notConfigured": "尚未配置同网络同步：请在数据目录创建 lansync.json（dir / peer / token / mode / delete / concurrency / watch）。",
+  "ln.overall": "总体同步率",
+  "ln.transfer": "本次传输进度",
+  "ln.phase": "阶段",
+  "ln.localFiles": "本机文件",
+  "ln.peerFiles": "对方文件",
+  "ln.blocks": "块状态图",
+  "ln.blocksSub": "按文件路径顺序映射到总字节，每块代表一段数据",
+  "ln.noProgress": "对方暂无同步进度上报（首次同步后显示）",
+  "ln.scannedAt": "扫描于",
+  "ln.failed": "失败",
+  "ln.elapsed": "本轮耗时",
+  "ln.legend": "绿=已一致 / 蓝=待传输 / 橙=传输中 / 红=失败",
+  "ln.openDash": "打开独立状态面板",
+  "ln.loading": "加载中…",
+  "ln.seconds": "秒",
+  "ln.ago": "更新于",
   "side.checking": "后台服务：检查中…",
   "side.running": "后台服务：运行中",
   "side.stopped": "后台服务：未运行",
@@ -767,6 +815,45 @@ const I18N = {
   "nav.sec.core": "CORE",
   "nav.policy": "Security",
   "nav.config": "Device Settings",
+  "nav.lansync": "LAN Sync",
+  "ln.title": "Same-network direct sync (e.g. home NAS)",
+  "ln.sub": "No P2P: direct LAN HTTP connection to the peer; config lives in <data-dir>/lansync.json",
+  "ln.cfg": "Sync configuration",
+  "ln.dir": "Local directory",
+  "ln.peer": "Peer address",
+  "ln.mode": "Mode",
+  "ln.mode.push": "One-way push to peer (push)",
+  "ln.mode.pull": "Pull from peer (pull)",
+  "ln.mode.both": "Two-way sync (both)",
+  "ln.delete": "Delete policy",
+  "ln.deleteOn": "Mirror delete (--delete, archived)",
+  "ln.deleteOff": "Keep extra files",
+  "ln.concurrency": "Concurrency",
+  "ln.watch": "Background interval",
+  "ln.token": "Access token",
+  "ln.tokenSet": "Configured (hidden)",
+  "ln.tokenMissing": "Not configured",
+  "ln.dirMissing": "Directory missing",
+  "ln.state": "Connection",
+  "ln.reachable": "Connected to peer",
+  "ln.unreachable": "Cannot reach peer",
+  "ln.notConfigured": "LAN sync is not configured yet: create lansync.json in the data directory (dir / peer / token / mode / delete / concurrency / watch).",
+  "ln.overall": "Overall sync rate",
+  "ln.transfer": "Current transfer",
+  "ln.phase": "Phase",
+  "ln.localFiles": "Local files",
+  "ln.peerFiles": "Peer files",
+  "ln.blocks": "Block map",
+  "ln.blocksSub": "Files in path order mapped to total bytes; each block is a slice",
+  "ln.noProgress": "No progress reported by peer yet (shown after first sync)",
+  "ln.scannedAt": "Scanned at",
+  "ln.failed": "Failed",
+  "ln.elapsed": "Elapsed",
+  "ln.legend": "Green=in sync / Blue=pending / Orange=transferring / Red=failed",
+  "ln.openDash": "Open standalone dashboard",
+  "ln.loading": "Loading…",
+  "ln.seconds": "s",
+  "ln.ago": "Updated",
   "side.checking": "Background service: checking…",
   "side.running": "Background service: running",
   "side.stopped": "Background service: not running",
@@ -1267,7 +1354,7 @@ document.addEventListener('scroll', hideCtxMenu, true);
 document.addEventListener('keydown', e => { if(e.key === 'Escape') hideCtxMenu(); });
 
 /* ---------------- 导航（核心 + 应用动态注入） ---------------- */
-const CORE_VIEWS = ['dash','roles','policy','config','net'];
+const CORE_VIEWS = ['dash','roles','policy','config','net','lansync'];
 $('nav').addEventListener('click', e => { const it = e.target.closest('.nav-item'); if (it && it.dataset.view) { nav(it.dataset.view); if (window.innerWidth <= 860) toggleNav(false); } });
 /* 移动端侧边抽屉：手机窄屏下侧边栏收起为抽屉，点 ☰ 展开，选完菜单/点遮罩自动收起 */
 function toggleNav(force){
@@ -1299,6 +1386,7 @@ async function loadView(v){
     else if(v==='policy') await loadPolicy();
     else if(v==='config') await loadConfig();
     else if(v==='net') await loadNet();
+    else if(v==='lansync') await loadLanSync();
     else if(state.pluginUi[v]){ const h = state.pluginUi[v].hooks.show; if(h) await h(); }
   }catch(e){ toast(e.message, 'err'); }
 }
@@ -1815,6 +1903,106 @@ window.devPairStart=devPairStart; window.devJoin=devJoin; window.devSyncNow=devS
 /* ---- 顶栏自动刷新倒计时时钟：每 5 秒自动同步状态 / 设备 / 插件界面 ---- */
 const TOP_REFRESH_MS = 5000;
 let __topNextRefresh = Date.now() + TOP_REFRESH_MS;
+
+/* ---------------- 同网络同步（lansync，主程序核心视图） ---------------- */
+const LN_PHASES = {
+  zh:{starting:'启动',fetching_manifest:'获取对方清单（扫描 NAS 目录）',scanning_local:'扫描本机目录并计算哈希',planning:'生成同步计划',uploading:'上传到对方',downloading:'从对方下载',deleting:'传播删除',saving_state:'保存同步状态',done:'完成',failed:'失败'},
+  en:{starting:'starting',fetching_manifest:'fetching peer manifest',scanning_local:'scanning local files',planning:'planning',uploading:'uploading',downloading:'downloading',deleting:'propagating deletes',saving_state:'saving state',done:'done',failed:'failed'}
+};
+const LN_BLOCK_COLORS = ['#475569','#166534','#f59e0b','#38bdf8','#ef4444'];
+let lnLast = null;
+
+function drawLnBlocks(p){
+  const c = $('ln-blocks'); if(!c) return;
+  const ctx = c.getContext('2d');
+  const blocks = (p && p.blocks && p.blocks.length) ? p.blocks : [];
+  const cols = 64;
+  const rows = blocks.length ? Math.ceil(blocks.length / cols) : 32;
+  const wrapW = Math.max(320, ((c.parentElement && c.parentElement.clientWidth) || 640) - 4);
+  const cell = Math.max(3, Math.floor(wrapW / cols));
+  const W = cols * cell, H = rows * cell;
+  const dpr = window.devicePixelRatio || 1;
+  c.width = W * dpr; c.height = H * dpr;
+  c.style.width = W + 'px'; c.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#0c121d'; ctx.fillRect(0, 0, W, H);
+  const gap = cell >= 8 ? 1 : 0;
+  for(let i = 0; i < cols * rows; i++){
+    const x = (i % cols) * cell, y = Math.floor(i / cols) * cell;
+    const v = i < blocks.length ? blocks[i] : -1;
+    ctx.fillStyle = v < 0 ? '#162033' : (LN_BLOCK_COLORS[v] || LN_BLOCK_COLORS[0]);
+    ctx.fillRect(x + gap, y + gap, cell - gap, cell - gap);
+  }
+  c._grid = { cols, rows, cell, count: blocks.length, blockBytes: p ? p.block_bytes : 0 };
+}
+
+function renderLanSync(r){
+  const box = $('ln-root'); if(!box) return;
+  if(!r || !r.configured){ box.innerHTML = `<div class="empty">${esc(t('ln.notConfigured'))}</div>`; return; }
+  const c = r.config || {};
+  const kv = (k, v) => `<div style="display:flex;gap:12px;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06)"><span class="dim" style="flex:0 0 130px">${esc(k)}</span><span style="word-break:break-all">${v}</span></div>`;
+  const mode = c.mode === 'push' ? t('ln.mode.push') : (c.mode === 'pull' ? t('ln.mode.pull') : t('ln.mode.both'));
+  const cfgHtml = `<div class="grid g2">
+    <div class="card" style="background:rgba(255,255,255,.02)"><h3>${esc(t('ln.cfg'))}</h3>
+      ${kv(t('ln.dir'), `${esc(c.dir || '–')} ${c.dir_exists ? '' : `<span style="color:#f87171">（${esc(t('ln.dirMissing'))}）</span>`}`)}
+      ${kv(t('ln.peer'), esc(c.peer || '–'))}
+      ${kv(t('ln.mode'), esc(mode))}
+      ${kv(t('ln.delete'), esc(c.delete ? t('ln.deleteOn') : t('ln.deleteOff')))}
+      ${kv(t('ln.concurrency'), esc(c.concurrency))}
+      ${kv(t('ln.watch'), `${esc(c.watch)} ${esc(t('ln.seconds'))}`)}
+      ${kv(t('ln.token'), c.token_set ? `<span style="color:#3ddc97">${esc(t('ln.tokenSet'))}</span>` : `<span style="color:#f87171">${esc(t('ln.tokenMissing'))}</span>`)}
+    </div>`;
+  const badge = r.reachable
+    ? `<span class="badge ok" style="background:rgba(61,220,151,.15);color:#3ddc97;padding:2px 8px;border-radius:6px;font-size:12px">${esc(t('ln.reachable'))}</span>`
+    : `<span class="badge err" style="background:rgba(248,113,113,.15);color:#f87171;padding:2px 8px;border-radius:6px;font-size:12px">${esc(t('ln.unreachable'))}</span>`;
+  if(!r.reachable){
+    box.innerHTML = cfgHtml + `<div class="card" style="background:rgba(255,255,255,.02)"><h3>${esc(t('ln.state'))} ${badge}</h3><div class="hint" style="color:#f87171;word-break:break-all">${esc(r.error || '')}</div></div></div>`;
+    return;
+  }
+  const d = r.remote || {};
+  const p = d.progress, m = d.manifest;
+  const phase = p ? ((LN_PHASES[state.lang] && LN_PHASES[state.lang][p.phase]) || p.phase) : '–';
+  const bar = (pct, color) => `<div style="height:8px;background:rgba(255,255,255,.08);border-radius:5px;overflow:hidden;margin:8px 0"><div style="height:100%;width:${Math.max(0, Math.min(100, Number(pct) || 0))}%;background:${color};border-radius:5px"></div></div>`;
+  const metric = (label, val, sub) => `<div class="card metric" style="background:rgba(255,255,255,.02)"><div class="k">${esc(label)}</div><div class="v" style="font-size:24px">${val}</div><div class="hint" style="margin-top:4px">${sub || ''}</div></div>`;
+  let statusHtml = `<div class="card" style="background:rgba(255,255,255,.02)"><h3>${esc(t('ln.state'))} ${badge} <span class="sub">${esc(d.name || 'stardust-lansync')}${d.read_only ? ' · readonly' : ''}</span></h3>`;
+  if(m) statusHtml += `<div class="hint">${esc(t('ln.peerFiles'))}: <b>${Number(m.files || 0).toLocaleString()}</b> · ${fmtSize(m.bytes)} · ${esc(t('ln.scannedAt'))} ${fmtTs(m.updated_ms)}</div>`;
+  if(!p){
+    statusHtml += `<div class="hint" style="margin-top:8px">${esc(t('ln.noProgress'))}</div></div></div>`;
+    box.innerHTML = cfgHtml + statusHtml;
+    return;
+  }
+  statusHtml += `</div></div>`;
+  const overallPct = (Math.round((p.overall_percent || 0) * 10) / 10) + '%';
+  const transferPct = (Math.round((p.transfer_percent || 0) * 10) / 10) + '%';
+  const metricsHtml = `<div class="grid g4" style="margin-bottom:16px">
+      ${metric(t('ln.overall'), overallPct, `${fmtSize(p.synced_bytes)} + ${fmtSize(p.done_bytes)} / ${fmtSize(p.total_bytes)}`)}
+      ${metric(t('ln.transfer'), transferPct, `${Number(p.done_files || 0).toLocaleString()} / ${Number(p.planned_transfer_files || 0).toLocaleString()} · ${fmtSize(p.done_bytes)} / ${fmtSize(p.planned_transfer_bytes)}`)}
+      ${metric(t('ln.localFiles'), Number(p.local_files || 0).toLocaleString(), fmtSize(p.local_bytes))}
+      ${metric(t('ln.peerFiles'), Number((m && m.files) || p.remote_files || 0).toLocaleString(), fmtSize((m && m.bytes) || p.remote_bytes || 0))}
+    </div>
+    <div class="grid g2" style="margin-bottom:16px">
+      <div class="card" style="background:rgba(255,255,255,.02)"><div class="k">${esc(t('ln.overall'))}</div>${bar(p.overall_percent, 'linear-gradient(90deg,#5ad1e6,#3ddc97)')}<div class="hint">${esc(t('ln.phase'))}: ${esc(phase)}${p.finished ? (state.lang==='zh' ? '（本轮已结束）' : ' (finished)') : ''}</div></div>
+      <div class="card" style="background:rgba(255,255,255,.02)"><div class="k">${esc(t('ln.transfer'))}</div>${bar(p.transfer_percent, 'linear-gradient(90deg,#f59e0b,#38bdf8)')}<div class="hint">${esc(t('ln.elapsed'))}: ${(Number(p.elapsed_ms || 0) / 1000).toFixed(1)} ${esc(t('ln.seconds'))}${p.errors ? ` · ${esc(t('ln.failed'))}: ${p.errors}` : ''}${p.error ? ' · ' + esc(p.error) : ''}</div></div>
+    </div>
+    <div class="card" style="background:rgba(255,255,255,.02)"><h3>${esc(t('ln.blocks'))} <span class="sub">${esc(t('ln.blocksSub'))} · ${Number(p.block_count || 0)} × ${fmtSize(p.block_bytes || 0)}</span></h3>
+      <div style="position:relative"><canvas id="ln-blocks" style="display:block;max-width:100%"></canvas></div>
+      <div class="hint" style="margin-top:8px">${esc(t('ln.legend'))}</div>
+    </div>`;
+  box.innerHTML = cfgHtml + statusHtml + metricsHtml;
+  drawLnBlocks(p);
+}
+
+async function loadLanSync(){
+  const box = $('ln-root'); if(!box) return;
+  try{
+    const r = await fetch('/api/lansync/status', { headers: { 'X-Stardust-Token': TOKEN }, cache: 'no-store' }).then(x => x.json());
+    lnLast = r; renderLanSync(r);
+  }catch(e){
+    box.innerHTML = `<div class="empty" style="color:#f87171">${esc(e && e.message ? e.message : String(e))}</div>`;
+  }
+}
+window.loadLanSync = loadLanSync;
+
 function updateTopCountdown(){
   const num = $('ar-num-top'), prog = $('ar-prog-top'), wrap = $('auto-refresh-top');
   if(!num && !prog) return;
@@ -1858,6 +2046,7 @@ window.refreshAll = refreshAll;
       refreshStatus().catch(()=>{});
       refreshPluginUi().catch(()=>{});
       if(state.view==='dash') refreshDevices().catch(()=>{});
+      if(state.view==='lansync') loadLanSync().catch(()=>{});
     }
   }, TOP_REFRESH_MS);
   // 定时与后台服务的 ui_list 对账：应用在 CLI/别处被启用或停用时，界面同样自动出现/消失

@@ -446,6 +446,13 @@ Service-Worker-Allowed: /",
             };
             respond(&mut wr, 200, "application/json; charset=utf-8", &serde_json::to_vec(&resp).unwrap()).await
         }
+        ("GET", "/api/lansync/status") => {
+            if !authorized {
+                return respond(&mut wr, 401, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "未授权：缺少或错误的访问令牌"})).unwrap()).await;
+            }
+            let v = lansync_status_json(&paths).await;
+            respond(&mut wr, 200, "application/json; charset=utf-8", &serde_json::to_vec(&v).unwrap()).await
+        }
         ("GET", "/api/blob") => {
             if !authorized {
                 return respond(&mut wr, 401, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "未授权：缺少或错误的访问令牌"})).unwrap()).await;
@@ -462,6 +469,43 @@ Service-Worker-Allowed: /",
             sse_stream(&mut wr, &paths, topics).await
         }
         _ => respond(&mut wr, 404, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "not found"})).unwrap()).await,
+    }
+}
+
+/// 主程序控制台「同网络同步」面板的数据源：
+/// 读取 `<data-dir>/lansync.json` 的同步配置，并实时向对方 `/v1/status` 查询；
+/// 永远不回传口令明文，只返回 `token_set` 布尔值。
+async fn lansync_status_json(paths: &Paths) -> Value {
+    let cfg_path = paths.root.join("lansync.json");
+    let cfg: Value = match std::fs::read(&cfg_path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+        Some(v) if v.is_object() => v,
+        _ => return json!({"ok": true, "configured": false}),
+    };
+    let dir = cfg.get("dir").and_then(Value::as_str).unwrap_or("").to_string();
+    let peer = cfg.get("peer").and_then(Value::as_str).unwrap_or("").to_string();
+    let token = cfg
+        .get("token")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("STARDUST_LANSYNC_TOKEN").ok())
+        .unwrap_or_default();
+    let config = json!({
+        "dir": dir,
+        "dir_exists": !dir.is_empty() && std::path::Path::new(&dir).is_dir(),
+        "peer": peer,
+        "mode": cfg.get("mode").and_then(Value::as_str).unwrap_or("both"),
+        "delete": cfg.get("delete").and_then(Value::as_bool).unwrap_or(false),
+        "concurrency": cfg.get("concurrency").and_then(Value::as_u64).unwrap_or(8),
+        "watch": cfg.get("watch").and_then(Value::as_u64).unwrap_or(0),
+        "token_set": !token.trim().is_empty(),
+    });
+    if peer.trim().is_empty() {
+        return json!({"ok": true, "configured": true, "reachable": false, "config": config, "error": "配置缺少 peer（对方地址）"});
+    }
+    match crate::lansync::query_status(&peer, &token).await {
+        Ok(remote) => json!({"ok": true, "configured": true, "reachable": true, "config": config, "remote": remote}),
+        Err(e) => json!({"ok": true, "configured": true, "reachable": false, "config": config, "error": e}),
     }
 }
 
