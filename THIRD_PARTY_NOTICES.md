@@ -60,3 +60,8 @@ SOFTWARE.
 ## 其他 Rust 依赖
 
 `Cargo.lock` 中列出的第三方 crate 各自保留其原始许可证；`block`、`serde`、`serde_json` 等与 AGPL-3.0 兼容（MIT / Apache-2.0 / BSD 类）。新增依赖时应在发布前复核其许可证并在本文件登记。
+
+
+## VideoToolbox 说明
+
+`plugins/assist/src/native.rs` 中的 VideoToolbox H.264 编码器直接调用 macOS 系统框架（VideoToolbox / CoreVideo / CoreMedia / Accelerate）实现，未复制 `rustdesk-org/hwcodec` 源码；编码接口按 Apple 公开头文件声明。

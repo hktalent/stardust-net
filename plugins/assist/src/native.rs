@@ -12,9 +12,10 @@
 //! - 其它平台暂保留原有回退路径（`supported()` 返回 false）。
 
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,12 +28,101 @@ struct Config {
     fps: u32,
     max_width: u32,
     quality: u8,
+    bitrate_kbps: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { fps: 12, max_width: 0, quality: 78 }
+        Config { fps: 30, max_width: 0, quality: 78, bitrate_kbps: 6000 }
     }
+}
+
+/// 一帧来自推流抓屏（CGDisplayStream）的 BGRA 原始像素。
+pub struct RawFrame {
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub data: Vec<u8>,
+    pub seq: u64,
+}
+
+/// H.264 编码配置（SPS/PPS 来自 VideoToolbox 的 CMFormatDescription）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct H264Config {
+    pub sps: Vec<u8>,
+    pub pps: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl H264Config {
+    pub fn codec_string(&self) -> String {
+        if self.sps.len() >= 4 {
+            format!("avc1.{:02X}{:02X}{:02X}", self.sps[1], self.sps[2], self.sps[3])
+        } else {
+            "avc1.42E01E".to_string()
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct H264Frame {
+    pub seq: u64,
+    pub pts_ms: i64,
+    pub keyframe: bool,
+    /// Annex-B（start code + NAL），关键帧前带 SPS/PPS；用于 WebRTC 预编码轨与原生播放器。
+    pub annexb: Vec<u8>,
+    /// AVCC（4 字节长度前缀 NAL），用于 fMP4 封装。
+    pub avcc: Vec<u8>,
+}
+
+struct H264State {
+    config: Mutex<Option<H264Config>>,
+    frames: Mutex<VecDeque<Arc<H264Frame>>>,
+    cv: Condvar,
+    seq: AtomicU64,
+    error: Mutex<String>,
+    mode: Mutex<String>,
+}
+
+impl H264State {
+    fn new() -> Self {
+        H264State {
+            config: Mutex::new(None),
+            frames: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            seq: AtomicU64::new(0),
+            error: Mutex::new(String::new()),
+            mode: Mutex::new("starting".into()),
+        }
+    }
+
+    fn publish(&self, cfg: Option<H264Config>, f: H264Frame) {
+        if let Some(c) = cfg {
+            let mut cur = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = match cur.as_ref() {
+                Some(old) => old != &c,
+                None => true,
+            };
+            if changed {
+                *cur = Some(c);
+                self.frames.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+        }
+        let mut g = self.frames.lock().unwrap_or_else(|e| e.into_inner());
+        if f.keyframe { g.clear(); }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut f = f;
+        f.seq = seq;
+        g.push_back(Arc::new(f));
+        while g.len() > 300 { g.pop_front(); }
+        self.cv.notify_all();
+    }
+
+    fn clear_error(&self) { *self.error.lock().unwrap_or_else(|e| e.into_inner()) = String::new(); }
+    fn set_error(&self, msg: impl Into<String>) { *self.error.lock().unwrap_or_else(|e| e.into_inner()) = msg.into(); }
+    fn error(&self) -> String { self.error.lock().map(|s| s.clone()).unwrap_or_default() }
+    fn mode(&self) -> String { self.mode.lock().map(|s| s.clone()).unwrap_or_default() }
 }
 
 struct Shared {
@@ -44,6 +134,10 @@ struct Shared {
     capture_error: Mutex<String>,
     capture_mode: Mutex<String>,
     token: String,
+    h264: H264State,
+    h264_clients: AtomicU32,
+    jpeg_pending: Mutex<Option<Arc<RawFrame>>>,
+    jpeg_cv: Condvar,
 }
 
 struct Latest {
@@ -114,6 +208,10 @@ pub fn start(view_only: bool) -> Result<NativeHandle, String> {
         capture_error: Mutex::new(String::new()),
         capture_mode: Mutex::new("starting".into()),
         token: token.clone(),
+        h264: H264State::new(),
+        h264_clients: AtomicU32::new(0),
+        jpeg_pending: Mutex::new(None),
+        jpeg_cv: Condvar::new(),
     });
     // 仅查看模式由 Python 权限层先拦截；原生层同样拒绝 input，避免绕过。
     let view_only_flag = Arc::new(AtomicBool::new(view_only));
@@ -122,6 +220,10 @@ pub fn start(view_only: bool) -> Result<NativeHandle, String> {
     {
         let sh = shared.clone();
         threads.push(thread::spawn(move || capture_loop(sh)));
+    }
+    {
+        let sh = shared.clone();
+        threads.push(thread::spawn(move || jpeg_worker(sh)));
     }
     {
         let sh = shared.clone();
@@ -143,6 +245,67 @@ fn random_token() -> String {
     out
 }
 
+/// JPEG 编码工作线程：与抓屏/H.264 主循环解耦，ImageIO 软件编码不再阻塞硬件 H.264 路径。
+fn jpeg_worker(sh: Arc<Shared>) {
+    while !sh.stop.load(Ordering::SeqCst) {
+        let raw = {
+            let mut pend = sh.jpeg_pending.lock().unwrap_or_else(|e| e.into_inner());
+            while pend.is_none() && !sh.stop.load(Ordering::SeqCst) {
+                let (g, _) = sh.jpeg_cv.wait_timeout(pend, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
+                pend = g;
+            }
+            match pend.take() { Some(r) => r, None => continue }
+        };
+        let cfg = sh.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match platform::encode_raw_jpeg(&raw, cfg.max_width, cfg.quality) {
+            Ok(frame) => {
+                if let Ok(mut m) = sh.capture_mode.lock() { *m = frame.mode.to_string(); }
+                sh.set_error("");
+                sh.publish(frame.jpeg, frame.width, frame.height);
+            }
+            Err(e) => sh.set_error(e),
+        }
+    }
+}
+
+struct H264ClientGuard<'a>(&'a AtomicU32);
+impl<'a> H264ClientGuard<'a> {
+    fn new(c: &'a AtomicU32) -> Self { c.fetch_add(1, Ordering::Relaxed); H264ClientGuard(c) }
+}
+impl Drop for H264ClientGuard<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
+}
+
+#[cfg(target_os = "macos")]
+fn encode_h264_frame(sh: &Shared, enc: &mut Option<platform::VtEncoder>, raw: &RawFrame, cfg: &Config, pts_ms: i64) -> Result<(), String> {
+    let (tw, th) = platform::scaled_size(raw.width, raw.height, cfg.max_width);
+    let recreate = match enc.as_ref() {
+        Some(e) => e.width() != tw || e.height() != th,
+        None => true,
+    };
+    if recreate {
+        *enc = Some(platform::VtEncoder::new(tw, th, cfg.fps, cfg.bitrate_kbps)?);
+    }
+    let scaled;
+    let input = if tw != raw.width || th != raw.height {
+        scaled = platform::scale_raw(raw, tw, th)?;
+        &scaled
+    } else { raw };
+    let e = enc.as_mut().unwrap();
+    e.encode(input, pts_ms, false)?;
+    if let Ok(mut m) = sh.h264.mode.lock() {
+        *m = if e.hardware() { "videotoolbox-h264-hw".into() } else { "videotoolbox-h264-sw".into() };
+    }
+    for f in e.take_frames() {
+        let cfg = if f.sps.is_some() {
+            Some(H264Config { sps: f.sps.clone().unwrap_or_default(), pps: f.pps.clone().unwrap_or_default(), width: f.width, height: f.height })
+        } else { None };
+        sh.h264.publish(cfg, f.frame);
+    }
+    sh.h264.clear_error();
+    Ok(())
+}
+
 fn capture_loop(sh: Arc<Shared>) {
     // 首选 CGDisplayStream 推流抓屏（参考 RustDesk libs/scrap）；不可用时回退拉取式抓屏。
     let mut push = match platform::PushCapture::start() {
@@ -151,65 +314,83 @@ fn capture_loop(sh: Arc<Shared>) {
             Some(p)
         }
         Err(e) => {
-            // 没有权限时不缓存错误，由拉取路径在每一轮给出明确提示，用户授权后可自动恢复
             if !e.contains("未获得屏幕录制权限") { sh.set_error(e); }
             None
         }
     };
     let mut after_seq = 0u64;
     let mut consecutive_errors = 0u32;
+    let mut last_processed = Instant::now() - Duration::from_secs(1);
+    #[cfg(target_os = "macos")]
+    let mut h264_encoder: Option<platform::VtEncoder> = None;
     while !sh.stop.load(Ordering::SeqCst) {
         let cfg = sh.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let t0 = Instant::now();
-        let frame_res: Result<Option<platform::Frame>, String>;
-        let mut push_idle = false;
+        // 帧率节流：推流路径下按配置帧率处理，避免 60fps 原始回调把 JPEG/H264 队列打满
+        let interval = Duration::from_millis((1000 / cfg.fps.clamp(1, 60)) as u64);
         if let Some(p) = push.as_ref() {
-            if p.stopped() {
-                push = None;
-                continue;
+            if p.stopped() { push = None; continue; }
+            let raw = p.next_raw(&mut after_seq, Duration::from_millis(250));
+            let Some(raw) = raw else { continue };
+            if let Some(prev) = Some(last_processed) {
+                let elapsed = prev.elapsed();
+                if elapsed < interval {
+                    let mut waited = Duration::ZERO;
+                    let rem = interval - elapsed;
+                    while waited < rem && !sh.stop.load(Ordering::SeqCst) {
+                        let step = Duration::from_millis(4).min(rem - waited);
+                        thread::sleep(step);
+                        waited += step;
+                    }
+                }
             }
-            // 屏幕静止时 CGDisplayStream 不推帧：等到下一个变化或 250ms 后检查停止标志
-            match p.next_jpeg(&mut after_seq, cfg.max_width, cfg.quality, Duration::from_millis(250)) {
-                Ok(Some(f)) => { frame_res = Ok(Some(f)); }
-                Ok(None) => { frame_res = Ok(None); push_idle = true; }
-                Err(e) => { frame_res = Err(e); }
+            last_processed = Instant::now();
+            let raw_arc = Arc::new(raw);
+            // 1) 硬件 H.264 优先（有客户端时才编码）
+            #[cfg(target_os = "macos")]
+            if sh.h264_clients.load(Ordering::Relaxed) > 0 {
+                // 使用相对启动的毫秒时间戳；帧内 seq 仅用于订阅排序
+                let pts = monotonic_ms();
+                if let Err(e) = encode_h264_frame(&sh, &mut h264_encoder, &raw_arc, &cfg, pts) {
+                    sh.h264.set_error(e);
+                    h264_encoder = None;
+                }
             }
-        } else {
-            frame_res = platform::capture_jpeg(cfg.max_width, cfg.quality).map(Some);
+            // 2) JPEG 交给独立工作线程，仅保留最新待编码帧
+            {
+                let mut pend = sh.jpeg_pending.lock().unwrap_or_else(|e| e.into_inner());
+                *pend = Some(raw_arc);
+                sh.jpeg_cv.notify_one();
+            }
+            consecutive_errors = 0;
+            continue;
         }
-        match frame_res {
-            Ok(Some(frame)) => {
+
+        // 拉取回退路径（仅在推流不可用时）
+        match platform::capture_jpeg(cfg.max_width, cfg.quality) {
+            Ok(frame) => {
                 consecutive_errors = 0;
                 sh.set_error("");
                 if let Ok(mut m) = sh.capture_mode.lock() { *m = frame.mode.to_string(); }
                 sh.publish(frame.jpeg, frame.width, frame.height);
             }
-            Ok(None) => {
-                if push_idle { continue; }
-            }
             Err(e) => {
                 consecutive_errors += 1;
                 sh.set_error(e);
-                // 无权限/无显示器：降低轮询频率，等待用户授权后自动恢复
                 let backoff = (consecutive_errors.min(6) as u64) * 120;
                 thread::sleep(Duration::from_millis(backoff));
-                // 推流建立失败后尝试降级为拉取路径
-                if push.is_some() { push = None; }
                 continue;
             }
         }
-        let interval = Duration::from_millis((1000 / cfg.fps.clamp(1, 60).max(1)) as u64);
         let elapsed = t0.elapsed();
-        if interval > elapsed {
-            let rem = interval - elapsed;
-            let mut waited = Duration::ZERO;
-            while waited < rem && !sh.stop.load(Ordering::SeqCst) {
-                let step = Duration::from_millis(10).min(rem - waited);
-                thread::sleep(step);
-                waited += step;
-            }
-        }
+        if interval > elapsed { thread::sleep(interval - elapsed); }
     }
+}
+
+fn monotonic_ms() -> i64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as i64
 }
 
 fn accept_loop(listener: TcpListener, sh: Arc<Shared>, view_only: Arc<AtomicBool>) {
@@ -281,8 +462,10 @@ fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, view_only: Arc<AtomicBool
             write_json(&mut stream, 200, &json!({
                 "ok": err.is_empty(), "engine": "rust-native", "mode": mode, "error": err,
                 "seq": sh.seq.load(Ordering::Relaxed), "width": l.width, "height": l.height,
-                "fps": cfg.fps, "quality": cfg.quality, "view_only": view_only.load(Ordering::Relaxed),
+                "fps": cfg.fps, "quality": cfg.quality, "bitrate_kbps": cfg.bitrate_kbps,
+                "view_only": view_only.load(Ordering::Relaxed),
                 "trusted_input": platform::input_trusted(),
+                "h264": {"mode": sh.h264.mode(), "error": sh.h264.error(), "clients": sh.h264_clients.load(Ordering::Relaxed)},
             }))
         }
         ("GET", "/frame") => {
@@ -303,6 +486,10 @@ fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, view_only: Arc<AtomicBool
             write_binary(&mut stream, 200, "image/jpeg", &data, &[("X-Stardust-Width", &w.to_string()), ("X-Stardust-Height", &h.to_string()), ("X-Stardust-Seq", &sh.seq.load(Ordering::Relaxed).to_string())])
         }
         ("GET", "/stream") => stream_mjpeg(stream, sh, &query),
+        ("GET", "/h264/info") => h264_info(&mut stream, &sh),
+        ("GET", "/h264") => stream_h264_fmp4(stream, sh, &query),
+        ("GET", "/h264/annexb") => stream_h264_annexb(stream, sh),
+        ("GET", "/rtp") => stream_rtp(stream, sh),
         ("POST", "/input") => {
             if view_only.load(Ordering::Relaxed) {
                 return write_json(&mut stream, 403, &json!({"ok":false,"error":"当前为仅查看模式：仅可观看画面"}));
@@ -318,7 +505,8 @@ fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, view_only: Arc<AtomicBool
                 if let Some(v) = ev.get("fps").and_then(Value::as_u64) { cfg.fps = (v as u32).clamp(1, 60); }
                 if let Some(v) = ev.get("max_width").and_then(Value::as_u64) { cfg.max_width = (v as u32).min(7680); }
                 if let Some(v) = ev.get("quality").and_then(Value::as_u64) { cfg.quality = (v as u8).clamp(10, 100); }
-                write_json(&mut stream, 200, &json!({"ok":true,"fps":cfg.fps,"max_width":cfg.max_width,"quality":cfg.quality}))
+                if let Some(v) = ev.get("bitrate_kbps").or_else(|| ev.get("bitrate")).and_then(Value::as_u64) { cfg.bitrate_kbps = (v as u32).clamp(200, 60000); }
+                write_json(&mut stream, 200, &json!({"ok":true,"fps":cfg.fps,"max_width":cfg.max_width,"quality":cfg.quality,"bitrate_kbps":cfg.bitrate_kbps}))
             } else {
                 write_json(&mut stream, 500, &json!({"ok":false,"error":"config lock"}))
             }
@@ -377,6 +565,438 @@ fn stream_mjpeg(mut stream: TcpStream, sh: Arc<Shared>, query: &str) -> std::io:
         last_sent = Some(Instant::now());
     }
     Ok(())
+}
+
+
+// ---------------------------------------------------------------------------
+// H.264 分发：fMP4（MSE）、Annex-B（WebRTC 预编码轨）与原生 RTP（RFC 6184）
+// ---------------------------------------------------------------------------
+
+fn h264_info(stream: &mut TcpStream, sh: &Shared) -> std::io::Result<()> {
+    // 还没有配置时临时充当一次客户端，触发抓屏循环创建 VideoToolbox 会话
+    let _guard = H264ClientGuard::new(&sh.h264_clients);
+    let deadline = Instant::now() + Duration::from_millis(900);
+    let mut cfg;
+    loop {
+        cfg = sh.h264.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if cfg.is_some() || Instant::now() >= deadline || sh.stop.load(Ordering::SeqCst) { break; }
+        let g = sh.h264.frames.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = sh.h264.cv.wait_timeout(g, Duration::from_millis(80));
+    }
+    let err = sh.h264.error();
+    let mode = sh.h264.mode();
+    let body = match cfg {
+        Some(c) => json!({
+            "ok": true, "ready": true, "native": true, "codec": c.codec_string(), "width": c.width, "height": c.height,
+            "mode": mode, "hardware": mode.ends_with("-hw"), "error": err,
+            "transports": ["fmp4", "annexb", "rtp"],
+        }),
+        None => json!({"ok": true, "ready": false, "native": true, "codec": "avc1.42E01E", "mode": mode, "hardware": false, "error": err}),
+    };
+    write_json(stream, 200, &body)
+}
+
+/// 从 H264State 取一批待发送帧：首次发送从关键帧开始，之后只取新帧。
+fn take_h264_batch(sh: &Shared, sent_any: &mut bool, last_seq: &mut u64, wait: Duration) -> Vec<Arc<H264Frame>> {
+    let deadline = Instant::now() + wait;
+    let mut g = sh.h264.frames.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if *sent_any {
+            let out: Vec<Arc<H264Frame>> = g.iter().filter(|f| f.seq > *last_seq).cloned().collect();
+            if !out.is_empty() { return out; }
+        } else {
+            if let Some(pos) = g.iter().rposition(|f| f.keyframe) {
+                return g.iter().skip(pos).cloned().collect();
+            }
+        }
+        if sh.stop.load(Ordering::SeqCst) || Instant::now() >= deadline { return Vec::new(); }
+        let (ng, _) = sh.h264.cv.wait_timeout(g, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
+        g = ng;
+    }
+}
+
+fn stream_h264_fmp4(mut stream: TcpStream, sh: Arc<Shared>, _query: &str) -> std::io::Result<()> {
+    let _guard = H264ClientGuard::new(&sh.h264_clients);
+    // 等首个配置与关键帧
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    let cfg = loop {
+        if let Some(c) = sh.h264.config.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let g = sh.h264.frames.lock().unwrap_or_else(|e| e.into_inner());
+            if g.iter().any(|f| f.keyframe) { break Some(c); }
+        }
+        if Instant::now() >= deadline || sh.stop.load(Ordering::SeqCst) { break None; }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let Some(cfg) = cfg else {
+        let err = sh.h264.error();
+        return write_json(&mut stream, 503, &json!({"ok": false, "error": if err.is_empty() { "H.264 编码器尚未就绪（需要屏幕录制权限且屏幕有变化）".to_string() } else { err }}));
+    };
+    let codec = cfg.codec_string();
+    let init = mp4_init_segment(&cfg);
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nCache-Control: no-store\r\nConnection: close\r\nX-Stardust-Codec: {codec}\r\nX-Stardust-Encoder: {}\r\n\r\n", sh.h264.mode());
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&init)?;
+    let fps = sh.cfg.lock().unwrap_or_else(|e| e.into_inner()).fps.clamp(1, 60);
+    let duration = (90000u32 / fps.max(1)).max(1);
+    let mut sent_any = false;
+    let mut last_seq = 0u64;
+    let mut seq_no = 1u32;
+    let mut dts = 0u64;
+    let active_cfg = cfg;
+    while !sh.stop.load(Ordering::SeqCst) {
+        // 配置变化（如分辨率切换）时结束当前流，客户端会自动重连
+        if let Some(c) = sh.h264.config.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            if c != active_cfg { break; }
+        }
+        let batch = take_h264_batch(&sh, &mut sent_any, &mut last_seq, Duration::from_millis(500));
+        if batch.is_empty() { continue; }
+        for f in batch {
+            if !sent_any && !f.keyframe { last_seq = f.seq; continue; }
+            let seg = mp4_media_segment(seq_no, dts, duration, f.keyframe, &f.avcc);
+            if stream.write_all(&seg).is_err() { return Ok(()); }
+            seq_no = seq_no.wrapping_add(1).max(1);
+            dts += duration as u64;
+            last_seq = f.seq;
+            sent_any = true;
+        }
+    }
+    Ok(())
+}
+
+/// Annex-B 帧流（给 WebRTC 预编码轨）：13 字节帧头 + Annex-B 数据。
+/// 帧头：flags(u8, bit0=关键帧) | len(u32 BE) | pts_ms(i64 BE)。
+fn stream_h264_annexb(mut stream: TcpStream, sh: Arc<Shared>) -> std::io::Result<()> {
+    let _guard = H264ClientGuard::new(&sh.h264_clients);
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    let cfg = loop {
+        if let Some(c) = sh.h264.config.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let g = sh.h264.frames.lock().unwrap_or_else(|e| e.into_inner());
+            if g.iter().any(|f| f.keyframe) { break Some(c); }
+        }
+        if Instant::now() >= deadline || sh.stop.load(Ordering::SeqCst) { break None; }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let Some(cfg) = cfg else {
+        let err = sh.h264.error();
+        return write_json(&mut stream, 503, &json!({"ok": false, "error": if err.is_empty() { "H.264 编码器尚未就绪".to_string() } else { err }}));
+    };
+    let codec = cfg.codec_string();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-stardust-h264-annexb\r\nCache-Control: no-store\r\nConnection: close\r\nX-Stardust-Codec: {codec}\r\nX-Stardust-Encoder: {}\r\n\r\n", sh.h264.mode());
+    stream.write_all(head.as_bytes())?;
+    let mut sent_any = false;
+    let mut last_seq = 0u64;
+    while !sh.stop.load(Ordering::SeqCst) {
+        let batch = take_h264_batch(&sh, &mut sent_any, &mut last_seq, Duration::from_millis(500));
+        for f in batch {
+            if !sent_any && !f.keyframe { last_seq = f.seq; continue; }
+            let mut hdr = [0u8; 13];
+            hdr[0] = if f.keyframe { 1 } else { 0 };
+            hdr[1..5].copy_from_slice(&(f.annexb.len() as u32).to_be_bytes());
+            hdr[5..13].copy_from_slice(&f.pts_ms.to_be_bytes());
+            if stream.write_all(&hdr).is_err() || stream.write_all(&f.annexb).is_err() { return Ok(()); }
+            last_seq = f.seq;
+            sent_any = true;
+        }
+    }
+    Ok(())
+}
+
+/// 原生 RTP 流：每个 RTP 包前加 4 字节大端长度；H.264 over RTP（RFC 6184，单 NAL + FU-A）。
+fn stream_rtp(mut stream: TcpStream, sh: Arc<Shared>) -> std::io::Result<()> {
+    let _guard = H264ClientGuard::new(&sh.h264_clients);
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    let cfg = loop {
+        if let Some(c) = sh.h264.config.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let g = sh.h264.frames.lock().unwrap_or_else(|e| e.into_inner());
+            if g.iter().any(|f| f.keyframe) { break Some(c); }
+        }
+        if Instant::now() >= deadline || sh.stop.load(Ordering::SeqCst) { break None; }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let Some(cfg) = cfg else {
+        let err = sh.h264.error();
+        return write_json(&mut stream, 503, &json!({"ok": false, "error": if err.is_empty() { "H.264 编码器尚未就绪".to_string() } else { err }}));
+    };
+    let codec = cfg.codec_string();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-stardust-rtp\r\nCache-Control: no-store\r\nConnection: close\r\nX-Stardust-Codec: {codec}\r\nX-Stardust-Clock: 90000\r\nX-Stardust-Payload-Type: 96\r\n\r\n");
+    stream.write_all(head.as_bytes())?;
+    let mut sent_any = false;
+    let mut last_seq = 0u64;
+    let mut seq: u16 = (random_token().as_bytes()[0] as u16) << 8 | 1;
+    let ssrc: u32 = 0x5354_4E31; // "STN1"
+    while !sh.stop.load(Ordering::SeqCst) {
+        let batch = take_h264_batch(&sh, &mut sent_any, &mut last_seq, Duration::from_millis(500));
+        for f in batch {
+            if !sent_any && !f.keyframe { last_seq = f.seq; continue; }
+            let nalus = split_annexb(&f.annexb);
+            let ts = f.pts_ms.max(0).saturating_mul(90) as u32;
+            let pkts = rtp_packetize_h264(&nalus, &mut seq, ts, ssrc, 1188);
+            for p in pkts {
+                if stream.write_all(&(p.len() as u32).to_be_bytes()).is_err() || stream.write_all(&p).is_err() { return Ok(()); }
+            }
+            last_seq = f.seq;
+            sent_any = true;
+        }
+    }
+    Ok(())
+}
+
+/// 拆分 Annex-B 码流为 NAL 单元（去掉 3/4 字节起始码）。
+pub fn split_annexb(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push(i);
+            i += 3;
+        } else { i += 1; }
+    }
+    let mut out = Vec::new();
+    for (idx, &st) in starts.iter().enumerate() {
+        let mut s = st + 3;
+        let end = if idx + 1 < starts.len() { starts[idx + 1] } else { data.len() };
+        if s < end && data[s] == 0 { s += 1; }
+        if s < end { out.push(&data[s..end]); }
+    }
+    out
+}
+
+/// H.264 over RTP 打包（RFC 6184）：小 NAL 单包，大于 max_payload 的 NAL 用 FU-A 分片。
+pub fn rtp_packetize_h264(nalus: &[&[u8]], seq: &mut u16, timestamp: u32, ssrc: u32, max_payload: usize) -> Vec<Vec<u8>> {
+    let max_payload = max_payload.max(32);
+    let mut out = Vec::new();
+    for (ni, nal) in nalus.iter().enumerate() {
+        if nal.is_empty() { continue; }
+        let last_nal = ni + 1 == nalus.len();
+        if nal.len() <= max_payload {
+            let mut p = Vec::with_capacity(12 + nal.len());
+            p.extend_from_slice(&[0x80, if last_nal { 0x60 | 0x80 } else { 0x60 }]);
+            p.extend_from_slice(&seq.to_be_bytes());
+            p.extend_from_slice(&timestamp.to_be_bytes());
+            p.extend_from_slice(&ssrc.to_be_bytes());
+            p.extend_from_slice(nal);
+            *seq = seq.wrapping_add(1);
+            out.push(p);
+        } else {
+            let nal_type = nal[0] & 0x1f;
+            let f_nri = nal[0] & 0xe0;
+            let indicator = f_nri | 28;
+            let frag_size = max_payload - 2;
+            let body = &nal[1..];
+            let mut off = 0usize;
+            while off < body.len() {
+                let end = (off + frag_size).min(body.len());
+                let start = off == 0;
+                let finish = end == body.len();
+                let mut fh = nal_type;
+                if start { fh |= 0x80; }
+                if finish { fh |= 0x40; }
+                let marker = last_nal && finish;
+                let mut p = Vec::with_capacity(12 + 2 + (end - off));
+                p.extend_from_slice(&[0x80, if marker { 96 | 0x80 } else { 96 }]);
+                p.extend_from_slice(&seq.to_be_bytes());
+                p.extend_from_slice(&timestamp.to_be_bytes());
+                p.extend_from_slice(&ssrc.to_be_bytes());
+                p.push(indicator);
+                p.push(fh);
+                p.extend_from_slice(&body[off..end]);
+                *seq = seq.wrapping_add(1);
+                out.push(p);
+                off = end;
+            }
+        }
+    }
+    out
+}
+
+// --------------------------- fMP4 封装（H.264） ---------------------------
+
+fn be32(v: u32) -> [u8; 4] { v.to_be_bytes() }
+fn mp4_box(typ: &[u8; 4], payload: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&be32((8 + payload.len()) as u32));
+    out.extend_from_slice(typ);
+    out.extend_from_slice(&payload);
+    out
+}
+fn mp4_full(typ: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(4 + body.len());
+    p.extend_from_slice(&be32(((version as u32) << 24) | (flags & 0x00ff_ffff)));
+    p.extend_from_slice(body);
+    mp4_box(typ, p)
+}
+const MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
+
+pub fn mp4_init_segment(cfg: &H264Config) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut ftyp = Vec::new();
+    ftyp.extend_from_slice(b"isom");
+    ftyp.extend_from_slice(&be32(0x200));
+    for b in [b"isom", b"iso6", b"mp41", b"avc1"] { ftyp.extend_from_slice(b); }
+    out.extend_from_slice(&mp4_box(b"ftyp", ftyp));
+
+    // mvhd
+    let mut mvhd = Vec::new();
+    mvhd.extend_from_slice(&be32(0)); // creation
+    mvhd.extend_from_slice(&be32(0)); // modification
+    mvhd.extend_from_slice(&be32(1000)); // timescale
+    mvhd.extend_from_slice(&be32(0)); // duration
+    mvhd.extend_from_slice(&be32(0x0001_0000)); // rate
+    mvhd.extend_from_slice(&[0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]); // volume + reserved
+    for m in MATRIX { mvhd.extend_from_slice(&be32(m)); }
+    for _ in 0..6 { mvhd.extend_from_slice(&be32(0)); }
+    mvhd.extend_from_slice(&be32(2)); // next_track_id
+    let mvhd = mp4_full(b"mvhd", 0, 0, &mvhd);
+
+    // tkhd
+    let mut tkhd = Vec::new();
+    tkhd.extend_from_slice(&be32(0)); // creation
+    tkhd.extend_from_slice(&be32(0)); // modification
+    tkhd.extend_from_slice(&be32(1)); // track_id
+    tkhd.extend_from_slice(&be32(0)); // reserved
+    tkhd.extend_from_slice(&be32(0)); // duration
+    tkhd.extend_from_slice(&[0u8; 8]); // reserved
+    tkhd.extend_from_slice(&0u16.to_be_bytes()); // layer
+    tkhd.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
+    tkhd.extend_from_slice(&0u16.to_be_bytes()); // volume
+    tkhd.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    for m in MATRIX { tkhd.extend_from_slice(&be32(m)); }
+    tkhd.extend_from_slice(&be32(cfg.width << 16));
+    tkhd.extend_from_slice(&be32(cfg.height << 16));
+    let tkhd = mp4_full(b"tkhd", 0, 0x000007, &tkhd);
+
+    // mdhd
+    let mut mdhd = Vec::new();
+    mdhd.extend_from_slice(&be32(0));
+    mdhd.extend_from_slice(&be32(0));
+    mdhd.extend_from_slice(&be32(90000));
+    mdhd.extend_from_slice(&be32(0));
+    mdhd.extend_from_slice(&0x55c4u16.to_be_bytes()); // und
+    mdhd.extend_from_slice(&0u16.to_be_bytes());
+    let mdhd = mp4_full(b"mdhd", 0, 0, &mdhd);
+
+    // hdlr
+    let mut hdlr = Vec::new();
+    hdlr.extend_from_slice(&be32(0));
+    hdlr.extend_from_slice(b"vide");
+    hdlr.extend_from_slice(&[0u8; 12]);
+    hdlr.extend_from_slice(b"StardustVideo\0");
+    let hdlr = mp4_full(b"hdlr", 0, 0, &hdlr);
+
+    // vmhd
+    let mut vmhd = Vec::new();
+    vmhd.extend_from_slice(&0u16.to_be_bytes());
+    vmhd.extend_from_slice(&[0u8; 6]);
+    let vmhd = mp4_full(b"vmhd", 0, 1, &vmhd);
+
+    // dinf/dref/url
+    let url = mp4_full(b"url ", 0, 1, &[]);
+    let mut dref_body = Vec::new();
+    dref_body.extend_from_slice(&be32(1));
+    dref_body.extend_from_slice(&url);
+    let dref = mp4_full(b"dref", 0, 0, &dref_body);
+    let dinf = mp4_box(b"dinf", dref);
+
+    // stbl
+    let mut avcc = Vec::new();
+    avcc.push(1);
+    avcc.push(*cfg.sps.get(1).unwrap_or(&0x42));
+    avcc.push(*cfg.sps.get(2).unwrap_or(&0xe0));
+    avcc.push(*cfg.sps.get(3).unwrap_or(&0x1f));
+    avcc.push(0xff); // lengthSizeMinusOne = 3
+    avcc.push(0xe1); // numSPS = 1
+    avcc.extend_from_slice(&(cfg.sps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&cfg.sps);
+    avcc.push(1); // numPPS = 1
+    avcc.extend_from_slice(&(cfg.pps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&cfg.pps);
+    let avcc_box = mp4_box(b"avcC", avcc);
+
+    let mut avc1 = Vec::new();
+    avc1.extend_from_slice(&[0u8; 6]);
+    avc1.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    avc1.extend_from_slice(&0u16.to_be_bytes());
+    avc1.extend_from_slice(&0u16.to_be_bytes());
+    avc1.extend_from_slice(&[0u8; 12]);
+    avc1.extend_from_slice(&(cfg.width as u16).to_be_bytes());
+    avc1.extend_from_slice(&(cfg.height as u16).to_be_bytes());
+    avc1.extend_from_slice(&be32(0x0048_0000));
+    avc1.extend_from_slice(&be32(0x0048_0000));
+    avc1.extend_from_slice(&be32(0));
+    avc1.extend_from_slice(&1u16.to_be_bytes()); // frame_count
+    let mut cname = [0u8; 32];
+    let name = b"Stardust H.264";
+    cname[0] = name.len() as u8;
+    cname[1..1 + name.len()].copy_from_slice(name);
+    avc1.extend_from_slice(&cname);
+    avc1.extend_from_slice(&0x0018u16.to_be_bytes());
+    avc1.extend_from_slice(&0xffffu16.to_be_bytes());
+    avc1.extend_from_slice(&avcc_box);
+    let avc1_box = mp4_box(b"avc1", avc1);
+
+    let mut stsd_body = Vec::new();
+    stsd_body.extend_from_slice(&be32(1));
+    stsd_body.extend_from_slice(&avc1_box);
+    let stsd = mp4_full(b"stsd", 0, 0, &stsd_body);
+    let mut stts_body = Vec::new(); stts_body.extend_from_slice(&be32(0));
+    let stts = mp4_full(b"stts", 0, 0, &stts_body);
+    let mut stsc_body = Vec::new(); stsc_body.extend_from_slice(&be32(0));
+    let stsc = mp4_full(b"stsc", 0, 0, &stsc_body);
+    let mut stsz_body = Vec::new(); stsz_body.extend_from_slice(&be32(0)); stsz_body.extend_from_slice(&be32(0));
+    let stsz = mp4_full(b"stsz", 0, 0, &stsz_body);
+    let mut stco_body = Vec::new(); stco_body.extend_from_slice(&be32(0));
+    let stco = mp4_full(b"stco", 0, 0, &stco_body);
+
+    let mut stbl = Vec::new();
+    for b in [stsd, stts, stsc, stsz, stco] { stbl.extend_from_slice(&b); }
+    let stbl = mp4_box(b"stbl", stbl);
+    let minf = mp4_box(b"minf", [vmhd, dinf, stbl].concat());
+    let mdia = mp4_box(b"mdia", [mdhd, hdlr, minf].concat());
+    let trak = mp4_box(b"trak", [tkhd, mdia].concat());
+
+    // mvex/trex
+    let mut trex = Vec::new();
+    trex.extend_from_slice(&be32(1)); // track_id
+    trex.extend_from_slice(&be32(1)); // default_sample_description_index
+    trex.extend_from_slice(&be32(0));
+    trex.extend_from_slice(&be32(0));
+    trex.extend_from_slice(&be32(0));
+    let trex = mp4_full(b"trex", 0, 0, &trex);
+    let mvex = mp4_box(b"mvex", trex);
+
+    let moov = mp4_box(b"moov", [mvhd, trak, mvex].concat());
+    out.extend_from_slice(&moov);
+    out
+}
+
+pub fn mp4_media_segment(seq_no: u32, base_dts: u64, duration: u32, keyframe: bool, avcc: &[u8]) -> Vec<u8> {
+    let sample_flags: u32 = if keyframe { 0x0200_0000 } else { 0x0101_0000 };
+    let build_moof = |data_offset: u32| -> Vec<u8> {
+        let mfhd = mp4_full(b"mfhd", 0, 0, &be32(seq_no));
+        let mut tfhd_body = Vec::new();
+        tfhd_body.extend_from_slice(&be32(1)); // track_id
+        let tfhd = mp4_full(b"tfhd", 0, 0x020000, &tfhd_body); // default-base-is-moof
+        let mut tfdt_body = Vec::new();
+        tfdt_body.extend_from_slice(&base_dts.to_be_bytes());
+        let tfdt = mp4_full(b"tfdt", 1, 0, &tfdt_body);
+        let mut trun_body = Vec::new();
+        trun_body.extend_from_slice(&be32(1)); // sample_count
+        trun_body.extend_from_slice(&data_offset.to_be_bytes());
+        trun_body.extend_from_slice(&sample_flags.to_be_bytes()); // first_sample_flags
+        trun_body.extend_from_slice(&duration.to_be_bytes());
+        trun_body.extend_from_slice(&(avcc.len() as u32).to_be_bytes());
+        trun_body.extend_from_slice(&sample_flags.to_be_bytes());
+        let trun = mp4_full(b"trun", 0, 0x000705, &trun_body);
+        let traf = mp4_box(b"traf", [tfhd, tfdt, trun].concat());
+        mp4_box(b"moof", [mfhd, traf].concat())
+    };
+    let moof0 = build_moof(0);
+    let moof = build_moof((moof0.len() + 8) as u32);
+    let mut mdat = Vec::with_capacity(8 + avcc.len());
+    mdat.extend_from_slice(&be32((8 + avcc.len()) as u32));
+    mdat.extend_from_slice(b"mdat");
+    mdat.extend_from_slice(avcc);
+    [moof, mdat].concat()
 }
 
 struct Query(Vec<(String, String)>);
@@ -444,6 +1064,7 @@ mod platform {
     extern "C" {
         fn CFRelease(cf: *const c_void);
         fn CFDataCreateMutable(allocator: *const c_void, capacity: isize) -> CFRef;
+        fn CFBooleanGetValue(b: *const c_void) -> u8;
         fn CFDataGetLength(data: *const c_void) -> isize;
         fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
         fn CFStringCreateWithCString(allocator: *const c_void, s: *const c_char, encoding: u32) -> CFRef;
@@ -520,6 +1141,58 @@ mod platform {
     extern "C" {
         fn AXIsProcessTrusted() -> bool;
     }
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        fn CVPixelBufferCreate(allocator: *const c_void, width: usize, height: usize, pixel_format: u32, attrs: *const c_void, out: *mut *mut c_void) -> i32;
+        fn CVPixelBufferLockBaseAddress(pb: *mut c_void, flags: u64) -> i32;
+        fn CVPixelBufferUnlockBaseAddress(pb: *mut c_void, flags: u64) -> i32;
+        fn CVPixelBufferGetBaseAddress(pb: *mut c_void) -> *mut c_void;
+        fn CVPixelBufferGetBytesPerRow(pb: *mut c_void) -> usize;
+        fn CVPixelBufferRelease(pb: *mut c_void);
+    }
+
+    #[link(name = "CoreMedia", kind = "framework")]
+    extern "C" {
+        fn CMSampleBufferGetDataBuffer(sample: *mut c_void) -> *mut c_void;
+        fn CMSampleBufferGetFormatDescription(sample: *mut c_void) -> *mut c_void;
+        fn CMBlockBufferGetDataPointer(buffer: *mut c_void, offset: usize, length_at_offset: *mut usize, total_length: *mut usize, data_pointer: *mut *mut c_char) -> i32;
+        fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt: *mut c_void, index: usize, ptr_out: *mut *const u8, size_out: *mut usize, count_out: *mut usize, nal_len_out: *mut i32) -> i32;
+        fn CMSampleBufferGetOutputPresentationTimeStamp(sample: *mut c_void) -> CMTime;
+    }
+
+    #[link(name = "VideoToolbox", kind = "framework")]
+    extern "C" {
+        fn VTCompressionSessionCreate(allocator: *const c_void, width: i32, height: i32, codec_type: u32, encoder_spec: *const c_void, source_attrs: *const c_void, compressed_allocator: *const c_void, callback: *const c_void, refcon: *mut c_void, session_out: *mut *mut c_void) -> i32;
+        fn VTSessionSetProperty(session: *mut c_void, key: *const c_void, value: *const c_void) -> i32;
+        fn VTSessionCopyProperty(session: *mut c_void, key: *const c_void, allocator: *const c_void, value_out: *mut *mut c_void) -> i32;
+        fn VTCompressionSessionPrepareToEncodeFrames(session: *mut c_void) -> i32;
+        fn VTCompressionSessionEncodeFrame(session: *mut c_void, image: *mut c_void, pts: CMTime, duration: CMTime, frame_props: *const c_void, refcon: *mut c_void, flags_out: *mut u32) -> i32;
+        fn VTCompressionSessionCompleteFrames(session: *mut c_void, until_pts: CMTime) -> i32;
+        fn VTCompressionSessionInvalidate(session: *mut c_void);
+        static kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: *const c_void;
+        static kVTCompressionPropertyKey_RealTime: *const c_void;
+        static kVTCompressionPropertyKey_ProfileLevel: *const c_void;
+        static kVTProfileLevel_H264_Baseline_AutoLevel: *const c_void;
+        static kVTCompressionPropertyKey_AllowFrameReordering: *const c_void;
+        static kVTCompressionPropertyKey_MaxKeyFrameInterval: *const c_void;
+        static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: *const c_void;
+        static kVTCompressionPropertyKey_AverageBitRate: *const c_void;
+        static kVTCompressionPropertyKey_ExpectedFrameRate: *const c_void;
+        static kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: *const c_void;
+        static kVTEncodeFrameOptionKey_ForceKeyFrame: *const c_void;
+    }
+
+    #[link(name = "Accelerate", kind = "framework")]
+    extern "C" {
+        fn vImageScale_ARGB8888(src: *const vImage_Buffer, dst: *const vImage_Buffer, temp: *mut c_void, flags: u32) -> i32;
+    }
+
+    #[repr(C)]
+    struct vImage_Buffer { data: *mut c_void, height: usize, width: usize, row_bytes: usize }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CMTime { value: i64, timescale: i32, flags: u32, epoch: i64 }
 
     pub struct Frame {
         pub jpeg: Vec<u8>,
@@ -601,15 +1274,6 @@ mod platform {
         if !ctx.is_null() { CGContextRelease(ctx); }
         if !space.is_null() { CGColorSpaceRelease(space); }
         if out.is_empty() { Err("JPEG 编码结果为空".into()) } else { Ok(out) }
-    }
-
-    /// 一帧来自 CGDisplayStream 的 BGRA 原始像素（结构参考 RustDesk libs/scrap/quartz/frame.rs，MIT）。
-    pub struct RawFrame {
-        pub width: usize,
-        pub height: usize,
-        pub stride: usize,
-        pub data: Vec<u8>,
-        pub seq: u64,
     }
 
     struct StreamState {
@@ -776,12 +1440,245 @@ mod platform {
         }
     }
 
+    /// 计算编码目标尺寸（max_width=0 或大于源宽时保持原尺寸）。
+    pub fn scaled_size(w: usize, h: usize, max_width: u32) -> (usize, usize) {
+        if max_width > 0 && (max_width as usize) < w && w > 0 {
+            let tw = max_width as usize;
+            let th = ((h as f64) * (tw as f64) / (w as f64)).round().max(1.0) as usize;
+            (tw, th)
+        } else { (w, h) }
+    }
+
+    /// 用 Accelerate vImage 把 BGRA 帧缩放到目标尺寸。
+    pub fn scale_raw(raw: &RawFrame, tw: usize, th: usize) -> Result<RawFrame, String> {
+        unsafe {
+            let src = vImage_Buffer { data: raw.data.as_ptr() as *mut c_void, height: raw.height, width: raw.width, row_bytes: raw.stride };
+            let mut out = vec![0u8; tw * th * 4];
+            let dst = vImage_Buffer { data: out.as_mut_ptr() as *mut c_void, height: th, width: tw, row_bytes: tw * 4 };
+            let err = vImageScale_ARGB8888(&src, &dst, std::ptr::null_mut(), 0);
+            if err != 0 { return Err(format!("vImage 缩放失败: {err}")); }
+            Ok(RawFrame { width: tw, height: th, stride: tw * 4, data: out, seq: raw.seq })
+        }
+    }
+
+    pub struct EncodedFrame {
+        pub sps: Option<Vec<u8>>,
+        pub pps: Option<Vec<u8>>,
+        pub width: u32,
+        pub height: u32,
+        pub frame: H264Frame,
+    }
+
+    struct VtShared {
+        frames: Mutex<Vec<EncodedFrame>>,
+        params: Mutex<(Vec<u8>, Vec<u8>)>,
+    }
+
+    unsafe fn avcc_to_annexb(avcc: &[u8], sps: &[u8], pps: &[u8]) -> (Vec<u8>, bool) {
+        let mut out = Vec::with_capacity(avcc.len() + sps.len() + pps.len() + 16);
+        let mut key = false;
+        let mut i = 0usize;
+        while i + 4 <= avcc.len() {
+            let n = u32::from_be_bytes([avcc[i], avcc[i + 1], avcc[i + 2], avcc[i + 3]]) as usize;
+            i += 4;
+            if n == 0 || i + n > avcc.len() { break; }
+            let nal = &avcc[i..i + n];
+            let t = nal[0] & 0x1f;
+            if t == 5 { key = true; }
+            if t == 5 && !sps.is_empty() && !pps.is_empty() {
+                for p in [sps, pps] {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(p);
+                }
+            }
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nal);
+            i += n;
+        }
+        (out, key)
+    }
+
+    unsafe fn extract_param(fmt: *mut c_void, index: usize) -> Option<Vec<u8>> {
+        let mut ptr: *const u8 = std::ptr::null();
+        let mut size = 0usize;
+        let mut count = 0usize;
+        let mut nal_len = 0i32;
+        if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, index, &mut ptr, &mut size, &mut count, &mut nal_len) == 0
+            && !ptr.is_null() && size > 0 && size < 4096 {
+            Some(std::slice::from_raw_parts(ptr, size).to_vec())
+        } else { None }
+    }
+
+    extern "C" fn vt_output_callback(refcon: *mut c_void, _src: *mut c_void, status: i32, _flags: u32, sample: *mut c_void) {
+        if refcon.is_null() || sample.is_null() || status != 0 { return; }
+        let sh = unsafe { &*(refcon as *const VtShared) };
+        unsafe {
+            let fmt = CMSampleBufferGetFormatDescription(sample);
+            let mut sps_now: Option<Vec<u8>> = None;
+            let mut pps_now: Option<Vec<u8>> = None;
+            if !fmt.is_null() {
+                if let Some(s) = extract_param(fmt, 0) { sps_now = Some(s); }
+                if let Some(p) = extract_param(fmt, 1) { pps_now = Some(p); }
+            }
+            let (mut sps, mut pps) = sh.params.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut cfg_changed = false;
+            if let Some(s) = &sps_now { if s != &sps { sps = s.clone(); cfg_changed = true; } }
+            if let Some(p) = &pps_now { if p != &pps { pps = p.clone(); cfg_changed = true; } }
+            if cfg_changed { *sh.params.lock().unwrap_or_else(|e| e.into_inner()) = (sps.clone(), pps.clone()); }
+            let block = CMSampleBufferGetDataBuffer(sample);
+            if block.is_null() { return; }
+            let mut len_at = 0usize;
+            let mut total = 0usize;
+            let mut ptr: *mut c_char = std::ptr::null_mut();
+            if CMBlockBufferGetDataPointer(block, 0, &mut len_at, &mut total, &mut ptr) != 0 || ptr.is_null() || total == 0 { return; }
+            let avcc = std::slice::from_raw_parts(ptr as *const u8, total).to_vec();
+            let (annexb, key) = avcc_to_annexb(&avcc, &sps, &pps);
+            if annexb.is_empty() { return; }
+            let pts = CMSampleBufferGetOutputPresentationTimeStamp(sample);
+            let pts_ms = if pts.timescale > 0 { pts.value * 1000 / pts.timescale as i64 } else { pts.value };
+            let frame = H264Frame { seq: 0, pts_ms, keyframe: key, annexb, avcc };
+            let width = 0u32; let height = 0u32;
+            let _ = (width, height);
+            // 宽高由 VtEncoder 创建时写入共享；回调只需附带参数集变化
+            let sps_opt = if cfg_changed || key { Some(sps) } else { None };
+            let pps_opt = if cfg_changed || key { Some(pps) } else { None };
+            sh.frames.lock().unwrap_or_else(|e| e.into_inner()).push(EncodedFrame { sps: sps_opt, pps: pps_opt, width: 0, height: 0, frame });
+        }
+    }
+
+    /// VideoToolbox 硬件 H.264 编码器（实时低延迟，B 帧关闭，Baseline AutoLevel）。
+    pub struct VtEncoder {
+        session: *mut c_void,
+        shared: Arc<VtShared>,
+        refcon: *mut c_void,
+        width: usize,
+        height: usize,
+        hardware: bool,
+    }
+
+    unsafe fn vt_set_num(session: *mut c_void, key: *const c_void, v: i32) {
+        let n = CFNumberCreate(std::ptr::null(), 3 /* kCFNumberSInt32Type */, &v as *const i32 as *const c_void);
+        if !n.is_null() { let _ = VTSessionSetProperty(session, key, n as *const c_void); cf_release(n); }
+    }
+    unsafe fn vt_set_f64(session: *mut c_void, key: *const c_void, v: f64) {
+        let n = CFNumberCreate(std::ptr::null(), 13 /* kCFNumberDoubleType */, &v as *const f64 as *const c_void);
+        if !n.is_null() { let _ = VTSessionSetProperty(session, key, n as *const c_void); cf_release(n); }
+    }
+
+    impl VtEncoder {
+        pub fn new(width: usize, height: usize, fps: u32, bitrate_kbps: u32) -> Result<Self, String> {
+            unsafe {
+                let shared = Arc::new(VtShared { frames: Mutex::new(Vec::new()), params: Mutex::new((Vec::new(), Vec::new())) });
+                // 编码器规格：优先硬件编码（允许系统自动回退软件编码器）
+                let spec_keys: [*const c_void; 1] = [kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder];
+                let spec_vals: [*const c_void; 1] = [kCFBooleanTrue];
+                let spec = CFDictionaryCreate(std::ptr::null(), spec_keys.as_ptr(), spec_vals.as_ptr(), 1,
+                    &kCFTypeDictionaryKeyCallBacks as *const u8 as *const c_void,
+                    &kCFTypeDictionaryValueCallBacks as *const u8 as *const c_void);
+                let refcon = Arc::into_raw(shared.clone()) as *mut c_void;
+                let mut session: *mut c_void = std::ptr::null_mut();
+                let codec_type: u32 = 0x6176_6331; // kCMVideoCodecType_H264 'avc1'
+                let st = VTCompressionSessionCreate(std::ptr::null(), width as i32, height as i32, codec_type,
+                    spec as *const c_void, std::ptr::null(), std::ptr::null(),
+                    vt_output_callback as *const c_void, refcon, &mut session);
+                cf_release(spec);
+                if st != 0 || session.is_null() {
+                    let _ = Arc::from_raw(refcon as *const VtShared);
+                    return Err(format!("VideoToolbox 创建 H.264 编码会话失败（OSStatus={st}）"));
+                }
+                let _ = VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+                let _ = VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
+                let _ = VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+                vt_set_num(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (fps.max(1) * 2) as i32);
+                vt_set_num(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 2);
+                vt_set_num(session, kVTCompressionPropertyKey_AverageBitRate, (bitrate_kbps.max(200) as i32).saturating_mul(1000));
+                vt_set_f64(session, kVTCompressionPropertyKey_ExpectedFrameRate, fps.max(1) as f64);
+                let _ = VTCompressionSessionPrepareToEncodeFrames(session);
+                let mut hw = false;
+                let mut val: *mut c_void = std::ptr::null_mut();
+                if VTSessionCopyProperty(session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, std::ptr::null(), &mut val as *mut *mut c_void) == 0 && !val.is_null() {
+                    hw = CFBooleanGetValue(val as *const c_void) != 0;
+                    cf_release(val);
+                }
+                Ok(VtEncoder { session, shared, refcon, width, height, hardware: hw })
+            }
+        }
+        pub fn width(&self) -> usize { self.width }
+        pub fn height(&self) -> usize { self.height }
+        pub fn hardware(&self) -> bool { self.hardware }
+
+        pub fn encode(&mut self, frame: &RawFrame, pts_ms: i64, force_key: bool) -> Result<(), String> {
+            unsafe {
+                let mut pb: *mut c_void = std::ptr::null_mut();
+                let pixfmt: u32 = 0x4247_5241; // kCVPixelFormatType_32BGRA
+                let st = CVPixelBufferCreate(std::ptr::null(), self.width, self.height, pixfmt, std::ptr::null(), &mut pb);
+                if st != 0 || pb.is_null() { return Err(format!("CVPixelBufferCreate 失败: {st}")); }
+                let lock = CVPixelBufferLockBaseAddress(pb, 0);
+                if lock != 0 { CVPixelBufferRelease(pb); return Err(format!("CVPixelBufferLockBaseAddress 失败: {lock}")); }
+                let dst = CVPixelBufferGetBaseAddress(pb) as *mut u8;
+                let dst_stride = CVPixelBufferGetBytesPerRow(pb);
+                if dst.is_null() { CVPixelBufferUnlockBaseAddress(pb, 0); CVPixelBufferRelease(pb); return Err("CVPixelBuffer 基址为空".into()); }
+                let row = self.width * 4;
+                for y in 0..self.height {
+                    let src_off = y * frame.stride;
+                    if src_off + row <= frame.data.len() {
+                        std::ptr::copy_nonoverlapping(frame.data.as_ptr().add(src_off), dst.add(y * dst_stride), row);
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(pb, 0);
+                let pts = CMTime { value: pts_ms.max(0), timescale: 1000, flags: 1, epoch: 0 };
+                let dur = CMTime { value: 0, timescale: 1000, flags: 0, epoch: 0 };
+                let props = if force_key {
+                    let k: [*const c_void; 1] = [kVTEncodeFrameOptionKey_ForceKeyFrame];
+                    let v: [*const c_void; 1] = [kCFBooleanTrue];
+                    CFDictionaryCreate(std::ptr::null(), k.as_ptr(), v.as_ptr(), 1,
+                        &kCFTypeDictionaryKeyCallBacks as *const u8 as *const c_void,
+                        &kCFTypeDictionaryValueCallBacks as *const u8 as *const c_void)
+                } else { std::ptr::null_mut() };
+                let mut flags = 0u32;
+                let st = VTCompressionSessionEncodeFrame(self.session, pb, pts, dur, props as *const c_void, std::ptr::null_mut(), &mut flags);
+                cf_release(props);
+                CVPixelBufferRelease(pb);
+                if st != 0 { return Err(format!("VideoToolbox 编码失败（OSStatus={st}）")); }
+                Ok(())
+            }
+        }
+
+        pub fn take_frames(&self) -> Vec<EncodedFrame> {
+            let mut g = self.shared.frames.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out: Vec<EncodedFrame> = g.drain(..).collect();
+            for f in out.iter_mut() { f.width = self.width as u32; f.height = self.height as u32; }
+            out
+        }
+    }
+
+    impl Drop for VtEncoder {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.session.is_null() {
+                    let invalid = CMTime { value: 0, timescale: 0, flags: 0, epoch: 0 };
+                    let _ = VTCompressionSessionCompleteFrames(self.session, invalid);
+                    VTCompressionSessionInvalidate(self.session);
+                    CFRelease(self.session);
+                }
+                if !self.refcon.is_null() { let _ = Arc::from_raw(self.refcon as *const VtShared); }
+            }
+        }
+    }
+
     /// 供 capture_loop 使用的推流抓屏句柄。
     pub struct PushCapture(StreamCapture);
 
     impl PushCapture {
         pub fn start() -> Result<Self, String> { Ok(PushCapture(StreamCapture::start()?)) }
         pub fn stopped(&self) -> bool { self.0.stopped() }
+        pub fn next_raw(&self, after_seq: &mut u64, timeout: Duration) -> Option<RawFrame> {
+            match self.0.next_frame(*after_seq, timeout) {
+                Some(raw) => { *after_seq = raw.seq; Some(raw) }
+                None => None,
+            }
+        }
+        #[allow(dead_code)]
         pub fn next_jpeg(&self, after_seq: &mut u64, max_width: u32, quality: u8, timeout: Duration) -> Result<Option<Frame>, String> {
             match self.0.next_frame(*after_seq, timeout) {
                 Some(raw) => {
@@ -1119,4 +2016,112 @@ mod tests {
         // 未知路径 404
         assert_eq!(http(port, "GET", "/nope", Some(h.token()), "").0, 404);
     }
+    fn test_sps() -> Vec<u8> { vec![0x67, 0x42, 0xC0, 0x1F, 0xDA, 0x01, 0x40, 0x16] }
+    fn test_pps() -> Vec<u8> { vec![0x68, 0xCE, 0x3C, 0x80] }
+
+    #[test]
+    fn mp4_init_and_segment_have_valid_structure() {
+        let cfg = H264Config { sps: test_sps(), pps: test_pps(), width: 1280, height: 720 };
+        assert_eq!(cfg.codec_string(), "avc1.42C01F");
+        let init = mp4_init_segment(&cfg);
+        assert_eq!(&init[4..8], b"ftyp");
+        let mut pos = 0usize;
+        let mut types = Vec::new();
+        while pos + 8 <= init.len() {
+            let sz = u32::from_be_bytes(init[pos..pos + 4].try_into().unwrap()) as usize;
+            if sz < 8 || pos + sz > init.len() { break; }
+            types.push(String::from_utf8_lossy(&init[pos + 4..pos + 8]).to_string());
+            pos += sz;
+        }
+        assert!(types.contains(&"ftyp".to_string()));
+        assert!(types.contains(&"moov".to_string()));
+        assert_eq!(pos, init.len(), "boxes must consume init segment exactly");
+        assert!(init.windows(4).any(|w| w == b"avcC"));
+        // 关键帧 media segment
+        let avcc = [0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21];
+        let seg = mp4_media_segment(1, 0, 3000, true, &avcc);
+        assert_eq!(&seg[4..8], b"moof");
+        let moof_sz = u32::from_be_bytes(seg[0..4].try_into().unwrap()) as usize;
+        assert_eq!(&seg[moof_sz + 4..moof_sz + 8], b"mdat");
+        assert_eq!(seg.len(), moof_sz + 8 + avcc.len());
+        // trun data_offset 应指向 mdat payload 起点（moof + 8）
+        let marker = b"trun";
+        let trun = seg.windows(4).position(|w| w == marker).unwrap() - 4;
+        let flags = u32::from_be_bytes(seg[trun + 8..trun + 12].try_into().unwrap()) & 0xffffff;
+        assert_eq!(flags & 0x1, 1);
+        let sample_count = u32::from_be_bytes(seg[trun + 12..trun + 16].try_into().unwrap());
+        let data_offset = u32::from_be_bytes(seg[trun + 16..trun + 20].try_into().unwrap()) as usize;
+        assert_eq!(sample_count, 1);
+        assert_eq!(data_offset, moof_sz + 8);
+    }
+
+    #[test]
+    fn rtp_packetizer_fu_a_roundtrip() {
+        let small = vec![0x65, 1, 2, 3, 4];
+        let big: Vec<u8> = (0..3000).map(|i| if i == 0 { 0x65 } else { (i % 251) as u8 }).collect();
+        let mut large_nal = vec![0x41u8];
+        large_nal.extend_from_slice(&big[1..]);
+        let nalus: Vec<&[u8]> = vec![&small, &large_nal];
+        let mut seq = 100u16;
+        let pkts = rtp_packetize_h264(&nalus, &mut seq, 90000 * 7, 0x11223344, 1000);
+        assert!(pkts.len() > 3);
+        assert_eq!(seq, 100 + pkts.len() as u16);
+        // 第一包是单 NAL，标记位为 0（不是最后一包）
+        assert_eq!(pkts[0][1] & 0x80, 0);
+        assert_eq!(&pkts[0][12..], &small[..]);
+        let mut rebuilt = Vec::new();
+        let mut started = false;
+        for (i, p) in pkts.iter().enumerate() {
+            assert_eq!(p[0], 0x80);
+            assert_eq!(u16::from_be_bytes(p[2..4].try_into().unwrap()), 100 + i as u16);
+            assert_eq!(u32::from_be_bytes(p[4..8].try_into().unwrap()), 90000 * 7);
+            assert_eq!(u32::from_be_bytes(p[8..12].try_into().unwrap()), 0x11223344);
+            if i == 0 { continue; }
+            let ind = p[12];
+            let fh = p[13];
+            assert_eq!(ind & 0x1f, 28);
+            let typ = fh & 0x1f;
+            assert_eq!(typ, 1);
+            if fh & 0x80 != 0 { started = true; rebuilt.push(ind & 0xe0 | typ); }
+            rebuilt.extend_from_slice(&p[14..]);
+            let is_last = i + 1 == pkts.len();
+            assert_eq!(p[1] & 0x80 != 0, is_last);
+            let _ = started;
+        }
+        assert_eq!(rebuilt, large_nal);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_encodes_h264_keyframe() {
+        let (w, h) = (640usize, 360usize);
+        let mut data = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                data[o] = (x * 255 / w) as u8;
+                data[o + 1] = (y * 255 / h) as u8;
+                data[o + 2] = 128;
+                data[o + 3] = 255;
+            }
+        }
+        let raw = RawFrame { width: w, height: h, stride: w * 4, data, seq: 1 };
+        let mut enc = platform::VtEncoder::new(w, h, 30, 2000).expect("create VT encoder");
+        enc.encode(&raw, 0, false).expect("encode first frame");
+        let mut frames = Vec::new();
+        for _ in 0..200 {
+            frames.extend(enc.take_frames());
+            if !frames.is_empty() { break; }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!frames.is_empty(), "VideoToolbox should emit an encoded frame");
+        let f = &frames[0];
+        assert!(f.frame.keyframe, "first encoded frame should be a keyframe");
+        assert!(f.frame.avcc.len() > 4);
+        assert!(f.frame.annexb.windows(4).any(|w| w == [0, 0, 0, 1]));
+        assert!(split_annexb(&f.frame.annexb).iter().any(|n| n[0] & 0x1f == 5), "IDR slice expected");
+        assert!(f.sps.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "SPS expected");
+        println!("VideoToolbox encoder hardware={} frame_bytes={}", enc.hardware(), f.frame.annexb.len());
+    }
+
 }

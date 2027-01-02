@@ -53,6 +53,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 import ssl
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SYS = platform.system()
@@ -180,6 +181,108 @@ def _native_request(path, method="GET", obj=None, timeout=6.0):
         return 0, {"ok": False, "error": str(e)[:160]}
 
 
+_NATIVE_H264_CACHE = {"at": 0.0, "info": None}
+_NATIVE_H264_LOCK = threading.Lock()
+
+
+def native_video_config(fps=None, max_width=None, bitrate_kbps=None):
+    """更新 Rust 原生引擎的编码参数（帧率/最大宽度/码率）。"""
+    if not NATIVE_URL:
+        return False
+    payload = {}
+    try:
+        if fps is not None:
+            payload["fps"] = int(max(1, min(60, int(round(float(fps))))))
+        if max_width is not None:
+            payload["max_width"] = int(max(0, min(3840, int(max_width))))
+        if bitrate_kbps is not None:
+            payload["bitrate_kbps"] = int(max(200, min(60000, int(bitrate_kbps))))
+    except Exception:
+        return False
+    st, _ = _native_request("/config", "POST", payload, timeout=2.0)
+    return st == 200
+
+
+def native_h264_info(force=False, fps=None, max_width=None):
+    """查询原生 H.264 编码器状态；首次会触发 VideoToolbox 会话创建。"""
+    if not NATIVE_URL:
+        return {"ok": True, "native": False, "ready": False, "codec": "avc1.42E01E"}
+    with _NATIVE_H264_LOCK:
+        now = time.time()
+        if not force and _NATIVE_H264_CACHE["info"] and now - _NATIVE_H264_CACHE["at"] < 2.0:
+            return _NATIVE_H264_CACHE["info"]
+        # 始终把当前助手画质配置同步给原生编码器，避免只改 /config 后原生仍用旧分辨率/帧率
+        try:
+            use_fps = fps if fps is not None else float(cfg_get("fps", 8) or 8)
+            use_mw = max_width if max_width is not None else int(cfg_get("max_width", 0) or 0)
+            bitrate = max(800, int(cfg_get("bitrate", 1200) or 1200))
+            native_video_config(fps=use_fps, max_width=use_mw, bitrate_kbps=bitrate)
+        except Exception:
+            pass
+        st, j = _native_request("/h264/info", "GET", None, timeout=3.0)
+        if st != 200 or not isinstance(j, dict):
+            j = {"ok": False, "native": False, "ready": False, "codec": "avc1.42E01E", "error": "native h264 unavailable"}
+        _NATIVE_H264_CACHE["at"] = time.time()
+        _NATIVE_H264_CACHE["info"] = j
+        return j
+
+
+def native_h264_ready(fps=None, max_width=None):
+    j = native_h264_info(force=True, fps=fps, max_width=max_width)
+    return bool(j.get("ready"))
+
+
+def _proxy_native_h264(handler, max_w, fps):
+    """把 Rust 原生 VideoToolbox fMP4 流转发给浏览器；失败返回 False 由 ffmpeg 回退。"""
+    if not NATIVE_URL:
+        return False
+    try:
+        native_video_config(fps=fps, max_width=max_w, bitrate_kbps=max(800, int(cfg_get("bitrate", 1200) or 1200)))
+        url = NATIVE_URL.rstrip("/") + "/h264?fps=%d" % int(max(1, min(60, fps)))
+        req = urllib.request.Request(url, headers={"X-Stardust-Native": NATIVE_TOKEN})
+        # 先拿到响应头再向浏览器发 200，避免原生引擎未就绪时误发成功状态
+        r = LOCAL_NO_PROXY.open(req, timeout=12.0)
+        if r.status != 200:
+            try:
+                r.read(512)
+                r.close()
+            except Exception:
+                pass
+            return False
+        handler.send_response(200)
+        handler.send_header("Content-Type", r.headers.get("Content-Type", "video/mp4"))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Connection", "close")
+        codec = r.headers.get("X-Stardust-Codec", "")
+        enc = r.headers.get("X-Stardust-Encoder", "")
+        if codec:
+            handler.send_header("X-Stardust-Codec", codec)
+        if enc:
+            handler.send_header("X-Stardust-Encoder", enc)
+        handler.end_headers()
+        try:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+        except Exception:
+            pass
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+        return True
+    except Exception as e:
+        try:
+            sys.stderr.write("[assist h264] native proxy fallback: %r\n" % (e,))
+        except Exception:
+            pass
+        return False
+
+
 def native_input(event):
     """把输入事件交给 Rust 原生引擎；返回 (ok, err)。"""
     if not NATIVE_URL:
@@ -211,7 +314,11 @@ def _sync_native_config():
         if key == _NATIVE_CFG_SENT:
             return
         _NATIVE_CFG_SENT = key
-    _native_request("/config", "POST", {"fps": fps, "max_width": mw, "quality": quality}, timeout=3.0)
+    try:
+        bitrate = int(cfg_get("bitrate", 1200) or 1200)
+    except Exception:
+        bitrate = 1200
+    _native_request("/config", "POST", {"fps": max(fps, 15), "max_width": mw, "quality": quality, "bitrate_kbps": max(800, bitrate)}, timeout=3.0)
 AUTH_TOKENS = set()
 AUTH_FAILS = {}
 AUTH_LOCK = threading.Lock()
@@ -1061,7 +1168,9 @@ def parse_range(header, total):
 # H.264 fMP4 流（MSE 用）
 # ---------------------------------------------------------------------------
 def h264_stream(handler, max_w, fps):
-    """用 ffmpeg 把共享抓屏管线的最新帧编码为 H.264 fragmented MP4 输出。无 ffmpeg 返回 False。"""
+    """H.264 fragmented MP4 输出：优先 Rust VideoToolbox 原生硬件编码，失败回退 ffmpeg/libx264。"""
+    if _proxy_native_h264(handler, max_w, fps):
+        return True
     ff = find_ffmpeg()
     if not ff:
         return False
@@ -1288,6 +1397,91 @@ if HAS_WEBRTC:
             self._stopped.set()
 
 
+    class NativeScreenTrack(_VideoStreamTrack):
+        """Rust VideoToolbox 预编码 H.264 轨道：直接把 Annex-B NAL 作为 av.Packet 交给 aiortc 的
+        H264 打包器（RTP FU-A），不再做 JPEG 解码 + libx264 重编码。"""
+        kind = "video"
+
+        def __init__(self, max_width=None, fps=None):
+            super().__init__()
+            self._stopped = threading.Event()
+            self._max_w = int(max_width if max_width is not None else (cfg_get("max_width", 0) or 0))
+            self._fps = max(1.0, min(60.0, float(fps if fps is not None else (cfg_get("fps", 8) or 8))))
+            self._resp = None
+            self._opened = False
+            self._first_pts = None
+
+        def open(self):
+            if self._opened:
+                return
+            if not NATIVE_URL:
+                raise RuntimeError("native engine not configured")
+            bitrate = max(800, int(cfg_get("bitrate", 1200) or 1200))
+            native_video_config(fps=self._fps, max_width=self._max_w, bitrate_kbps=bitrate)
+            url = NATIVE_URL.rstrip("/") + "/h264/annexb"
+            req = urllib.request.Request(url, headers={"X-Stardust-Native": NATIVE_TOKEN})
+            r = LOCAL_NO_PROXY.open(req, timeout=8.0)
+            ctype = r.headers.get("Content-Type", "")
+            if r.status != 200 or "annexb" not in ctype:
+                try:
+                    r.read(512)
+                    r.close()
+                except Exception:
+                    pass
+                raise RuntimeError("native h264 stream unavailable (HTTP %s)" % r.status)
+            self._resp = r
+            self._opened = True
+
+        def _read_exact(self, n):
+            buf = b""
+            while len(buf) < n:
+                chunk = self._resp.read(n - len(buf))
+                if not chunk:
+                    raise EOFError("native h264 stream closed")
+                buf += chunk
+            return buf
+
+        def _read_packet(self):
+            hdr = self._read_exact(13)
+            flags, length, pts_ms = struct.unpack(">BIq", hdr)
+            if length <= 0 or length > 32 * 1024 * 1024:
+                raise RuntimeError("bad native h264 frame length: %d" % length)
+            data = self._read_exact(length)
+            pkt = _av.Packet(data)
+            ts = int(pts_ms * 90)
+            if self._first_pts is None:
+                self._first_pts = ts
+            pkt.pts = max(0, ts - self._first_pts)
+            pkt.dts = pkt.pts
+            pkt.time_base = Fraction(1, 90000)
+            return pkt
+
+        async def recv(self):
+            if not self._opened:
+                await _asyncio.get_running_loop().run_in_executor(None, self.open)
+            while True:
+                if self._stopped.is_set():
+                    raise Exception("track stopped")
+                try:
+                    pkt = await _asyncio.get_running_loop().run_in_executor(None, self._read_packet)
+                except Exception as e:
+                    if self._stopped.is_set():
+                        raise Exception("track stopped")
+                    raise
+                if pkt is not None:
+                    return pkt
+
+        def stop(self):
+            self._stopped.set()
+            r = self._resp
+            self._resp = None
+            if r is not None:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+
+
 class RtcSessions:
     """管理 WebRTC PeerConnection：每个 sid 一个 PC；信令由 HTTP 端点收发，ICE 走 Trickle。"""
 
@@ -1346,7 +1540,29 @@ class RtcSessions:
                 sys.stderr.write("[assist rtc] %s state=%s\n" % (sid, st))
 
         pc.on("connectionstatechange", _on_state)
-        track = ScreenTrack(max_width=max_width, fps=fps)
+        track = None
+        # 优先使用 Rust VideoToolbox 预编码 H.264 轨（硬件编码 + aiortc RTP 打包/DTLS-SRTP/ICE）
+        if NATIVE_URL:
+            nt = None
+            try:
+                info = await _asyncio.get_running_loop().run_in_executor(
+                    None, lambda: native_h264_info(force=True, fps=fps, max_width=max_width))
+                if info.get("ready"):
+                    nt = NativeScreenTrack(max_width=max_width, fps=fps)
+                    await _asyncio.get_running_loop().run_in_executor(None, nt.open)
+                    track = nt
+                    sys.stderr.write("[assist rtc] video track: rust-videotoolbox-h264 (%s, hw=%s)\n" % (info.get("codec"), info.get("hardware")))
+            except Exception as e:
+                sys.stderr.write("[assist rtc] native h264 track unavailable, fallback to jpeg track: %r\n" % (e,))
+                try:
+                    if nt is not None:
+                        nt.stop()
+                except Exception:
+                    pass
+                track = None
+        if track is None:
+            track = ScreenTrack(max_width=max_width, fps=fps)
+            sys.stderr.write("[assist rtc] video track: python-jpeg-av\n")
         pc.addTrack(track)
         self._apply_codec_preference(pc, codec or cfg_get("rtc_codec", "h264"))
         await pc.setRemoteDescription(_RTCSessionDescription(sdp=sdp, type=typ or "offer"))
@@ -1449,13 +1665,23 @@ function setMode(m){
   else if(m==='mse'){ useMSE(); }
   else if(m==='rtc'){ useRTC(); }
 }
-function useMSE(){
+async function useMSE(){
   if(!window.MediaSource){ st.textContent='当前浏览器不支持 MSE'; return; }
-  stopAll(); mode='mse'; img.style.display='none'; vid.dataset.on='1'; vid.style.display=''; vid.srcObject=null; codecEl.textContent='H.264·MSE';
+  let codec='avc1.42E01E', nativeH264=false, hw=false, encMode='';
+  try{
+    const info=await fetch(streamUrl('/h264/info')).then(x=>x.json());
+    if(info && info.codec) codec=info.codec;
+    nativeH264=!!(info && info.native && info.ready); hw=!!(info && info.hardware); encMode=(info && info.mode)||'';
+  }catch(e){}
+  stopAll(); mode='mse'; img.style.display='none'; vid.dataset.on='1'; vid.style.display=''; vid.srcObject=null;
+  codecEl.textContent='H.264·MSE'+(nativeH264?('·'+(hw?'VideoToolbox':'Native')):'');
   const ms=new MediaSource(), url=URL.createObjectURL(ms);
   vid.src=url; vid.muted=true; vid.play().catch(()=>{});
   ms.addEventListener('sourceopen',()=>{
-    let sb; try{ sb=ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"'); }catch(e){ st.textContent='MSE 不支持 H.264: '+e; return; }
+    const candidates=[codec,'avc1.42E01E','avc1.42C01F','avc1.42C028','avc1.4D401F','avc1.640028'];
+    let sb=null, lastErr='';
+    for(const c of candidates){ try{ sb=ms.addSourceBuffer('video/mp4; codecs="'+c+'"'); codecEl.textContent=codecEl.textContent.replace(/·[A-Za-z0-9]+$/,'')+'·'+c; break; }catch(e){ lastErr=e; } }
+    if(!sb){ st.textContent='MSE 不支持 H.264: '+lastErr; return; }
     const queue=[]; let busy=false;
     function pump(){ if(busy||!queue.length||sb.updating) return; busy=true; try{ sb.appendBuffer(queue.shift()); }catch(e){ busy=false; st.textContent='MSE 追加失败，重连中'; return; } }
     sb.addEventListener('updateend',()=>{ busy=false; try{ if(!sb.buffered.length || vid.currentTime < sb.buffered.end(sb.buffered.length-1)-2){ vid.currentTime=Math.max(0,sb.buffered.end(sb.buffered.length-1)-1.2); } }catch(e){} pump(); });
@@ -1812,7 +2038,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {
                 "ok": True, "webrtc": HAS_WEBRTC, "ice_servers": ice_servers_browser(),
                 "sessions": len(_rtc.sessions) if _rtc else 0,
-                "capture": CAPTURE.mode, "engine": "rust-native" if (NATIVE_URL and CAPTURE.mode.startswith("rust-native")) else "python", "view_only": MOBILE_VIEW_ONLY, "config": {"max_width": cfg_get("max_width", 0), "fps": cfg_get("fps", 8), "bitrate": cfg_get("bitrate", 1200)},
+                "capture": CAPTURE.mode, "engine": "rust-native" if (NATIVE_URL and CAPTURE.mode.startswith("rust-native")) else "python",
+                "native_h264": native_h264_info() if NATIVE_URL else {"native": False, "ready": False},
+                "view_only": MOBILE_VIEW_ONLY, "config": {"max_width": cfg_get("max_width", 0), "fps": cfg_get("fps", 8), "bitrate": cfg_get("bitrate", 1200)},
             })
             return
         if path == "/clipboard":
@@ -1902,6 +2130,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/":
             self._send(200, "text/html; charset=utf-8", VIEWER_HTML.encode("utf-8"))
+            return
+        if path == "/h264/info":
+            info = native_h264_info(force=True) if NATIVE_URL else {"ok": True, "native": False, "ready": False, "codec": "avc1.42E01E"}
+            self._json(200, {
+                "ok": True, "native": bool(info.get("native")), "ready": bool(info.get("ready")),
+                "codec": info.get("codec") or "avc1.42E01E",
+                "hardware": bool(info.get("hardware")), "mode": info.get("mode") or ("videotoolbox-h264" if info.get("native") else "libx264"),
+                "width": info.get("width") or 0, "height": info.get("height") or 0,
+                "transports": info.get("transports") or [],
+            })
             return
         if path == "/h264":
             try:
