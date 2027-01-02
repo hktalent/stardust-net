@@ -1,5 +1,10 @@
 //! 远程协助原生媒体服务（Rust 抓屏/JPEG 编码/输入注入）。
 //!
+//! 版权与许可证说明：本文件中的 CGDisplayStream 推流抓屏部分适配自 RustDesk `libs/scrap/quartz`
+//! （https://github.com/rustdesk/rustdesk，提交 0e8cfbf58014652b21589ca1d21eb95dd99fd469，AGPL-3.0；
+//! 其上游 scrap 为 MIT，Copyright (c) 2017 Ram <quadrupleslap@gmail.com>）。本项目整体按 AGPL-3.0 发布，
+//! 详见仓库根目录 LICENSE 与 THIRD_PARTY_NOTICES.md。
+//!
 //! 目标：把原先依赖 Python 子进程 + 系统截屏命令 + osascript 的热路径迁到 Rust：
 //! - macOS 通过 CoreGraphics 抓屏、ImageIO 编码 JPEG、CGEvent 注入鼠标/键盘；
 //! - 在 127.0.0.1 随机端口提供 `/health`、`/frame`、`/stream`、`/input`、`/config`；
@@ -139,16 +144,48 @@ fn random_token() -> String {
 }
 
 fn capture_loop(sh: Arc<Shared>) {
+    // 首选 CGDisplayStream 推流抓屏（参考 RustDesk libs/scrap）；不可用时回退拉取式抓屏。
+    let mut push = match platform::PushCapture::start() {
+        Ok(p) => {
+            if let Ok(mut m) = sh.capture_mode.lock() { *m = "rust-cgdisplaystream".into(); }
+            Some(p)
+        }
+        Err(e) => {
+            // 没有权限时不缓存错误，由拉取路径在每一轮给出明确提示，用户授权后可自动恢复
+            if !e.contains("未获得屏幕录制权限") { sh.set_error(e); }
+            None
+        }
+    };
+    let mut after_seq = 0u64;
     let mut consecutive_errors = 0u32;
     while !sh.stop.load(Ordering::SeqCst) {
         let cfg = sh.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let t0 = Instant::now();
-        match platform::capture_jpeg(cfg.max_width, cfg.quality) {
-            Ok(frame) => {
+        let frame_res: Result<Option<platform::Frame>, String>;
+        let mut push_idle = false;
+        if let Some(p) = push.as_ref() {
+            if p.stopped() {
+                push = None;
+                continue;
+            }
+            // 屏幕静止时 CGDisplayStream 不推帧：等到下一个变化或 250ms 后检查停止标志
+            match p.next_jpeg(&mut after_seq, cfg.max_width, cfg.quality, Duration::from_millis(250)) {
+                Ok(Some(f)) => { frame_res = Ok(Some(f)); }
+                Ok(None) => { frame_res = Ok(None); push_idle = true; }
+                Err(e) => { frame_res = Err(e); }
+            }
+        } else {
+            frame_res = platform::capture_jpeg(cfg.max_width, cfg.quality).map(Some);
+        }
+        match frame_res {
+            Ok(Some(frame)) => {
                 consecutive_errors = 0;
                 sh.set_error("");
                 if let Ok(mut m) = sh.capture_mode.lock() { *m = frame.mode.to_string(); }
                 sh.publish(frame.jpeg, frame.width, frame.height);
+            }
+            Ok(None) => {
+                if push_idle { continue; }
             }
             Err(e) => {
                 consecutive_errors += 1;
@@ -156,17 +193,20 @@ fn capture_loop(sh: Arc<Shared>) {
                 // 无权限/无显示器：降低轮询频率，等待用户授权后自动恢复
                 let backoff = (consecutive_errors.min(6) as u64) * 120;
                 thread::sleep(Duration::from_millis(backoff));
+                // 推流建立失败后尝试降级为拉取路径
+                if push.is_some() { push = None; }
                 continue;
             }
         }
         let interval = Duration::from_millis((1000 / cfg.fps.clamp(1, 60).max(1)) as u64);
         let elapsed = t0.elapsed();
         if interval > elapsed {
-            let mut waited = Duration::ZERO;
             let rem = interval - elapsed;
+            let mut waited = Duration::ZERO;
             while waited < rem && !sh.stop.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(10).min(rem - waited));
-                waited += Duration::from_millis(10).min(rem - waited);
+                let step = Duration::from_millis(10).min(rem - waited);
+                thread::sleep(step);
+                waited += step;
             }
         }
     }
@@ -389,6 +429,7 @@ fn constant_eq(a: &str, b: &str) -> bool {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
+    use block::{Block, ConcreteBlock};
     use std::ffi::{c_char, c_void};
 
     #[repr(C)] #[derive(Clone, Copy)] struct CGPoint { x: f64, y: f64 }
@@ -416,6 +457,8 @@ mod platform {
     extern "C" {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayCreateImage(display: u32) -> CGImageRef;
+        fn CGImageCreate(width: usize, height: usize, bits_per_component: usize, bits_per_pixel: usize, bytes_per_row: usize, space: CGColorSpaceRef, bitmap_info: u32, provider: *mut c_void, decode: *const c_void, should_interpolate: bool, intent: u32) -> CGImageRef;
+        fn CGDataProviderCreateWithData(info: *mut c_void, data: *const c_void, size: usize, release_data: *const c_void) -> *mut c_void;
         fn CGDisplayBounds(display: u32) -> CGRect;
         fn CGImageGetWidth(image: CGImageRef) -> usize;
         fn CGImageGetHeight(image: CGImageRef) -> usize;
@@ -428,6 +471,20 @@ mod platform {
         fn CGContextSetInterpolationQuality(ctx: CGContextRef, quality: i32);
         fn CGContextRelease(ctx: CGContextRef);
         fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+        fn CGDisplayModeGetPixelWidth(mode: *mut c_void) -> usize;
+        fn CGDisplayModeGetPixelHeight(mode: *mut c_void) -> usize;
+        fn CGDisplayPixelsWide(display: u32) -> usize;
+        fn CGDisplayPixelsHigh(display: u32) -> usize;
+        fn CGDisplayStreamCreateWithDispatchQueue(display: u32, output_width: usize, output_height: usize, pixel_format: u32, properties: *mut c_void, queue: *mut c_void, handler: *const c_void) -> *mut c_void;
+        fn CGDisplayStreamStart(stream: *mut c_void) -> i32;
+        fn CGDisplayStreamStop(stream: *mut c_void) -> i32;
+        static kCGDisplayStreamShowCursor: *const c_void;
+        static kCGDisplayStreamPreserveAspectRatio: *const c_void;
+        static kCGDisplayStreamMinimumFrameTime: *const c_void;
+        static kCGDisplayStreamQueueDepth: *const c_void;
+        static kCFBooleanTrue: *const c_void;
+        static kCFBooleanFalse: *const c_void;
         fn CGEventCreateMouseEvent(source: *mut c_void, mouse_type: u32, mouse_cursor_position: CGPoint, mouse_button: u32) -> *mut c_void;
         fn CGEventCreateKeyboardEvent(source: *mut c_void, virtual_key: u16, key_down: bool) -> *mut c_void;
         fn CGEventCreateScrollWheelEvent2(source: *mut c_void, units: u32, wheel_count: u32, wheel1: i32, wheel2: i32, wheel3: i32) -> *mut c_void;
@@ -436,6 +493,20 @@ mod platform {
         fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
         fn CGEventPost(tap: u32, event: *mut c_void);
         fn CGEventSourceCreate(state: i32) -> *mut c_void;
+    }
+
+    #[link(name = "IOSurface", kind = "framework")]
+    extern "C" {
+        fn IOSurfaceGetBaseAddressOfPlane(surface: *mut c_void, plane: usize) -> *mut c_void;
+        fn IOSurfaceGetBytesPerRowOfPlane(surface: *mut c_void, plane: usize) -> usize;
+        fn IOSurfaceLock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
+        fn IOSurfaceUnlock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
+    }
+
+    #[link(name = "System", kind = "dylib")]
+    extern "C" {
+        fn dispatch_queue_create(label: *const c_char, attr: *mut c_void) -> *mut c_void;
+        fn dispatch_release(object: *mut c_void);
     }
 
     #[link(name = "ImageIO", kind = "framework")]
@@ -530,6 +601,196 @@ mod platform {
         if !ctx.is_null() { CGContextRelease(ctx); }
         if !space.is_null() { CGColorSpaceRelease(space); }
         if out.is_empty() { Err("JPEG 编码结果为空".into()) } else { Ok(out) }
+    }
+
+    /// 一帧来自 CGDisplayStream 的 BGRA 原始像素（结构参考 RustDesk libs/scrap/quartz/frame.rs，MIT）。
+    pub struct RawFrame {
+        pub width: usize,
+        pub height: usize,
+        pub stride: usize,
+        pub data: Vec<u8>,
+        pub seq: u64,
+    }
+
+    struct StreamState {
+        frame: Mutex<Option<RawFrame>>,
+        cv: Condvar,
+        stopped: AtomicBool,
+        seq: AtomicU64,
+    }
+
+    /// macOS CGDisplayStream 推流抓屏（适配自 RustDesk libs/scrap/quartz 的 CGDisplayStream 用法，MIT）。
+    /// 相比 CGDisplayCreateImage 的“每帧全屏拉取”，这里由系统在屏幕变化时推送 IOSurface，只在回调里做一次内存拷贝。
+    pub struct StreamCapture {
+        stream: *mut c_void,
+        queue: *mut c_void,
+        state: Arc<StreamState>,
+        width: usize,
+        height: usize,
+    }
+
+    impl StreamCapture {
+        pub fn start() -> Result<Self, String> {
+            unsafe {
+                if !CGPreflightScreenCaptureAccess() {
+                    return Err("未获得屏幕录制权限：请在 系统设置 → 隐私与安全性 → 屏幕录制 中授权星尘之网/终端".into());
+                }
+                let display = CGMainDisplayID();
+                let mode = CGDisplayCopyDisplayMode(display);
+                let (mut width, mut height) = if !mode.is_null() {
+                    let w = CGDisplayModeGetPixelWidth(mode);
+                    let h = CGDisplayModeGetPixelHeight(mode);
+                    CFRelease(mode as *const c_void);
+                    (w, h)
+                } else { (0, 0) };
+                if width == 0 || height == 0 {
+                    width = CGDisplayPixelsWide(display);
+                    height = CGDisplayPixelsHigh(display);
+                }
+                if width == 0 || height == 0 { return Err("无法获取主显示器分辨率".into()); }
+
+                let state = Arc::new(StreamState {
+                    frame: Mutex::new(None),
+                    cv: Condvar::new(),
+                    stopped: AtomicBool::new(false),
+                    seq: AtomicU64::new(0),
+                });
+                let st = state.clone();
+                let handler = ConcreteBlock::new(move |status: i32, _time: u64, surface: *mut c_void, _update: *mut c_void| {
+                    if status == 3 { // kCGDisplayStreamFrameStatusStopped
+                        st.stopped.store(true, Ordering::SeqCst);
+                        st.cv.notify_all();
+                        return;
+                    }
+                    if status != 0 || surface.is_null() { return; } // 0 = FrameComplete
+                    unsafe {
+                        if IOSurfaceLock(surface, 1 /* read only */, std::ptr::null_mut()) != 0 { return; }
+                        let base = IOSurfaceGetBaseAddressOfPlane(surface, 0) as *const u8;
+                        let stride = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
+                        let len = stride * height;
+                        let mut data = vec![0u8; len];
+                        if !base.is_null() {
+                            std::ptr::copy_nonoverlapping(base, data.as_mut_ptr(), len);
+                        }
+                        IOSurfaceUnlock(surface, 1, std::ptr::null_mut());
+                        let seq = st.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        let mut guard = st.frame.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(RawFrame { width, height, stride, data, seq });
+                        st.cv.notify_all();
+                    }
+                }).copy();
+                let queue = dispatch_queue_create(b"com.stardust.assist.displaystream\0".as_ptr() as *const c_char, std::ptr::null_mut());
+                if queue.is_null() { return Err("创建 dispatch queue 失败".into()); }
+
+                // 属性字典：显示光标、保持宽高比、最小帧间隔、队列深度 3（参考 scrap/quartz/config.rs）
+                let throttle: f64 = 1.0 / 60.0;
+                let queue_len: i8 = 3;
+                let num_throttle = CFNumberCreate(std::ptr::null(), 13 /* Double */, &throttle as *const f64 as *const c_void);
+                let num_queue = CFNumberCreate(std::ptr::null(), 1 /* SInt8 */, &queue_len as *const i8 as *const c_void);
+                let keys: [*const c_void; 4] = [kCGDisplayStreamShowCursor, kCGDisplayStreamPreserveAspectRatio, kCGDisplayStreamMinimumFrameTime, kCGDisplayStreamQueueDepth];
+                let vals: [*const c_void; 4] = [kCFBooleanTrue as *const c_void, kCFBooleanTrue as *const c_void, num_throttle as *const c_void, num_queue as *const c_void];
+                let props = CFDictionaryCreate(std::ptr::null(), keys.as_ptr(), vals.as_ptr(), 4,
+                    &kCFTypeDictionaryKeyCallBacks as *const u8 as *const c_void,
+                    &kCFTypeDictionaryValueCallBacks as *const u8 as *const c_void);
+                // 'BGRA' packed little-endian
+                let pixfmt = (('B' as u32) << 24) | (('G' as u32) << 16) | (('R' as u32) << 8) | ('A' as u32);
+                let stream = CGDisplayStreamCreateWithDispatchQueue(display, width, height, pixfmt, props,
+                    queue, &*handler as *const Block<_, _> as *const c_void);
+                cf_release(props); cf_release(num_throttle); cf_release(num_queue);
+                if stream.is_null() {
+                    dispatch_release(queue);
+                    return Err("创建 CGDisplayStream 失败".into());
+                }
+                let err = CGDisplayStreamStart(stream);
+                if err != 0 {
+                    cf_release(stream);
+                    dispatch_release(queue);
+                    return Err(format!("启动 CGDisplayStream 失败（CGError={err}）"));
+                }
+                Ok(StreamCapture { stream, queue, state, width, height })
+            }
+        }
+
+        pub fn width(&self) -> usize { self.width }
+        pub fn height(&self) -> usize { self.height }
+
+        /// 阻塞等待下一帧（最多 timeout），只返回比 `after_seq` 更新的帧。
+        pub fn next_frame(&self, after_seq: u64, timeout: Duration) -> Option<RawFrame> {
+            let deadline = Instant::now() + timeout;
+            let mut guard = self.state.frame.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if self.state.stopped.load(Ordering::SeqCst) { return None; }
+                if let Some(f) = guard.as_ref() {
+                    if f.seq > after_seq {
+                        return guard.take();
+                    }
+                }
+                let now = Instant::now();
+                if now >= deadline { return None; }
+                let (g, _) = self.state.cv.wait_timeout(guard, (deadline - now).min(Duration::from_millis(200))).unwrap_or_else(|e| e.into_inner());
+                guard = g;
+            }
+        }
+
+        pub fn stopped(&self) -> bool { self.state.stopped.load(Ordering::SeqCst) }
+    }
+
+    impl Drop for StreamCapture {
+        fn drop(&mut self) {
+            if !self.stream.is_null() {
+                unsafe {
+                    let _ = CGDisplayStreamStop(self.stream);
+                    // 等回调收到 Stopped，避免释放队列后仍有回调访问
+                    for _ in 0..50 {
+                        if self.state.stopped.load(Ordering::SeqCst) { break; }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    cf_release(self.stream);
+                    if !self.queue.is_null() { dispatch_release(self.queue); }
+                }
+            }
+        }
+    }
+
+    /// 把 BGRA 原始帧编码为 JPEG（缩放/质量复用 encode_jpeg）。参考 RustDesk scrap Frame 的像素布局。
+    pub fn encode_raw_jpeg(frame: &RawFrame, max_width: u32, quality: u8) -> Result<Frame, String> {
+        unsafe {
+            let space = CGColorSpaceCreateDeviceRGB();
+            if space.is_null() { return Err("创建设备色彩空间失败".into()); }
+            // kCGImageAlphaPremultipliedFirst (2) | kCGBitmapByteOrder32Little (2 << 12)
+            let info = 2u32 | (2u32 << 12);
+            let provider = CGDataProviderCreateWithData(std::ptr::null_mut(), frame.data.as_ptr() as *const c_void, frame.data.len(), std::ptr::null());
+            if provider.is_null() { CGColorSpaceRelease(space); return Err("创建图像数据提供器失败".into()); }
+            let img = CGImageCreate(frame.width, frame.height, 8, 32, frame.stride, space, info, provider, std::ptr::null(), false, 0);
+            CFRelease(provider as *const c_void);
+            if img.is_null() { CGColorSpaceRelease(space); return Err("从 BGRA 帧创建图像失败".into()); }
+            let jpeg = encode_jpeg(img, max_width, quality);
+            CGImageRelease(img);
+            CGColorSpaceRelease(space);
+            let jpeg = jpeg?;
+            let (w, h) = if max_width > 0 && (max_width as usize) < frame.width {
+                let th = ((frame.height as f64) * (max_width as f64) / (frame.width as f64)).round().max(1.0) as u32;
+                (max_width, th)
+            } else { (frame.width as u32, frame.height as u32) };
+            Ok(Frame { jpeg, width: w, height: h, mode: "rust-cgdisplaystream-imageio" })
+        }
+    }
+
+    /// 供 capture_loop 使用的推流抓屏句柄。
+    pub struct PushCapture(StreamCapture);
+
+    impl PushCapture {
+        pub fn start() -> Result<Self, String> { Ok(PushCapture(StreamCapture::start()?)) }
+        pub fn stopped(&self) -> bool { self.0.stopped() }
+        pub fn next_jpeg(&self, after_seq: &mut u64, max_width: u32, quality: u8, timeout: Duration) -> Result<Option<Frame>, String> {
+            match self.0.next_frame(*after_seq, timeout) {
+                Some(raw) => {
+                    *after_seq = raw.seq;
+                    encode_raw_jpeg(&raw, max_width, quality).map(Some)
+                }
+                None => Ok(None),
+            }
+        }
     }
 
     pub fn capture_jpeg(max_width: u32, quality: u8) -> Result<Frame, String> {
@@ -712,6 +973,35 @@ mod platform {
         }
 
         #[test]
+        fn cgdisplaystream_push_delivers_bgra_frame() {
+            unsafe {
+                if !CGPreflightScreenCaptureAccess() { return; }
+            }
+            // 推流抓屏只在画面变化时推送；轻微移动鼠标触发首帧。
+            extern "C" { fn CGWarpMouseCursorPosition(p: CGPoint) -> i32; fn CGEventCreate(source: *const c_void) -> *mut c_void; fn CGEventGetLocation(ev: *mut c_void) -> CGPoint; }
+            let orig = unsafe { let ev = CGEventCreate(std::ptr::null()); CGEventGetLocation(ev) };
+            let cap = StreamCapture::start().expect("start CGDisplayStream");
+            let mut after = 0u64;
+            let mut got = None;
+            for _ in 0..40 {
+                unsafe { let _ = CGWarpMouseCursorPosition(CGPoint { x: orig.x + 3.0, y: orig.y + 2.0 }); }
+                if let Some(f) = cap.next_frame(after, Duration::from_millis(80)) {
+                    after = f.seq;
+                    got = Some(f);
+                    break;
+                }
+            }
+            unsafe { let _ = CGWarpMouseCursorPosition(orig); }
+            let f = got.expect("CGDisplayStream should deliver a frame when screen changes");
+            assert_eq!(f.data.len(), f.stride * f.height);
+            assert!(f.width >= 320 && f.height >= 200);
+            // BGRA 原始帧经 ImageIO 编码后应得到合法 JPEG
+            let enc = encode_raw_jpeg(&f, 640, 70).expect("encode raw frame");
+            assert_eq!(&enc.jpeg[..2], &[0xff, 0xd8]);
+            assert_eq!(enc.width, 640);
+        }
+
+        #[test]
         fn captures_real_screen_when_permitted() {
             unsafe {
                 if !CGPreflightScreenCaptureAccess() { return; }
@@ -772,6 +1062,12 @@ mod platform {
     }
     pub fn input_trusted() -> bool { false }
     pub fn inject_event(_ev: &Value) -> (bool, String) { (false, "Rust 原生输入暂仅在 macOS 启用".into()) }
+    pub struct PushCapture;
+    impl PushCapture {
+        pub fn start() -> Result<Self, String> { Err("当前平台未启用推流抓屏".into()) }
+        pub fn stopped(&self) -> bool { true }
+        pub fn next_jpeg(&self, _after: &mut u64, _mw: u32, _q: u8, _t: Duration) -> Result<Option<Frame>, String> { Ok(None) }
+    }
 }
 
 #[cfg(test)]

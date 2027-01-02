@@ -367,7 +367,9 @@ stardust mplay reset
 
 在聊天头像/消息上右键（或控制台任意位置右键）→「发起远程协助」，或在模块表单里填写对方节点 ID。发起方启动只监听 127.0.0.1 的本机远程桌面网关（内嵌助手提供实时 MJPEG 画面 + 鼠标/键盘注入，需要 Python 3），并发出加密 gossip 邀请（会话 `sid` + 一次性 `token`）。对方通过 SSE 实时收到邀请浮层，点击「接受并打开画面」后，其本机回环端口经加密 P2P 应用流映射到发起方本地服务；发起方子模块校验 `sid + token + 对端节点 ID` 后才接通。无需额外密码，接受动作即授权。结束会话会杀掉本地助手并关闭映射。全部功能由本子模块实现，核心只提供通用 `SD.core.contextMenu.register()` 右键菜单注册表和流桥接。macOS 首次注入输入需给终端/星尘之网开「辅助功能」权限（或安装 `cliclick`）；Linux 需 `scrot`/`import` + `xdotool`；Windows 使用 PowerShell。
 
-**Rust 原生媒体引擎（macOS 第一阶段已落地）。** 远程协助会话启动时，插件进程内会优先启动 Rust 原生媒体服务（`plugins/assist/src/native.rs`，仅回环监听 + 每会话随机令牌）：CoreGraphics 抓屏、ImageIO JPEG 编码与缩放、CGEvent 鼠标/键盘/文本注入全部在 Rust 内完成，Python 控制面通过 `--native-url/--native-token` 接入，继续承载 WebRTC、文件、剪贴板、中继与仅查看权限层；非 macOS 或原生启动失败自动回退原助手。帧率上限已提升到 30（媒体服务支持到 60）。当前实测基线、性能瓶颈与 ScreenCaptureKit + VideoToolbox 下一阶段计划见 [docs/ASSIST_PERFORMANCE.zh-CN.md](docs/ASSIST_PERFORMANCE.zh-CN.md)。
+**许可证：AGPL-3.0。** 项目整体已采用 AGPL-3.0，见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；线上 Demo 对应源码即本仓库。
+
+**Rust 原生媒体引擎（macOS 第一阶段已落地）。** 远程协助会话启动时，插件进程内会优先启动 Rust 原生媒体服务（`plugins/assist/src/native.rs`，仅回环监听 + 每会话随机令牌）：macOS 优先使用适配自 RustDesk `libs/scrap/quartz` 的 CGDisplayStream/IOSurface 推流抓屏，配合 ImageIO JPEG 编码与缩放、CGEvent 鼠标/键盘/文本注入，全部在 Rust 内完成，Python 控制面通过 `--native-url/--native-token` 接入，继续承载 WebRTC、文件、剪贴板、中继与仅查看权限层；非 macOS 或原生启动失败自动回退原助手。帧率上限已提升到 30（媒体服务支持到 60）。当前实测基线、性能瓶颈与 ScreenCaptureKit + VideoToolbox 下一阶段计划见 [docs/ASSIST_PERFORMANCE.zh-CN.md](docs/ASSIST_PERFORMANCE.zh-CN.md)。
 
 **无需域名的手机远程控制。** 在控制台点击「开启公网手机远程（无需域名）」，或运行 `stardust assist mobile --public`；家里电脑本机助手会向 Demo 配对中继 `https://sdn.51pwn.com` 登记一个 8 位随机编号。手机浏览器打开 `https://sdn.51pwn.com/m` 输入该编号后会先进入「等待主人确认」：**只有家里电脑的主人在控制台「远程协助」卡片点击「批准」后，手机才能拿到画面并操作**（只知道编号无法连接，陌生请求可点「拒绝」）。开启时可勾选「仅查看」（或 `--view-only`），此时手机只能看画面，鼠标键盘注入、剪贴板与文件传输都会被本机助手拒绝。批准后优先走 WebRTC H.264 点对点画面与触摸操作，WebRTC 不可用或 NAT 打洞失败时自动回退为经中继轮询 `/frame` 的省流 JPEG 模式。中继只在内存保存房间与小型信令/输入信封，不写磁盘、不记录编号、不执行命令、不代理任意地址，只转发 `/rtc/*`、`/input`、`/clipboard`、`/config`、`/frame`、`/health` 白名单接口；手机键盘面板还提供 Esc/Tab/回车/退格/复制/粘贴/撤销/切窗快捷键按钮。详见 [docs/ASSIST_MOBILE.zh-CN.md](docs/ASSIST_MOBILE.zh-CN.md)。
 
@@ -603,3 +605,8 @@ scripts/rotate-release-key.sh --dry-run             # 只打印计划，不做�
 cargo build --release --workspace
 bash scripts/ci-package.sh x86_64-apple-darwin x86_64-apple-darwin macos 0.1.0 dist-stage
 ```
+
+
+## 许可证
+
+星尘之网整体按 **GNU Affero General Public License v3.0（AGPL-3.0）** 发布，见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。AGPL 对网络服务同样生效：线上 Demo https://sdn.51pwn.com/ 及任何修改后的网络部署都需要向用户提供对应源码，本仓库即权威源码。macOS 原生抓屏部分适配自 RustDesk `libs/scrap/quartz`（AGPL-3.0；上游 scrap 为 MIT）。

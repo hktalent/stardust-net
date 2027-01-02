@@ -13,3 +13,7 @@ crate-type = ["cdylib"]
 stardust-sdk = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 复用 RustDesk libs/scrap 的 CGDisplayStream 回调写法（MIT）；仅 macOS 编译。
+block = "0.1"

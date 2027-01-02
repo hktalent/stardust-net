@@ -31,7 +31,7 @@ pub fn meta() -> Value {
         "category": "remote-access",
         "version": env!("CARGO_PKG_VERSION"),
         "upstream": "https://github.com/hktalent/remote-connect-manager",
-        "license": "MIT",
+        "license": "AGPL-3.0",
         "tags": ["ssh", "vnc", "rdp", "telnet", "remote", "console"],
         "default_loaded": false,
         "needs_external_service": true,

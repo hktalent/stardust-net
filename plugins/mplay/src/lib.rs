@@ -28,7 +28,7 @@ pub fn meta() -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "upstream": "https://github.com/hktalent/mplay",
         "homepage": "https://m.51pwn.com/",
-        "license": "MIT",
+        "license": "AGPL-3.0",
         "tags": ["media", "music", "video", "player", "dlna", "subsonic", "self-hosted"],
         "default_loaded": false,
         "needs_external_service": true,

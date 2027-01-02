@@ -64,6 +64,7 @@ stage_cli() { # $1 = dir to populate
   [ -f README.md ] && cp README.md "$d/README.md"
   [ -f README.zh-CN.md ] && cp README.zh-CN.md "$d/README.zh-CN.md"
   [ -f LICENSE ] && cp LICENSE "$d/LICENSE" || true
+  [ -f THIRD_PARTY_NOTICES.md ] && cp THIRD_PARTY_NOTICES.md "$d/THIRD_PARTY_NOTICES.md" || true
 }
 
 zip_dir() { # $1 = source dir (its basename becomes the zip root), $2 = zip path
