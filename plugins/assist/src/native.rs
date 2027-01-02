@@ -11,6 +11,9 @@
 //! - Python 控制面只负责 WebRTC/文件/剪贴板等协议，通过 `--native-url` 接入本服务；
 //! - 其它平台暂保留原有回退路径（`supported()` 返回 false）。
 
+#[path = "native_rtc.rs"]
+mod rtc_engine;
+
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -29,11 +32,12 @@ struct Config {
     max_width: u32,
     quality: u8,
     bitrate_kbps: u32,
+    display: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { fps: 30, max_width: 0, quality: 78, bitrate_kbps: 6000 }
+        Config { fps: 30, max_width: 0, quality: 78, bitrate_kbps: 6000, display: 0 }
     }
 }
 
@@ -97,7 +101,7 @@ impl H264State {
         }
     }
 
-    fn publish(&self, cfg: Option<H264Config>, f: H264Frame) {
+    fn publish(&self, cfg: Option<H264Config>, f: H264Frame) -> Arc<H264Frame> {
         if let Some(c) = cfg {
             let mut cur = self.config.lock().unwrap_or_else(|e| e.into_inner());
             let changed = match cur.as_ref() {
@@ -114,15 +118,85 @@ impl H264State {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut f = f;
         f.seq = seq;
-        g.push_back(Arc::new(f));
+        let arc = Arc::new(f);
+        g.push_back(arc.clone());
         while g.len() > 300 { g.pop_front(); }
         self.cv.notify_all();
+        arc
     }
 
     fn clear_error(&self) { *self.error.lock().unwrap_or_else(|e| e.into_inner()) = String::new(); }
     fn set_error(&self, msg: impl Into<String>) { *self.error.lock().unwrap_or_else(|e| e.into_inner()) = msg.into(); }
     fn error(&self) -> String { self.error.lock().map(|s| s.clone()).unwrap_or_default() }
     fn mode(&self) -> String { self.mode.lock().map(|s| s.clone()).unwrap_or_default() }
+}
+
+/// AIMD 码率控制：写入耗时/丢帧反馈 → 慢启动增长、拥塞时乘性降低，驱动 VideoToolbox 目标码率。
+pub struct AimdRateController {
+    target_kbps: AtomicU32,
+    min_kbps: AtomicU32,
+    max_kbps: AtomicU32,
+    last_change: Mutex<Instant>,
+    congested: AtomicBool,
+    samples: AtomicU64,
+    drops: AtomicU64,
+}
+
+impl AimdRateController {
+    pub fn new(initial_kbps: u32, min_kbps: u32, max_kbps: u32) -> Self {
+        let max = max_kbps.max(min_kbps.max(200));
+        AimdRateController {
+            target_kbps: AtomicU32::new(initial_kbps.clamp(min_kbps.max(200), max)),
+            min_kbps: AtomicU32::new(min_kbps.max(200)),
+            max_kbps: AtomicU32::new(max),
+            last_change: Mutex::new(Instant::now()),
+            congested: AtomicBool::new(false),
+            samples: AtomicU64::new(0),
+            drops: AtomicU64::new(0),
+        }
+    }
+    pub fn set_bounds(&self, initial_kbps: u32, min_kbps: u32, max_kbps: u32) {
+        let max = max_kbps.max(min_kbps.max(200));
+        self.min_kbps.store(min_kbps.max(200), Ordering::Relaxed);
+        self.max_kbps.store(max, Ordering::Relaxed);
+        self.target_kbps.store(initial_kbps.clamp(min_kbps.max(200), max), Ordering::Relaxed);
+        *self.last_change.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+    pub fn target_kbps(&self) -> u32 { self.target_kbps.load(Ordering::Relaxed) }
+    fn mark(&self, congested: bool) { if congested { self.congested.store(true, Ordering::Relaxed); } }
+    /// write_ms：单帧写入耗时；dropped：是否因背压丢弃/写失败。每秒最多调整一次。
+    pub fn feedback(&self, write_ms: u32, dropped: bool) {
+        self.samples.fetch_add(1, Ordering::Relaxed);
+        if dropped || write_ms > 60 {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            self.mark(true);
+        }
+        self.maybe_adjust(Instant::now());
+    }
+    pub fn maybe_adjust(&self, now: Instant) {
+        let mut last = self.last_change.lock().unwrap_or_else(|e| e.into_inner());
+        if now.duration_since(*last) < Duration::from_millis(1000) { return; }
+        *last = now;
+        let min = self.min_kbps.load(Ordering::Relaxed);
+        let max = self.max_kbps.load(Ordering::Relaxed);
+        let cur = self.target_kbps.load(Ordering::Relaxed);
+        let cong = self.congested.swap(false, Ordering::Relaxed);
+        let next = if cong {
+            ((cur as f64 * 0.8) as u32).max(min)
+        } else {
+            (cur + (cur / 10).max(100)).min(max)
+        };
+        self.target_kbps.store(next, Ordering::Relaxed);
+    }
+    pub fn stats(&self) -> Value {
+        json!({
+            "target_kbps": self.target_kbps(),
+            "min_kbps": self.min_kbps.load(Ordering::Relaxed),
+            "max_kbps": self.max_kbps.load(Ordering::Relaxed),
+            "samples": self.samples.load(Ordering::Relaxed),
+            "drops": self.drops.load(Ordering::Relaxed),
+        })
+    }
 }
 
 struct Shared {
@@ -138,6 +212,11 @@ struct Shared {
     h264_clients: AtomicU32,
     jpeg_pending: Mutex<Option<Arc<RawFrame>>>,
     jpeg_cv: Condvar,
+    /// 最近一次请求 JPEG/MJPEG 画面的时间（单调毫秒）；仅在有观看方时编码 JPEG，避免与 H.264 争抢 CPU。
+    jpeg_wanted: AtomicU64,
+    rtc: Arc<rtc_engine::NativeRtc>,
+    rate: Arc<AimdRateController>,
+    force_key: AtomicBool,
 }
 
 struct Latest {
@@ -174,7 +253,11 @@ pub struct NativeHandle {
 impl NativeHandle {
     pub fn base_url(&self) -> &str { &self.base_url }
     pub fn token(&self) -> &str { &self.token }
-    pub fn stop(&self) { self.shared.stop.store(true, Ordering::SeqCst); self.shared.cv.notify_all(); }
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.cv.notify_all();
+        self.shared.rtc.close_all();
+    }
 }
 
 impl Drop for NativeHandle {
@@ -199,6 +282,8 @@ pub fn start(view_only: bool) -> Result<NativeHandle, String> {
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let token = random_token();
+    let rtc = Arc::new(rtc_engine::NativeRtc::new()?);
+    let rate = Arc::new(AimdRateController::new(Config::default().bitrate_kbps, 400, 30000));
     let shared = Arc::new(Shared {
         cfg: Mutex::new(Config::default()),
         latest: Mutex::new(Latest { jpeg: Vec::new(), width: 0, height: 0, at: None }),
@@ -212,6 +297,10 @@ pub fn start(view_only: bool) -> Result<NativeHandle, String> {
         h264_clients: AtomicU32::new(0),
         jpeg_pending: Mutex::new(None),
         jpeg_cv: Condvar::new(),
+        jpeg_wanted: AtomicU64::new(0),
+        rtc,
+        rate,
+        force_key: AtomicBool::new(false),
     });
     // 仅查看模式由 Python 权限层先拦截；原生层同样拒绝 input，避免绕过。
     let view_only_flag = Arc::new(AtomicBool::new(view_only));
@@ -245,6 +334,17 @@ fn random_token() -> String {
     out
 }
 
+const JPEG_TTL_MS: u64 = 4000;
+
+fn jpeg_touch(sh: &Shared) {
+    sh.jpeg_wanted.store(monotonic_ms().max(0) as u64, Ordering::Relaxed);
+}
+
+fn jpeg_active(sh: &Shared) -> bool {
+    let last = sh.jpeg_wanted.load(Ordering::Relaxed);
+    last > 0 && (monotonic_ms().max(0) as u64).saturating_sub(last) < JPEG_TTL_MS
+}
+
 /// JPEG 编码工作线程：与抓屏/H.264 主循环解耦，ImageIO 软件编码不再阻塞硬件 H.264 路径。
 fn jpeg_worker(sh: Arc<Shared>) {
     while !sh.stop.load(Ordering::SeqCst) {
@@ -256,6 +356,7 @@ fn jpeg_worker(sh: Arc<Shared>) {
             }
             match pend.take() { Some(r) => r, None => continue }
         };
+        if !jpeg_active(&sh) { continue; }
         let cfg = sh.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match platform::encode_raw_jpeg(&raw, cfg.max_width, cfg.quality) {
             Ok(frame) => {
@@ -284,15 +385,15 @@ fn encode_h264_frame(sh: &Shared, enc: &mut Option<platform::VtEncoder>, raw: &R
         None => true,
     };
     if recreate {
-        *enc = Some(platform::VtEncoder::new(tw, th, cfg.fps, cfg.bitrate_kbps)?);
+        let target = sh.rate.target_kbps();
+        *enc = Some(platform::VtEncoder::new(tw, th, cfg.fps, target.min(cfg.bitrate_kbps.max(400)))?);
     }
-    let scaled;
-    let input = if tw != raw.width || th != raw.height {
-        scaled = platform::scale_raw(raw, tw, th)?;
-        &scaled
-    } else { raw };
     let e = enc.as_mut().unwrap();
-    e.encode(input, pts_ms, false)?;
+    let target = sh.rate.target_kbps().min(cfg.bitrate_kbps.max(400));
+    e.set_bitrate(target);
+    let force = sh.force_key.swap(false, Ordering::SeqCst);
+    // 直接在目标 CVPixelBuffer 上完成缩放（vImage）或拷贝，省去中间 RawFrame 分配与二次拷贝
+    e.encode_into(raw, pts_ms, force)?;
     if let Ok(mut m) = sh.h264.mode.lock() {
         *m = if e.hardware() { "videotoolbox-h264-hw".into() } else { "videotoolbox-h264-sw".into() };
     }
@@ -300,7 +401,9 @@ fn encode_h264_frame(sh: &Shared, enc: &mut Option<platform::VtEncoder>, raw: &R
         let cfg = if f.sps.is_some() {
             Some(H264Config { sps: f.sps.clone().unwrap_or_default(), pps: f.pps.clone().unwrap_or_default(), width: f.width, height: f.height })
         } else { None };
-        sh.h264.publish(cfg, f.frame);
+        let published = sh.h264.publish(cfg, f.frame);
+        sh.rtc.push_frame(&published);
+        sh.rate.feedback(0, false);
     }
     sh.h264.clear_error();
     Ok(())
@@ -308,9 +411,10 @@ fn encode_h264_frame(sh: &Shared, enc: &mut Option<platform::VtEncoder>, raw: &R
 
 fn capture_loop(sh: Arc<Shared>) {
     // 首选 CGDisplayStream 推流抓屏（参考 RustDesk libs/scrap）；不可用时回退拉取式抓屏。
-    let mut push = match platform::PushCapture::start() {
+    let mut cur_display = sh.cfg.lock().map(|c| c.display).unwrap_or(0);
+    let mut push = match platform::PushCapture::start_display(cur_display) {
         Ok(p) => {
-            if let Ok(mut m) = sh.capture_mode.lock() { *m = "rust-cgdisplaystream".into(); }
+            if let Ok(mut m) = sh.capture_mode.lock() { *m = if cur_display == 0 { "rust-cgdisplaystream".into() } else { format!("rust-cgdisplaystream#{}", cur_display) }; }
             Some(p)
         }
         Err(e) => {
@@ -325,6 +429,18 @@ fn capture_loop(sh: Arc<Shared>) {
     let mut h264_encoder: Option<platform::VtEncoder> = None;
     while !sh.stop.load(Ordering::SeqCst) {
         let cfg = sh.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if cfg.display != cur_display {
+            cur_display = cfg.display;
+            push = match platform::PushCapture::start_display(cur_display) {
+                Ok(p) => {
+                    if let Ok(mut m) = sh.capture_mode.lock() { *m = if cur_display == 0 { "rust-cgdisplaystream".into() } else { format!("rust-cgdisplaystream#{}", cur_display) }; }
+                    Some(p)
+                }
+                Err(e) => { sh.set_error(e); None }
+            };
+            after_seq = 0;
+            continue;
+        }
         let t0 = Instant::now();
         // 帧率节流：推流路径下按配置帧率处理，避免 60fps 原始回调把 JPEG/H264 队列打满
         let interval = Duration::from_millis((1000 / cfg.fps.clamp(1, 60)) as u64);
@@ -356,8 +472,8 @@ fn capture_loop(sh: Arc<Shared>) {
                     h264_encoder = None;
                 }
             }
-            // 2) JPEG 交给独立工作线程，仅保留最新待编码帧
-            {
+            // 2) JPEG 交给独立工作线程，仅保留最新待编码帧；没有 JPEG 观看方时跳过编码，避免与 H.264 争抢 CPU
+            if jpeg_active(&sh) {
                 let mut pend = sh.jpeg_pending.lock().unwrap_or_else(|e| e.into_inner());
                 *pend = Some(raw_arc);
                 sh.jpeg_cv.notify_one();
@@ -466,9 +582,14 @@ fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, view_only: Arc<AtomicBool
                 "view_only": view_only.load(Ordering::Relaxed),
                 "trusted_input": platform::input_trusted(),
                 "h264": {"mode": sh.h264.mode(), "error": sh.h264.error(), "clients": sh.h264_clients.load(Ordering::Relaxed)},
+                "rtc": sh.rtc.status(),
+                "rate": sh.rate.stats(),
+                "display": sh.cfg.lock().map(|c| c.display).unwrap_or(0),
+                "displays": platform::PushCapture::display_info(),
             }))
         }
         ("GET", "/frame") => {
+            jpeg_touch(&sh);
             let q = Query::parse(&query);
             let wait_ms = q.get_u32("wait", 1500).min(5000);
             let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
@@ -490,6 +611,38 @@ fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, view_only: Arc<AtomicBool
         ("GET", "/h264") => stream_h264_fmp4(stream, sh, &query),
         ("GET", "/h264/annexb") => stream_h264_annexb(stream, sh),
         ("GET", "/rtp") => stream_rtp(stream, sh),
+        ("GET", "/displays") => write_json(&mut stream, 200, &json!({"ok": true, "selected": sh.cfg.lock().map(|c| c.display).unwrap_or(0), "displays": platform::PushCapture::display_info()})),
+        ("POST", "/rtc/offer") => {
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let mut req = req;
+            if let Some(obj) = req.as_object_mut() {
+                if !obj.contains_key("sid") {
+                    let sid = format!("rtc-{}", sh.seq.load(Ordering::Relaxed));
+                    obj.insert("sid".into(), Value::String(sid));
+                }
+            }
+            let sid = req.get("sid").and_then(Value::as_str).unwrap_or("default").to_string();
+            match sh.rtc.offer(&sh, &view_only, &req) {
+                Ok(sdp) => {
+                    sh.force_key.store(true, Ordering::SeqCst);
+                    write_json(&mut stream, 200, &json!({"ok":true,"sid":sid,"type":"answer","sdp":sdp,"engine":"rust-webrtc"}))
+                }
+                Err(e) => write_json(&mut stream, 500, &json!({"ok":false,"error":e})),
+            }
+        }
+        ("POST", "/rtc/candidates") => {
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let sid = req.get("sid").and_then(Value::as_str).unwrap_or("default");
+            let n = sh.rtc.add_candidates(sid, &req.get("candidates").cloned().unwrap_or(json!([])));
+            write_json(&mut stream, 200, &json!({"ok":true,"added":n}))
+        }
+        ("POST", "/rtc/close") => {
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            if let Some(sid) = req.get("sid").and_then(Value::as_str) { sh.rtc.close(sid); }
+            else { sh.rtc.close_all(); }
+            write_json(&mut stream, 200, &json!({"ok":true}))
+        }
+        ("GET", "/rtc/status") => write_json(&mut stream, 200, &json!({"ok":true,"rtc":sh.rtc.status(),"rate":sh.rate.stats()})),
         ("POST", "/input") => {
             if view_only.load(Ordering::Relaxed) {
                 return write_json(&mut stream, 403, &json!({"ok":false,"error":"当前为仅查看模式：仅可观看画面"}));
@@ -505,8 +658,15 @@ fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, view_only: Arc<AtomicBool
                 if let Some(v) = ev.get("fps").and_then(Value::as_u64) { cfg.fps = (v as u32).clamp(1, 60); }
                 if let Some(v) = ev.get("max_width").and_then(Value::as_u64) { cfg.max_width = (v as u32).min(7680); }
                 if let Some(v) = ev.get("quality").and_then(Value::as_u64) { cfg.quality = (v as u8).clamp(10, 100); }
-                if let Some(v) = ev.get("bitrate_kbps").or_else(|| ev.get("bitrate")).and_then(Value::as_u64) { cfg.bitrate_kbps = (v as u32).clamp(200, 60000); }
-                write_json(&mut stream, 200, &json!({"ok":true,"fps":cfg.fps,"max_width":cfg.max_width,"quality":cfg.quality,"bitrate_kbps":cfg.bitrate_kbps}))
+                if let Some(v) = ev.get("bitrate_kbps").or_else(|| ev.get("bitrate")).and_then(Value::as_u64) {
+                    cfg.bitrate_kbps = (v as u32).clamp(200, 60000);
+                    sh.rate.set_bounds(cfg.bitrate_kbps, (cfg.bitrate_kbps / 6).max(300), cfg.bitrate_kbps * 2);
+                }
+                if let Some(v) = ev.get("min_bitrate_kbps").and_then(Value::as_u64) {
+                    sh.rate.set_bounds(cfg.bitrate_kbps, v as u32, cfg.bitrate_kbps * 2);
+                }
+                if let Some(v) = ev.get("display").and_then(Value::as_u64) { cfg.display = (v as u32).min(15); }
+                write_json(&mut stream, 200, &json!({"ok":true,"fps":cfg.fps,"max_width":cfg.max_width,"quality":cfg.quality,"bitrate_kbps":cfg.bitrate_kbps,"display":cfg.display,"rate":sh.rate.stats()}))
             } else {
                 write_json(&mut stream, 500, &json!({"ok":false,"error":"config lock"}))
             }
@@ -516,6 +676,7 @@ fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, view_only: Arc<AtomicBool
 }
 
 fn stream_mjpeg(mut stream: TcpStream, sh: Arc<Shared>, query: &str) -> std::io::Result<()> {
+    jpeg_touch(&sh);
     let q = Query::parse(query);
     let max_fps = q.get_u32("fps", 15).clamp(1, 60);
     let min_interval = Duration::from_millis((1000 / max_fps) as u64);
@@ -539,6 +700,7 @@ fn stream_mjpeg(mut stream: TcpStream, sh: Arc<Shared>, query: &str) -> std::io:
     let mut last_seq = 0u64;
     let mut last_sent: Option<Instant> = None;
     while !sh.stop.load(Ordering::SeqCst) {
+        jpeg_touch(&sh);
         let (data, seq) = {
             let mut l = sh.latest.lock().unwrap_or_else(|e| e.into_inner());
             loop {
@@ -1077,6 +1239,7 @@ mod platform {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGMainDisplayID() -> u32;
+        fn CGGetActiveDisplayList(max_displays: u32, active_displays: *mut u32, display_count: *mut u32) -> i32;
         fn CGDisplayCreateImage(display: u32) -> CGImageRef;
         fn CGImageCreate(width: usize, height: usize, bits_per_component: usize, bits_per_pixel: usize, bytes_per_row: usize, space: CGColorSpaceRef, bitmap_info: u32, provider: *mut c_void, decode: *const c_void, should_interpolate: bool, intent: u32) -> CGImageRef;
         fn CGDataProviderCreateWithData(info: *mut c_void, data: *const c_void, size: usize, release_data: *const c_void) -> *mut c_void;
@@ -1294,12 +1457,36 @@ mod platform {
     }
 
     impl StreamCapture {
-        pub fn start() -> Result<Self, String> {
+        pub fn active_displays() -> Vec<u32> {
+            unsafe {
+                let mut ids = [0u32; 16];
+                let mut n = 0u32;
+                if CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut n) == 0 && n > 0 {
+                    return ids[..n as usize].to_vec();
+                }
+                vec![CGMainDisplayID()]
+            }
+        }
+
+        pub fn display_info() -> Value {
+            let active = Self::active_displays();
+            let names: Vec<Value> = active.iter().enumerate().map(|(i, id)| {
+                let b = unsafe { CGDisplayBounds(*id) };
+                json!({"index": i, "id": id, "main": i == 0, "width": b.size.width as i64, "height": b.size.height as i64,
+                       "x": b.origin.x as i64, "y": b.origin.y as i64})
+            }).collect();
+            json!({"count": active.len(), "active": names, "mode": "cgdisplaystream"})
+        }
+
+        /// 按显示器索引（0=主显示器，1..N 为活跃显示器列表）启动推流抓屏。
+        pub fn start_display(index: u32) -> Result<Self, String> {
+            let active = Self::active_displays();
+            let main_id = unsafe { CGMainDisplayID() };
+            let display = if index == 0 { main_id } else { *active.get(index as usize).or_else(|| active.get(active.len().saturating_sub(1))).unwrap_or(&main_id) };
             unsafe {
                 if !CGPreflightScreenCaptureAccess() {
                     return Err("未获得屏幕录制权限：请在 系统设置 → 隐私与安全性 → 屏幕录制 中授权星尘之网/终端".into());
                 }
-                let display = CGMainDisplayID();
                 let mode = CGDisplayCopyDisplayMode(display);
                 let (mut width, mut height) = if !mode.is_null() {
                     let w = CGDisplayModeGetPixelWidth(mode);
@@ -1374,6 +1561,8 @@ mod platform {
                 Ok(StreamCapture { stream, queue, state, width, height })
             }
         }
+
+        pub fn start() -> Result<Self, String> { Self::start_display(0) }
 
         pub fn width(&self) -> usize { self.width }
         pub fn height(&self) -> usize { self.height }
@@ -1606,8 +1795,17 @@ mod platform {
         pub fn width(&self) -> usize { self.width }
         pub fn height(&self) -> usize { self.height }
         pub fn hardware(&self) -> bool { self.hardware }
+        /// 动态调整目标码率（AIMD 拥塞控制）。
+        pub fn set_bitrate(&mut self, bitrate_kbps: u32) {
+            unsafe { vt_set_num(self.session, kVTCompressionPropertyKey_AverageBitRate, (bitrate_kbps.max(200) as i32).saturating_mul(1000)); }
+        }
 
         pub fn encode(&mut self, frame: &RawFrame, pts_ms: i64, force_key: bool) -> Result<(), String> {
+            self.encode_into(frame, pts_ms, force_key)
+        }
+
+        /// 把源 BGRA 帧编码为 H.264：同尺寸直接行拷贝；不同尺寸则用 vImage 直接缩放写入目标像素缓冲，避免中间拷贝。
+        pub fn encode_into(&mut self, frame: &RawFrame, pts_ms: i64, force_key: bool) -> Result<(), String> {
             unsafe {
                 let mut pb: *mut c_void = std::ptr::null_mut();
                 let pixfmt: u32 = 0x4247_5241; // kCVPixelFormatType_32BGRA
@@ -1618,12 +1816,23 @@ mod platform {
                 let dst = CVPixelBufferGetBaseAddress(pb) as *mut u8;
                 let dst_stride = CVPixelBufferGetBytesPerRow(pb);
                 if dst.is_null() { CVPixelBufferUnlockBaseAddress(pb, 0); CVPixelBufferRelease(pb); return Err("CVPixelBuffer 基址为空".into()); }
-                let row = self.width * 4;
-                for y in 0..self.height {
-                    let src_off = y * frame.stride;
-                    if src_off + row <= frame.data.len() {
-                        std::ptr::copy_nonoverlapping(frame.data.as_ptr().add(src_off), dst.add(y * dst_stride), row);
+                if frame.width == self.width && frame.height == self.height {
+                    let row = self.width * 4;
+                    if frame.stride == dst_stride && frame.data.len() >= row * self.height {
+                        std::ptr::copy_nonoverlapping(frame.data.as_ptr(), dst, row * self.height);
+                    } else {
+                        for y in 0..self.height {
+                            let src_off = y * frame.stride;
+                            if src_off + row <= frame.data.len() {
+                                std::ptr::copy_nonoverlapping(frame.data.as_ptr().add(src_off), dst.add(y * dst_stride), row);
+                            }
+                        }
                     }
+                } else {
+                    let src = vImage_Buffer { data: frame.data.as_ptr() as *mut c_void, height: frame.height, width: frame.width, row_bytes: frame.stride };
+                    let dstb = vImage_Buffer { data: dst as *mut c_void, height: self.height, width: self.width, row_bytes: dst_stride };
+                    let err = vImageScale_ARGB8888(&src, &dstb, std::ptr::null_mut(), 0);
+                    if err != 0 { CVPixelBufferUnlockBaseAddress(pb, 0); CVPixelBufferRelease(pb); return Err(format!("vImage 缩放失败: {err}")); }
                 }
                 CVPixelBufferUnlockBaseAddress(pb, 0);
                 let pts = CMTime { value: pts_ms.max(0), timescale: 1000, flags: 1, epoch: 0 };
@@ -1671,6 +1880,8 @@ mod platform {
 
     impl PushCapture {
         pub fn start() -> Result<Self, String> { Ok(PushCapture(StreamCapture::start()?)) }
+        pub fn start_display(index: u32) -> Result<Self, String> { Ok(PushCapture(StreamCapture::start_display(index)?)) }
+        pub fn display_info() -> Value { StreamCapture::display_info() }
         pub fn stopped(&self) -> bool { self.0.stopped() }
         pub fn next_raw(&self, after_seq: &mut u64, timeout: Duration) -> Option<RawFrame> {
             match self.0.next_frame(*after_seq, timeout) {
@@ -1962,9 +2173,12 @@ mod platform {
     pub fn encode_raw_jpeg(_raw: &RawFrame, _max_width: u32, _quality: u8) -> Result<Frame, String> {
         Err("Rust 原生抓屏暂仅在 macOS 启用，其它平台回退原助手".into())
     }
+    pub fn display_info() -> Value { json!({"count": 0, "active": [], "mode": "unsupported"}) }
     pub struct PushCapture;
     impl PushCapture {
         pub fn start() -> Result<Self, String> { Err("当前平台未启用推流抓屏".into()) }
+        pub fn start_display(_index: u32) -> Result<Self, String> { Err("当前平台未启用推流抓屏".into()) }
+        pub fn display_info() -> Value { json!({"count": 0, "active": [], "mode": "unsupported"}) }
         pub fn stopped(&self) -> bool { true }
         pub fn next_jpeg(&self, _after: &mut u64, _mw: u32, _q: u8, _t: Duration) -> Result<Option<Frame>, String> { Ok(None) }
         pub fn next_raw(&self, _after: &mut u64, _t: Duration) -> Option<RawFrame> { None }
@@ -2126,6 +2340,36 @@ mod tests {
         assert!(split_annexb(&f.frame.annexb).iter().any(|n| n[0] & 0x1f == 5), "IDR slice expected");
         assert!(f.sps.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "SPS expected");
         println!("VideoToolbox encoder hardware={} frame_bytes={}", enc.hardware(), f.frame.annexb.len());
+    }
+
+    #[test]
+    fn aimd_controller_backs_off_and_recovers() {
+        let c = AimdRateController::new(4000, 500, 8000);
+        let t0 = Instant::now();
+        assert_eq!(c.target_kbps(), 4000);
+        c.maybe_adjust(t0 + Duration::from_millis(1001));
+        assert_eq!(c.target_kbps(), 4400, "healthy: +10% slow start");
+        c.feedback(120, false);
+        c.maybe_adjust(t0 + Duration::from_millis(2100));
+        assert_eq!(c.target_kbps(), 3520, "congestion: x0.8");
+        for i in 0..20 {
+            c.feedback(90, i % 2 == 0);
+            c.maybe_adjust(t0 + Duration::from_millis(3200 + i as u64 * 1100));
+        }
+        assert_eq!(c.target_kbps(), 500, "never below min");
+        for i in 0..40 {
+            c.maybe_adjust(t0 + Duration::from_millis(30000 + i as u64 * 1100));
+        }
+        assert_eq!(c.target_kbps(), 8000, "never above max");
+    }
+
+    #[test]
+    fn aimd_set_bounds_clamps_target() {
+        let c = AimdRateController::new(6000, 400, 12000);
+        c.set_bounds(200, 300, 700);
+        assert_eq!(c.target_kbps(), 300);
+        c.set_bounds(99999, 300, 700);
+        assert_eq!(c.target_kbps(), 700);
     }
 
 }

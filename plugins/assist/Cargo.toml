@@ -13,6 +13,13 @@ crate-type = ["cdylib"]
 stardust-sdk = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Rust 原生 WebRTC（ICE/DTLS-SRTP/H.264/DataChannel），不再依赖 Python aiortc 传输视频
+webrtc = "0.22.0-alpha.2"
+futures = "0.3"
+bytes = "1"
+async-trait = "0.1"
+log = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # 复用 RustDesk libs/scrap 的 CGDisplayStream 回调写法（MIT）；仅 macOS 编译。

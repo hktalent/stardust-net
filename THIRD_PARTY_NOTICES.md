@@ -65,3 +65,11 @@ SOFTWARE.
 ## VideoToolbox 说明
 
 `plugins/assist/src/native.rs` 中的 VideoToolbox H.264 编码器直接调用 macOS 系统框架（VideoToolbox / CoreVideo / CoreMedia / Accelerate）实现，未复制 `rustdesk-org/hwcodec` 源码；编码接口按 Apple 公开头文件声明。
+
+
+## Rust WebRTC 依赖（webrtc-rs）
+
+- 项目：webrtc-rs — https://github.com/webrtc-rs/webrtc
+- 使用 crate：`webrtc` 0.22.0-alpha.2 及其子 crate（`rtc`、`rtc-ice`、`rtc-dtls`、`rtc-srtp`、`rtc-sctp`、`rtc-rtp` 等）
+- 许可证：MIT / Apache-2.0 双许可（与本项目 AGPL-3.0 兼容）
+- 用途：`plugins/assist/src/native_rtc.rs` 中以库形式使用，实现原生 ICE / DTLS-SRTP / H.264 RTP / SCTP DataChannel，未修改其源码。

@@ -54,7 +54,7 @@ button:disabled{opacity:.5}
 <div style="position:fixed;left:8px;bottom:6px;z-index:99;font-size:11px;color:#8b93a7"><a href="https://github.com/hktalent/stardust-net" target="_blank" rel="noopener" style="color:inherit;text-decoration:underline">Source code · AGPL-3.0</a></div>
 <script>
 const $=id=>document.getElementById(id);
-const S={code:'',peer:'',token:'',active:false,pending:new Map(),seq:0,pc:null,rtcSid:null,rtcTimer:null,frameTimer:null};
+const S={code:'',peer:'',token:'',active:false,pending:new Map(),seq:0,pc:null,rtcSid:null,rtcTimer:null,frameTimer:null,inputDC:null,clipDC:null};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function setSt(t){ $('st').textContent=t; }
 function showErr(t){ $('err').textContent=t||''; }
@@ -125,6 +125,7 @@ function norm(el,t){
 }
 function sendInput(ev){
   if(!S.active) return;
+  if(S.inputDC && S.inputDC.readyState==='open'){ try{ S.inputDC.send(JSON.stringify(ev)); return; }catch(e){} }
   const rid=newRid();
   sendEnvelope({rid,method:'POST',path:'/input',body:ev}).catch(()=>{});
 }
@@ -162,7 +163,7 @@ function bindTouch(el){
   el.addEventListener('click',e=>{ const [x,y]=norm(el,e); sendInput({type:'click',x,y,button:e.button||0,count:1}); });
 }
 let rightMode=false;
-function stopRTC(){
+function stopRTC(){ S.inputDC=null; S.clipDC=null; 
   if(S.rtcTimer){ clearTimeout(S.rtcTimer); S.rtcTimer=null; }
   if(S.pc){ try{ S.pc.close(); }catch(e){} S.pc=null; }
   if(S.rtcSid){ rpc('POST','/rtc/close',{sid:S.rtcSid},2000).catch(()=>{}); S.rtcSid=null; }
@@ -215,12 +216,18 @@ async function startRTC(st){
     $('video').play().catch(()=>{});
     setDots(false); fitStage();
   };
+  pc.ondatachannel=e=>{ const dc=e.channel;
+    if(dc.label==='input'){ S.inputDC=dc; dc.onclose=()=>{ if(S.inputDC===dc) S.inputDC=null; }; }
+    else if(dc.label==='clipboard'){ S.clipDC=dc; dc.onmessage=ev=>{ try{ const m=JSON.parse(ev.data); if(m.type==='clipboard'&&m.text) setSt('已同步对方剪贴板'); }catch(e){} }; dc.onclose=()=>{ if(S.clipDC===dc) S.clipDC=null; }; }
+  };
   pc.onconnectionstatechange=()=>{
     const cs=pc.connectionState;
     if(cs==='connected'){ if(S.rtcTimer){ clearTimeout(S.rtcTimer); S.rtcTimer=null; } setDots(false); setSt('P2P 已连接（H.264）'); }
     else if(cs==='failed'){ setSt('P2P 连接失败，切换省流图片模式…'); startFrames('省流图片模式（中继）'); }
     else if(cs==='connecting'||cs==='new') setSt('P2P 连接中（'+cs+'）…');
   };
+  try{ S.inputDC=pc.createDataChannel('input',{ordered:false,maxRetransmits:2}); S.inputDC.onclose=()=>{ S.inputDC=null; }; }catch(e){}
+  try{ S.clipDC=pc.createDataChannel('clipboard'); S.clipDC.onopen=()=>{ try{ S.clipDC.send(JSON.stringify({type:'get'})); }catch(e){} }; S.clipDC.onmessage=ev=>{ try{ const m=JSON.parse(ev.data); if(m.type==='clipboard'&&m.text) setSt('已同步对方剪贴板'); }catch(e){} }; S.clipDC.onclose=()=>{ S.clipDC=null; }; }catch(e){}
   const offer=await pc.createOffer(); await pc.setLocalDescription(offer);
   await waitIce(pc, 3500);
   const q=qs();

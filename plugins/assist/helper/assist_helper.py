@@ -1358,6 +1358,20 @@ def ice_servers_cfg():
     return out
 
 
+NATIVE_RTC_SIDS = set()
+
+
+def ice_servers_json():
+    urls = ice_server_urls()
+    if not urls:
+        return []
+    return [{
+        "urls": urls,
+        "username": os.environ.get("STARDUST_ASSIST_TURN_USER", ""),
+        "credential": os.environ.get("STARDUST_ASSIST_TURN_PASS", ""),
+    }]
+
+
 if HAS_WEBRTC:
     class ScreenTrack(_VideoStreamTrack):
         """把共享抓屏管线的最新帧作为 WebRTC 视频轨道：JPEG -> av.VideoFrame -> 浏览器 <video>。"""
@@ -1652,11 +1666,11 @@ const dot=document.getElementById('dot'), st=document.getElementById('state'), m
 img.onload=()=>{ msg.style.display='none'; dot.classList.add('ok'); st.textContent='实时画面已连接（鼠标点击可操作对方桌面）'; };
 img.onerror=()=>{ st.textContent='画面流重连中…'; };
 const vid=document.getElementById('screen-v'), codecEl=document.getElementById('codec');
-let mode='mjpeg', mseAbort=null, mseTimer=null, rtcPc=null, rtcSid=null, rtcFallbackTimer=null;
+let mode='mjpeg', mseAbort=null, mseTimer=null, rtcPc=null, rtcSid=null, rtcFallbackTimer=null, rtcInput=null, rtcClip=null;
 function qs(){ const r=document.getElementById('res').value||'0', f=document.getElementById('fps').value||'8'; return {max:parseInt(r,10)||0, fps:parseFloat(f)||8}; }
 function streamUrl(base,extra){ const q=qs(); return base+'?max='+q.max+'&fps='+q.fps+'&ts='+Date.now()+(extra||''); }
 function stopMse(){ if(mseAbort){ mseAbort.abort(); mseAbort=null; } if(mseTimer){ clearTimeout(mseTimer); mseTimer=null; } }
-function stopRtc(){ if(rtcFallbackTimer){ clearTimeout(rtcFallbackTimer); rtcFallbackTimer=null; } if(rtcPc){ try{ rtcPc.close(); }catch(e){} rtcPc=null; } if(rtcSid){ fetch('/rtc/close',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:rtcSid})}).catch(()=>{}); rtcSid=null; } }
+function stopRtc(){ if(rtcFallbackTimer){ clearTimeout(rtcFallbackTimer); rtcFallbackTimer=null; } rtcInput=null; rtcClip=null; if(rtcPc){ try{ rtcPc.close(); }catch(e){} rtcPc=null; } if(rtcSid){ fetch('/rtc/close',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:rtcSid})}).catch(()=>{}); rtcSid=null; } }
 function stopAll(){ stopMse(); stopRtc(); }
 function setMode(m){
   stopAll();
@@ -1721,12 +1735,20 @@ async function useRTC(){
       if(h264.length && tr.setCodecPreferences) tr.setCodecPreferences(h264);
     }catch(e){}
     pc.ontrack=e=>{ vid.srcObject=e.streams[0]||new MediaStream([e.track]); vid.play().catch(()=>{}); msg.style.display='none'; dot.classList.add('ok'); st.textContent='WebRTC 实时画面已连接（H.264，ICE 直连/中继）'; };
+    pc.ondatachannel=e=>{ const dc=e.channel;
+      if(dc.label==='input'){ rtcInput=dc; dc.onclose=()=>{ if(rtcInput===dc) rtcInput=null; }; }
+      else if(dc.label==='clipboard'){ rtcClip=dc; dc.onopen=()=>{ try{ dc.send(JSON.stringify({type:'get'})); }catch(e){} };
+        dc.onmessage=ev=>{ try{ const m=JSON.parse(ev.data); if(m.type==='clipboard'){ const c=document.getElementById('clip'); if(c && document.activeElement!==c) c.value=m.text||''; try{ if(m.text) navigator.clipboard.writeText(m.text); }catch(e){} st.textContent='WebRTC 已同步对方剪贴板'; } }catch(e){} };
+        dc.onclose=()=>{ if(rtcClip===dc) rtcClip=null; }; }
+    };
     pc.onconnectionstatechange=()=>{
       const cs=pc.connectionState;
       if(cs==='connected'){ if(rtcFallbackTimer){ clearTimeout(rtcFallbackTimer); rtcFallbackTimer=null; } st.textContent='WebRTC 已连接（H.264）'; }
       else if(cs==='failed'){ st.textContent='WebRTC 无法直连，自动回退 H.264·MSE（经加密 P2P）…'; if(mode==='rtc') useMSE(); }
       else st.textContent='WebRTC 状态: '+cs;
     };
+    try{ rtcInput=pc.createDataChannel('input',{ordered:false,maxRetransmits:2}); rtcInput.onclose=()=>{ rtcInput=null; }; }catch(e){}
+    try{ rtcClip=pc.createDataChannel('clipboard'); rtcClip.onmessage=ev=>{ try{ const m=JSON.parse(ev.data); if(m.type==='clipboard'){ const c=document.getElementById('clip'); if(c && document.activeElement!==c) c.value=m.text||''; try{ if(m.text) navigator.clipboard.writeText(m.text); }catch(e){} st.textContent='WebRTC 已同步对方剪贴板'; } }catch(e){} }; rtcClip.onopen=()=>{ try{ rtcClip.send(JSON.stringify({type:'get'})); }catch(e){} }; rtcClip.onclose=()=>{ rtcClip=null; }; }catch(e){}
     const cands=[];
     pc.onicecandidate=e=>{ if(e.candidate){ cands.push({candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex}); if(rtcSid){ fetch('/rtc/candidates',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sid:rtcSid,candidates:[cands[cands.length-1]]})}).catch(()=>{}); } } };
     const offer=await pc.createOffer(); await pc.setLocalDescription(offer);
@@ -1747,7 +1769,7 @@ async function applyCfg(){
   try{ await fetch('/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({max_width:q.max,fps:q.fps})}); }catch(e){}
   setMode(mode);
 }
-function send(ev){ return fetch('/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(ev)}).catch(()=>{}); }
+function send(ev){ if(rtcInput && rtcInput.readyState==='open'){ try{ rtcInput.send(JSON.stringify(ev)); return Promise.resolve(); }catch(e){} } return fetch('/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(ev)}).catch(()=>{}); }
 function norm(e){ const el=(vid.dataset.on==='1')?vid:img; const r=el.getBoundingClientRect(); return {x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}; }
 for(const el of [img,vid]){
 el.addEventListener('click',e=>{ const p=norm(e); send({type:'click',x:p.x,y:p.y,button:e.button,count:1}); });
@@ -1798,7 +1820,7 @@ window.addEventListener('keydown', onCaptureKey, true);
 document.getElementById('stage').addEventListener('click',()=>{ if(capOn) document.getElementById('stage').focus(); });
 document.getElementById('combo').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); sendCombo(); } });
 async function getClip(){ try{ const r=await fetch('/clipboard').then(x=>x.json()); if(r.ok){ document.getElementById('clip').value=r.text||''; try{ await navigator.clipboard.writeText(r.text||''); }catch(e){} st.textContent='已读取对方剪贴板（并尝试写入本地剪贴板）'; }else st.textContent='读取失败: '+(r.error||''); }catch(e){ st.textContent='读取失败'; } }
-async function setClip(){ const v=document.getElementById('clip').value; try{ const r=await fetch('/clipboard',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})}).then(x=>x.json()); st.textContent=r.ok?'已发送到对方剪贴板':'发送失败: '+(r.error||''); }catch(e){ st.textContent='发送失败'; } }
+async function setClip(){ const v=document.getElementById('clip').value; if(rtcClip && rtcClip.readyState==='open'){ try{ rtcClip.send(JSON.stringify({type:'set',text:v})); st.textContent='已通过 WebRTC 发送到对方剪贴板'; return; }catch(e){} } try{ const r=await fetch('/clipboard',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:v})}).then(x=>x.json()); st.textContent=r.ok?'已发送到对方剪贴板':'发送失败: '+(r.error||''); }catch(e){ st.textContent='发送失败'; } }
 async function listFiles(){ try{ const r=await fetch('/file').then(x=>x.json()); const sel=document.getElementById('remoteFiles'); const cur=sel.value; sel.innerHTML='<option value="">对方文件（点击刷新）</option>'; (r.files||[]).forEach(f=>{ const o=document.createElement('option'); o.value=f.name; o.textContent=f.name+' ('+fmtSize(f.size)+')'; sel.appendChild(o); }); if(cur) sel.value=cur; st.textContent='对方文件 '+(r.files||[]).length+' 个，上限 '+fmtSize(r.max_bytes||0); }catch(e){ st.textContent='刷新失败'; } }
 function fmtSize(n){ n=Number(n)||0; if(n<1024) return n+' B'; if(n<1048576) return (n/1024).toFixed(1)+' KB'; if(n<1073741824) return (n/1048576).toFixed(1)+' MB'; return (n/1073741824).toFixed(2)+' GB'; }
 function fmtRate(bps){ return fmtSize(bps)+'/s'; }
@@ -2040,6 +2062,7 @@ class Handler(BaseHTTPRequestHandler):
                 "sessions": len(_rtc.sessions) if _rtc else 0,
                 "capture": CAPTURE.mode, "engine": "rust-native" if (NATIVE_URL and CAPTURE.mode.startswith("rust-native")) else "python",
                 "native_h264": native_h264_info() if NATIVE_URL else {"native": False, "ready": False},
+                "native_rtc": (_native_request("/rtc/status", timeout=1.5)[1] if NATIVE_URL else {"ok": False}),
                 "view_only": MOBILE_VIEW_ONLY, "config": {"max_width": cfg_get("max_width", 0), "fps": cfg_get("fps", 8), "bitrate": cfg_get("bitrate", 1200)},
             })
             return
@@ -2258,15 +2281,31 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json(400, {"ok": False, "error": str(e)})
                 return
+            sid = body.get("sid") or ("v-" + secrets.token_hex(6))
+            mw = body.get("max_width")
+            fps = body.get("fps")
+            # 优先：Rust 原生 WebRTC（ICE/DTLS-SRTP/RTP/DataChannel 全在 Rust 内完成）
+            if NATIVE_URL:
+                try:
+                    if mw is not None or fps is not None:
+                        native_video_config(fps=fps, max_width=mw)
+                    payload = {"sid": sid, "sdp": body.get("sdp", ""), "type": body.get("type", "offer"),
+                               "ice_servers": ice_servers_json()}
+                    st, j = _native_request("/rtc/offer", "POST", payload, timeout=25.0)
+                    if st == 200 and j.get("ok") and j.get("sdp"):
+                        NATIVE_RTC_SIDS.add(sid)
+                        sys.stderr.write("[assist rtc] engine=rust-webrtc sid=%s\n" % sid)
+                        self._json(200, {"ok": True, "sid": sid, "type": j.get("type", "answer"), "sdp": j["sdp"], "engine": "rust-webrtc"})
+                        return
+                    sys.stderr.write("[assist rtc] native webrtc unavailable, fallback aiortc: %r\n" % (j.get("error"),))
+                except Exception as e:
+                    sys.stderr.write("[assist rtc] native webrtc error, fallback aiortc: %r\n" % (e,))
             if _rtc is None:
                 self._json(503, {"ok": False, "error": "WebRTC 媒体未启用：请安装 aiortc（pip install aiortc）", "detail": _RTC_IMPORT_ERR})
                 return
             try:
-                sid = body.get("sid") or ("v-" + secrets.token_hex(6))
-                mw = body.get("max_width")
-                fps = body.get("fps")
                 sid, answer_sdp = _rtc.offer(sid, body.get("sdp", ""), body.get("type", "offer"), body.get("codec"), mw, fps)
-                self._json(200, {"ok": True, "sid": sid, "type": "answer", "sdp": answer_sdp})
+                self._json(200, {"ok": True, "sid": sid, "type": "answer", "sdp": answer_sdp, "engine": "aiortc"})
             except Exception as e:
                 self._json(500, {"ok": False, "error": str(e)})
             return
@@ -2277,15 +2316,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": str(e)})
                 return
             if path == "/rtc/close":
+                sid = body.get("sid", "")
+                if NATIVE_URL:
+                    _native_request("/rtc/close", "POST", {"sid": sid}, timeout=3.0)
+                NATIVE_RTC_SIDS.discard(sid)
                 if _rtc:
-                    _rtc.close(body.get("sid", ""))
+                    _rtc.close(sid)
                 self._json(200, {"ok": True})
                 return
+            sid = body.get("sid", "")
+            cands = body.get("candidates") or []
+            if NATIVE_URL:
+                st, j = _native_request("/rtc/candidates", "POST", {"sid": sid, "candidates": cands}, timeout=5.0)
+                if sid in NATIVE_RTC_SIDS and st == 200:
+                    self._json(200, {"ok": True, "added": j.get("added", 0), "engine": "rust-webrtc"})
+                    return
             if _rtc is None:
                 self._json(503, {"ok": False, "error": "WebRTC 媒体未启用"})
                 return
             try:
-                added = _rtc.add_candidates(body.get("sid", ""), body.get("candidates") or [])
+                added = _rtc.add_candidates(sid, cands)
                 self._json(200, {"ok": True, "added": added})
             except Exception as e:
                 self._json(500, {"ok": False, "error": str(e)})

@@ -147,26 +147,50 @@ async def test_webrtc_loopback(port):
     pc = RTCPeerConnection()
     pc.addTransceiver("video", direction="recvonly")
     tracks = []
+    dcs = {}
     pc.on("track", lambda t: tracks.append(t) if t.kind == "video" else None)
+    dcs["input"] = pc.createDataChannel("input", ordered=False, maxRetransmits=2)
+    dcs["clipboard"] = pc.createDataChannel("clipboard")
     offer = await pc.createOffer(); await pc.setLocalDescription(offer)
     ans = await asyncio.get_running_loop().run_in_executor(None, lambda: post("/rtc/offer", {
         "sdp": pc.localDescription.sdp, "type": pc.localDescription.type, "codec": "h264", "max_width": 960, "fps": 30}))
     assert ans.get("ok") and ans.get("sdp"), ans
+    assert ans.get("engine") == "rust-webrtc", f"expected Rust native WebRTC engine, got {ans.get('engine')}"
     await pc.setRemoteDescription(RTCSessionDescription(sdp=ans["sdp"], type=ans.get("type") or "answer"))
-    deadline = time.time() + 12
+    deadline = time.time() + 22
     got = []
     while time.time() < deadline and len(got) < 3:
         await asyncio.sleep(0.15)
         if tracks:
             try:
-                fr = await asyncio.wait_for(tracks[0].recv(), timeout=3)
+                fr = await asyncio.wait_for(tracks[0].recv(), timeout=4)
                 got.append((fr.width, fr.height, fr.format.name))
             except Exception:
-                break
-    await pc.close()
+                continue
     assert len(got) >= 3, f"expected >=3 decoded WebRTC frames, got {got}"
     assert got[0][0] == 960 and got[0][1] == 600, got
-    print("  WebRTC loopback: decoded frames", got[:3], "state connected")
+    print("  WebRTC Rust engine loopback: decoded frames", got[:3], "engine=rust-webrtc")
+    # DataChannel：input / clipboard（Rust 侧创建）
+    deadline = time.time() + 8
+    while time.time() < deadline and not {"input", "clipboard"} <= set(dcs):
+        await asyncio.sleep(0.1)
+    assert {"input", "clipboard"} <= set(dcs), f"missing data channels: {list(dcs)}"
+    deadline = time.time() + 6
+    while time.time() < deadline and any(d.readyState != "open" for d in dcs.values()):
+        await asyncio.sleep(0.1)
+    assert all(d.readyState == "open" for d in dcs.values()), {k: d.readyState for k, d in dcs.items()}
+    dcs["input"].send(json.dumps({"type": "ping"}))  # 无副作用，验证 DataChannel 可发送
+    reply_fut = asyncio.get_running_loop().create_future()
+    def _on_clip(msg):
+        if not reply_fut.done():
+            try: reply_fut.set_result(json.loads(msg))
+            except Exception as e: reply_fut.set_exception(e)
+    dcs["clipboard"].on("message", _on_clip)
+    dcs["clipboard"].send(json.dumps({"type": "get"}))
+    reply = await asyncio.wait_for(reply_fut, timeout=4)
+    assert reply and reply.get("type") == "clipboard" and isinstance(reply.get("text"), str), f"clipboard reply: {reply}"
+    print("  Rust WebRTC DataChannels open: input/clipboard, clipboard text len=", len(reply.get("text", "")))
+    await pc.close()
 
 
 def main():
@@ -213,7 +237,7 @@ def main():
         hlog.flush()
         try:
             log = open(os.path.join(ROOT, "target", "assist_videotoolbox_test.log")).read()
-            assert "video track: rust-videotoolbox-h264" in log, log[-500:]
+            assert "engine=rust-webrtc" in log, log[-500:]
         except FileNotFoundError:
             pass
         print("assist VideoToolbox H264 + native RTP/WebRTC tests passed")
