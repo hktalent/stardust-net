@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>星尘之网 · 同网络同步状态面板</title>
+<style>
+  :root { --bg:#0b0f17; --panel:#121826; --line:#1f2a3d; --txt:#e6edf7; --sub:#8b9bb4; --ok:#22c55e; --done:#38bdf8; --wait:#475569; --act:#f59e0b; --err:#ef4444; --sync:#166534; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:radial-gradient(1200px 600px at 70% -10%, #14233a 0%, var(--bg) 55%); color:var(--txt); font: 14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Segoe UI,sans-serif; }
+  .wrap { max-width:1080px; margin:0 auto; padding:26px 20px 60px; }
+  header { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:18px; }
+  h1 { font-size:20px; margin:0; font-weight:650; letter-spacing:.5px; }
+  .badge { padding:3px 10px; border-radius:999px; font-size:12px; border:1px solid var(--line); color:var(--sub); }
+  .badge.live { color:#86efac; border-color:#14532d; background:#052e16; }
+  .badge.done { color:#7dd3fc; border-color:#0c4a6e; background:#082f49; }
+  .badge.fail { color:#fca5a5; border-color:#7f1d1d; background:#450a0a; }
+  .muted { color:var(--sub); }
+  .sep { flex:1; }
+  .cards { display:grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap:12px; margin-bottom:14px; }
+  .card { background:linear-gradient(180deg,#131b2b,#101624); border:1px solid var(--line); border-radius:12px; padding:14px 16px; min-width:0; }
+  .card .k { color:var(--sub); font-size:12px; }
+  .card .v { font-size:22px; font-weight:650; margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .card .s { color:var(--sub); font-size:12px; margin-top:3px; }
+  .bars { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:14px; }
+  .bar { height:10px; border-radius:999px; background:#1c2638; overflow:hidden; margin-top:8px; }
+  .bar > i { display:block; height:100%; width:0%; background:linear-gradient(90deg,#0ea5e9,#22c55e); border-radius:999px; transition:width .35s ease; }
+  .bar.act > i { background:linear-gradient(90deg,#f59e0b,#38bdf8); }
+  .panel { background:linear-gradient(180deg,#121a29,#0f1522); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin-bottom:14px; }
+  .panel h2 { font-size:15px; margin:0 0 10px; font-weight:600; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  #gridWrap { position:relative; overflow:hidden; border-radius:8px; background:#0c121d; border:1px solid #182234; padding:6px; }
+  canvas { display:block; width:100%; height:auto; border-radius:5px; }
+  #tip { position:absolute; pointer-events:none; background:#0b1220; border:1px solid #2a3a55; border-radius:8px; padding:6px 9px; font-size:12px; color:#dbe7fb; display:none; z-index:5; white-space:nowrap; box-shadow:0 6px 20px rgba(0,0,0,.4); }
+  .legend { display:flex; gap:16px; flex-wrap:wrap; margin-top:10px; font-size:12px; color:var(--sub); }
+  .legend span { display:inline-flex; align-items:center; gap:6px; }
+  .dot { width:11px; height:11px; border-radius:3px; display:inline-block; }
+  .kv { display:grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap:8px 18px; font-size:13px; }
+  .kv div { display:flex; justify-content:space-between; gap:8px; border-bottom:1px dashed #1b2639; padding:4px 0; }
+  .kv b { font-weight:600; color:#dbe7fb; }
+  .gate { position:fixed; inset:0; background:rgba(6,10,17,.86); display:none; align-items:center; justify-content:center; z-index:20; backdrop-filter:blur(4px); }
+  .gate .box { background:#111827; border:1px solid var(--line); border-radius:14px; padding:22px; width:min(440px,92vw); }
+  .gate input { width:100%; padding:10px 12px; border-radius:8px; border:1px solid #2b3a55; background:#0b1220; color:var(--txt); font-size:14px; margin:10px 0 12px; }
+  .gate button { width:100%; padding:10px; border-radius:8px; border:0; background:linear-gradient(90deg,#0284c7,#16a34a); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+  .errline { color:#fca5a5; font-size:12px; margin-top:8px; }
+  @media (max-width: 820px) { .cards { grid-template-columns: repeat(2, minmax(0,1fr)); } .bars { grid-template-columns: 1fr; } .kv { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>星尘之网 · 同网络同步状态面板</h1>
+    <span id="srvName" class="badge">…</span>
+    <span id="conn" class="badge">连接中</span>
+    <span class="sep"></span>
+    <span id="updated" class="muted">—</span>
+  </header>
+
+  <div class="cards">
+    <div class="card">
+      <div class="k">总体同步率（本机目录 vs 对方）</div>
+      <div class="v" id="overallPct">—</div>
+      <div class="s" id="overallSub">等待同步数据…</div>
+    </div>
+    <div class="card">
+      <div class="k">本次传输进度</div>
+      <div class="v" id="transferPct">—</div>
+      <div class="s" id="transferSub">—</div>
+    </div>
+    <div class="card">
+      <div class="k">本机文件</div>
+      <div class="v" id="localFiles">—</div>
+      <div class="s" id="localBytes">—</div>
+    </div>
+    <div class="card">
+      <div class="k">对方（NAS）文件</div>
+      <div class="v" id="remoteFiles">—</div>
+      <div class="s" id="remoteBytes">—</div>
+    </div>
+  </div>
+
+  <div class="bars">
+    <div class="card">
+      <div class="k">总体进度</div>
+      <div class="bar" id="barOverall"><i></i></div>
+      <div class="s" id="phaseLine">阶段：—</div>
+    </div>
+    <div class="card">
+      <div class="k">本次传输进度 <span class="muted" id="speed"></span></div>
+      <div class="bar act" id="barTransfer"><i></i></div>
+      <div class="s" id="etaLine">—</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>块状态图 <span class="muted" id="gridSub" style="font-weight:400;font-size:12px"></span></h2>
+    <div id="gridWrap">
+      <canvas id="grid" width="1024" height="512"></canvas>
+      <div id="tip"></div>
+    </div>
+    <div class="legend">
+      <span><i class="dot" style="background:#166534"></i>已一致（无需传输）</span>
+      <span><i class="dot" style="background:#475569"></i>待传输</span>
+      <span><i class="dot" style="background:#f59e0b"></i>传输中</span>
+      <span><i class="dot" style="background:#38bdf8"></i>本次已完成</span>
+      <span><i class="dot" style="background:#ef4444"></i>失败</span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>明细</h2>
+    <div class="kv">
+      <div><span>模式</span><b id="mMode">—</b></div>
+      <div><span>已一致文件</span><b id="mUnchanged">—</b></div>
+      <div><span>待传输 / 计划传输</span><b id="mPlan">—</b></div>
+      <div><span>已完成文件</span><b id="mDoneFiles">—</b></div>
+      <div><span>已完成字节</span><b id="mDoneBytes">—</b></div>
+      <div><span>正在传输</span><b id="mActive">—</b></div>
+      <div><span>失败次数</span><b id="mErrors">—</b></div>
+      <div><span>远端删除 / 本地删除</span><b id="mDel">—</b></div>
+      <div><span>本次耗时</span><b id="mElapsed">—</b></div>
+    </div>
+  </div>
+</div>
+
+<div class="gate" id="gate">
+  <div class="box">
+    <div style="font-size:16px;font-weight:600">需要同步口令</div>
+    <div class="muted" style="font-size:13px;margin-top:6px">面板数据接口需要与同步一致的访问口令（保存在本机 <code>~/.config/stardust/lansync-mtx.env</code>）。</div>
+    <input id="tokInput" type="password" placeholder="ls-… 或 至少 8 位口令" autocomplete="off">
+    <button id="tokBtn">进入面板</button>
+    <div class="errline" id="gateErr"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const qs = new URLSearchParams(location.search);
+  let token = qs.get('token') || localStorage.getItem('stardust_lansync_token') || '';
+  let timer = null, last = null, prevBytes = null, prevTime = 0, speed = 0;
+  const COLORS = ['#475569', '#166534', '#f59e0b', '#38bdf8', '#ef4444'];
+  const PHASES = { starting:'启动', fetching_manifest:'获取对方清单（扫描 NAS 目录）', scanning_local:'扫描本机目录并计算哈希', planning:'生成同步计划', uploading:'上传到 NAS', downloading:'从 NAS 下载', deleting:'传播删除', saving_state:'保存同步状态', done:'完成', failed:'失败' };
+  const STATE_NAMES = ['待传输','已一致','传输中','本次已完成','失败'];
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    const u = ['KB','MB','GB','TB']; let i = -1;
+    do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+    return n.toFixed(n >= 100 ? 0 : n >= 10 ? 1 : 2) + ' ' + u[i];
+  }
+  function fmtNum(n) { return (Number(n) || 0).toLocaleString('zh-CN'); }
+  function fmtDur(ms) {
+    const s = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+    if (s < 60) return s + ' 秒';
+    if (s < 3600) return Math.floor(s/60) + ' 分 ' + (s%60) + ' 秒';
+    return Math.floor(s/3600) + ' 小时 ' + Math.floor((s%3600)/60) + ' 分';
+  }
+
+  async function api(path) {
+    const r = await fetch(path, { headers: { 'X-Stardust-Token': token }, cache: 'no-store' });
+    if (r.status === 401) { const e = new Error('unauthorized'); e.code = 401; throw e; }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }
+
+  function showGate(msg) {
+    $('gate').style.display = 'flex';
+    $('gateErr').textContent = msg || '';
+    $('tokInput').value = token || '';
+    setTimeout(() => $('tokInput').focus(), 30);
+  }
+
+  function drawBlocks(p) {
+    const canvas = $('grid'); const ctx = canvas.getContext('2d');
+    const blocks = (p && p.blocks && p.blocks.length) ? p.blocks : [];
+    const cols = 64;
+    const rows = blocks.length ? Math.ceil(blocks.length / cols) : 32;
+    const wrapW = $('gridWrap').clientWidth - 12;
+    const cell = Math.max(3, Math.floor(wrapW / cols));
+    const W = cols * cell, H = rows * cell;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = W * dpr; canvas.height = H * dpr;
+    canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0c121d'; ctx.fillRect(0, 0, W, H);
+    const gap = cell >= 8 ? 1 : 0;
+    for (let i = 0; i < cols * rows; i++) {
+      const x = (i % cols) * cell, y = Math.floor(i / cols) * cell;
+      const v = i < blocks.length ? blocks[i] : -1;
+      ctx.fillStyle = v < 0 ? '#162033' : (COLORS[v] || COLORS[0]);
+      ctx.fillRect(x + gap, y + gap, cell - gap, cell - gap);
+    }
+    canvas._grid = { cols, rows, cell, count: blocks.length, blockBytes: p ? p.block_bytes : 0 };
+  }
+
+  function update(d) {
+    const p = d.progress, m = d.manifest;
+    $('srvName').textContent = (d.name || 'stardust-lansync') + (d.read_only ? ' · 只读' : ' · 可读写');
+    $('conn').className = 'badge live'; $('conn').textContent = '实时';
+    $('updated').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    if (m) {
+      $('remoteFiles').textContent = fmtNum(m.files);
+      $('remoteBytes').textContent = fmtBytes(m.bytes) + ' · 扫描于 ' + new Date(m.updated_ms).toLocaleTimeString('zh-CN', { hour12: false });
+    }
+    if (!p) {
+      $('overallPct').textContent = '—';
+      $('overallSub').textContent = '暂无同步进度上报（等待本机执行 lansync sync）';
+      $('transferPct').textContent = '—';
+      $('phaseLine').textContent = '阶段：等待同步';
+      $('gridSub').textContent = m ? '暂无本次同步数据' : '';
+      drawBlocks(null);
+      return;
+    }
+    $('phaseLine').textContent = '阶段：' + (PHASES[p.phase] || p.phase) + (p.finished ? '（本轮已结束）' : '');
+    $('conn').className = 'badge ' + (p.phase === 'failed' ? 'fail' : (p.finished ? 'done' : 'live'));
+    $('conn').textContent = p.phase === 'failed' ? '同步失败' : (p.finished ? '本轮完成' : '同步中');
+    $('overallPct').textContent = (Math.round(p.overall_percent * 10) / 10) + '%';
+    $('overallSub').textContent = '已一致 ' + fmtBytes(p.synced_bytes) + ' + 本次完成 ' + fmtBytes(p.done_bytes) + ' / 总计 ' + fmtBytes(p.total_bytes);
+    $('barOverall').firstElementChild.style.width = Math.min(100, p.overall_percent) + '%';
+    $('transferPct').textContent = (Math.round(p.transfer_percent * 10) / 10) + '%';
+    $('transferSub').textContent = fmtNum(p.done_files) + ' / ' + fmtNum(p.planned_transfer_files) + ' 个文件 · ' + fmtBytes(p.done_bytes) + ' / ' + fmtBytes(p.planned_transfer_bytes);
+    $('barTransfer').firstElementChild.style.width = Math.min(100, p.transfer_percent) + '%';
+    // 速率/ETA（前端按 done_bytes 增量估算）
+    const now = Date.now();
+    if (prevBytes !== null && now > prevTime && p.run_id === (last && last.run_id)) {
+      const inst = Math.max(0, (p.done_bytes - prevBytes) * 1000 / (now - prevTime));
+      speed = speed ? speed * 0.6 + inst * 0.4 : inst;
+    }
+    prevBytes = p.done_bytes; prevTime = now;
+    $('speed').textContent = (!p.finished && speed > 0) ? '· ' + fmtBytes(speed) + '/s' : '';
+    const remain = Math.max(0, (p.planned_transfer_bytes || 0) - (p.done_bytes || 0));
+    if (p.finished) $('etaLine').textContent = '本轮耗时 ' + fmtDur(p.elapsed_ms) + (p.errors ? ' · 失败 ' + p.errors + ' 次' : '');
+    else $('etaLine').textContent = speed > 0 ? ('预计剩余 ' + fmtDur(remain / speed * 1000) + ' · 已用 ' + fmtDur(p.elapsed_ms)) : ('已用 ' + fmtDur(p.elapsed_ms));
+    $('localFiles').textContent = fmtNum(p.local_files);
+    $('localBytes').textContent = fmtBytes(p.local_bytes);
+    $('remoteFiles').textContent = fmtNum(p.remote_files);
+    $('remoteBytes').textContent = fmtBytes(p.remote_bytes) + (m ? ' · 扫描于 ' + new Date(m.updated_ms).toLocaleTimeString('zh-CN', { hour12: false }) : '');
+    $('mMode').textContent = ({ push:'本机为准（push）', pull:'对方为准（pull）', both:'双向（both）' })[p.mode] || p.mode;
+    $('mUnchanged').textContent = fmtNum(p.unchanged_files);
+    $('mPlan').textContent = fmtNum(p.planned_transfer_files) + ' 个';
+    $('mDoneFiles').textContent = fmtNum(p.done_files);
+    $('mDoneBytes').textContent = fmtBytes(p.done_bytes);
+    $('mActive').textContent = fmtNum(p.active_files);
+    $('mErrors').textContent = fmtNum(p.errors);
+    $('mDel').textContent = fmtNum(p.deleted_remote) + ' / ' + fmtNum(p.deleted_local);
+    $('mElapsed').textContent = fmtDur(p.elapsed_ms);
+    $('gridSub').textContent = p.block_count ? ('共 ' + p.block_count + ' 块 · 每块约 ' + fmtBytes(p.block_bytes) + ' · 按文件路径顺序映射到总字节') : '';
+    drawBlocks(p);
+    if (p.error) $('phaseLine').textContent += ' · ' + p.error;
+    last = p;
+  }
+
+  async function tick() {
+    try {
+      const d = await api('/v1/status');
+      $('gate').style.display = 'none';
+      update(d);
+    } catch (e) {
+      if (e.code === 401) {
+        $('conn').className = 'badge fail'; $('conn').textContent = '需要口令';
+        showGate(token ? '口令不正确，请重新输入' : '输入同步口令后查看状态');
+      } else {
+        $('conn').className = 'badge'; $('conn').textContent = '连接断开';
+      }
+    }
+  }
+
+  $('tokBtn').addEventListener('click', () => {
+    token = $('tokInput').value.trim();
+    if (!token) return;
+    localStorage.setItem('stardust_lansync_token', token);
+    $('gateErr').textContent = '';
+    tick();
+  });
+  $('tokInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('tokBtn').click(); });
+
+  // 块悬停提示
+  const canvas = $('grid');
+  canvas.addEventListener('mousemove', (e) => {
+    const g = canvas._grid; if (!g || !g.count) { $('tip').style.display = 'none'; return; }
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.floor((e.clientX - rect.left) * (canvas.width / (window.devicePixelRatio || 1)) / rect.width);
+    const y = Math.floor((e.clientY - rect.top) * (canvas.height / (window.devicePixelRatio || 1)) / rect.height);
+    const col = Math.floor(x / g.cell), row = Math.floor(y / g.cell);
+    if (col < 0 || col >= g.cols || row < 0 || row >= g.rows) { $('tip').style.display = 'none'; return; }
+    const idx = row * g.cols + col;
+    if (idx >= g.count) { $('tip').style.display = 'none'; return; }
+    const v = (last && last.blocks && last.blocks[idx] != null) ? last.blocks[idx] : 0;
+    const b0 = idx * g.blockBytes, b1 = Math.min((last && last.total_bytes) || 0, (idx + 1) * g.blockBytes);
+    const tip = $('tip');
+    tip.innerHTML = '块 #' + idx + ' · <b>' + (STATE_NAMES[v] || '待传输') + '</b><br>字节范围 ' + fmtBytes(b0) + ' – ' + fmtBytes(b1);
+    tip.style.display = 'block';
+    const wrap = $('gridWrap').getBoundingClientRect();
+    let tx = e.clientX - wrap.left + 14, ty = e.clientY - wrap.top + 14;
+    tx = Math.min(tx, wrap.width - tip.offsetWidth - 8);
+    tip.style.left = tx + 'px'; tip.style.top = ty + 'px';
+  });
+  canvas.addEventListener('mouseleave', () => { $('tip').style.display = 'none'; });
+  window.addEventListener('resize', () => { if (last) drawBlocks(last); });
+
+  tick();
+  timer = setInterval(tick, 1000);
+})();
+</script>
+</body>
+</html>

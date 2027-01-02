@@ -32,9 +32,9 @@ use crate::config::save_json;
 use crate::util::{now_ms, random_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::OwnedReadHalf;
@@ -434,12 +434,21 @@ fn set_file_meta(abs: &Path, mtime_ms: i64, mode: u32) {
 // 服务端（NAS 侧）：`lansync serve`
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct ServerShared {
+    /// 最近一次同步客户端上报的进度快照
+    progress: Mutex<Option<Value>>,
+    /// 最近一次目录扫描统计（文件数/字节数/时间）
+    manifest_stats: Mutex<Option<Value>>,
+}
+
 pub struct ServeConfig {
     pub root: PathBuf,
     pub token: String,
     pub name: String,
     pub read_only: bool,
     pub max_file_bytes: u64,
+    shared: Arc<ServerShared>,
 }
 
 impl ServeConfig {
@@ -450,9 +459,11 @@ impl ServeConfig {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "stardust-lansync".into())
         });
-        ServeConfig { root, token, name, read_only, max_file_bytes: DEFAULT_MAX_FILE_BYTES }
+        ServeConfig { root, token, name, read_only, max_file_bytes: DEFAULT_MAX_FILE_BYTES, shared: Arc::new(ServerShared::default()) }
     }
 }
+
+const DASHBOARD_HTML: &str = include_str!("lansync_dashboard.html");
 
 /// 运行服务端直到进程退出。
 pub async fn run_serve(root: PathBuf, listen: String, token: Option<String>, name: Option<String>, read_only: bool) -> anyhow::Result<()> {
@@ -477,6 +488,7 @@ pub async fn run_serve(root: PathBuf, listen: String, token: Option<String>, nam
     println!("  监听地址: {addr}");
     println!("  访问口令: {token}");
     println!("  {}", if read_only { "模式: 只读（只允许下载，拒绝上传/删除）" } else { "模式: 可读写（支持双向同步）" });
+    println!("  状态面板: http://<本机IP>:{}/?token={token}", addr.port());
     println!("  本机同步命令示例:");
     println!("    stardust lansync sync --dir <本地目录> --peer http://<本机IP>:{}/ --token {token}", addr.port());
     loop {
@@ -594,6 +606,16 @@ async fn send_json<W: AsyncWriteExt + Unpin>(wr: &mut W, status: u16, body: &Val
     wr.flush().await
 }
 
+async fn send_html<W: AsyncWriteExt + Unpin>(wr: &mut W, html: &str) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        html.len()
+    );
+    wr.write_all(head.as_bytes()).await?;
+    wr.write_all(html.as_bytes()).await?;
+    wr.flush().await
+}
+
 async fn read_body<R: AsyncReadExt + Unpin>(rd: &mut R, len: u64, max: u64) -> Result<Vec<u8>, String> {
     if len > max {
         return Err(format!("请求体过大（{len} 字节）"));
@@ -615,14 +637,45 @@ async fn handle_server_conn(mut stream: TcpStream, cfg: Arc<ServeConfig>, _peer:
             return Ok(());
         }
     };
-    // 鉴权：所有 /v1/* 接口都需要令牌
-    let tok = head.headers.get("x-stardust-token").map(String::as_str).unwrap_or("");
-    if !ct_eq(tok, &cfg.token) {
-        let _ = send_json(&mut w, 401, &json!({"ok": false, "error": "同步口令错误或缺失"})).await;
-        return Ok(());
+    // 鉴权：所有 /v1/* 接口都需要令牌；状态面板 HTML 本身不含数据，可公开访问（页面内数据接口仍需令牌）
+    if head.path.starts_with("/v1/") {
+        let tok = head.headers.get("x-stardust-token").map(String::as_str).unwrap_or("");
+        if !ct_eq(tok, &cfg.token) {
+            let _ = send_json(&mut w, 401, &json!({"ok": false, "error": "同步口令错误或缺失"})).await;
+            return Ok(());
+        }
     }
     let q = parse_query(&head.query);
     match (head.method.as_str(), head.path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            let _ = send_html(&mut w, DASHBOARD_HTML).await;
+        }
+        ("GET", "/v1/status") => {
+            let manifest = cfg.shared.manifest_stats.lock().ok().and_then(|g| g.clone());
+            let progress = cfg.shared.progress.lock().ok().and_then(|g| g.clone());
+            let _ = send_json(&mut w, 200, &json!({
+                "ok": true, "service": "stardust-lansync", "version": PROTO_VERSION,
+                "name": cfg.name, "read_only": cfg.read_only, "server_time_ms": now_ms(),
+                "manifest": manifest, "progress": progress,
+            })).await;
+        }
+        ("POST", "/v1/report") => {
+            let parsed = match read_body(&mut rd, head.content_length, 4 * 1024 * 1024).await {
+                Ok(b) => serde_json::from_slice::<Value>(&b).ok(),
+                Err(e) => {
+                    let _ = send_json(&mut w, 400, &json!({"ok": false, "error": e})).await;
+                    return Ok(());
+                }
+            };
+            match parsed {
+                Some(mut v) if v.is_object() => {
+                    v["received_ms"] = json!(now_ms());
+                    if let Ok(mut g) = cfg.shared.progress.lock() { *g = Some(v); }
+                    let _ = send_json(&mut w, 200, &json!({"ok": true})).await;
+                }
+                _ => { let _ = send_json(&mut w, 400, &json!({"ok": false, "error": "进度上报必须是 JSON 对象"})).await; }
+            }
+        }
         ("GET", "/v1/info") => {
             let root = cfg.root.clone();
             let cpath = cache_path(&root);
@@ -635,6 +688,9 @@ async fn handle_server_conn(mut stream: TcpStream, cfg: Arc<ServeConfig>, _peer:
             .await
             .unwrap_or_default();
             let bytes: u64 = scanned.iter().map(|e| e.size).sum();
+            if let Ok(mut g) = cfg.shared.manifest_stats.lock() {
+                *g = Some(json!({"files": scanned.len(), "bytes": bytes, "updated_ms": now_ms()}));
+            }
             let _ = send_json(&mut w, 200, &json!({
                 "ok": true, "service": "stardust-lansync", "version": PROTO_VERSION,
                 "name": cfg.name, "files": scanned.len(), "bytes": bytes,
@@ -653,6 +709,9 @@ async fn handle_server_conn(mut stream: TcpStream, cfg: Arc<ServeConfig>, _peer:
             })
             .await
             .unwrap_or_default();
+            if let Ok(mut g) = cfg.shared.manifest_stats.lock() {
+                *g = Some(json!({"files": entries.len(), "bytes": entries.iter().map(|e| e.size).sum::<u64>(), "updated_ms": now_ms()}));
+            }
             let _ = send_json(&mut w, 200, &json!({"ok": true, "entries": entries, "errors": errs, "server_time_ms": now_ms()})).await;
         }
         ("GET", "/v1/file") => {
@@ -1189,10 +1248,262 @@ pub struct SyncOptions {
     pub concurrency: usize,
 }
 
-/// 执行一次同网络直连同步，返回报告。
+const PROGRESS_BLOCKS: usize = 2048;
+
+fn mode_name(m: SyncMode) -> &'static str {
+    match m {
+        SyncMode::Both => "both",
+        SyncMode::Push => "push",
+        SyncMode::Pull => "pull",
+    }
+}
+
+/// 同步进度（实时上报到 NAS 端状态面板）。
+struct ProgressInner {
+    run_id: String,
+    phase: String,
+    mode: String,
+    started_ms: u64,
+    started_instant: std::time::Instant,
+    local_files: usize,
+    local_bytes: u64,
+    remote_files: usize,
+    remote_bytes: u64,
+    unchanged_files: usize,
+    conflicts: usize,
+    planned_transfer_files: usize,
+    planned_transfer_bytes: u64,
+    done_files: usize,
+    done_bytes: u64,
+    active_files: usize,
+    errors: usize,
+    deleted_remote: usize,
+    deleted_local: usize,
+    total_bytes: u64,
+    synced_bytes: u64,
+    blocks: Vec<u8>,
+    ranges: HashMap<String, (usize, usize)>,
+    finished: bool,
+    error: Option<String>,
+}
+
+impl ProgressInner {
+    fn new(mode: SyncMode) -> Self {
+        ProgressInner {
+            run_id: random_hex(8),
+            phase: "starting".into(),
+            mode: mode_name(mode).into(),
+            started_ms: now_ms(),
+            started_instant: std::time::Instant::now(),
+            local_files: 0,
+            local_bytes: 0,
+            remote_files: 0,
+            remote_bytes: 0,
+            unchanged_files: 0,
+            conflicts: 0,
+            planned_transfer_files: 0,
+            planned_transfer_bytes: 0,
+            done_files: 0,
+            done_bytes: 0,
+            active_files: 0,
+            errors: 0,
+            deleted_remote: 0,
+            deleted_local: 0,
+            total_bytes: 0,
+            synced_bytes: 0,
+            blocks: Vec::new(),
+            ranges: HashMap::new(),
+            finished: false,
+            error: None,
+        }
+    }
+
+    fn set_phase(&mut self, p: &str) {
+        self.phase = p.to_string();
+    }
+
+    fn set_layout(&mut self, layout: BlockLayout) {
+        self.total_bytes = layout.total_bytes;
+        self.synced_bytes = layout.synced_bytes;
+        self.blocks = layout.blocks;
+        self.ranges = layout.ranges;
+    }
+
+    fn begin(&mut self, path: &str) {
+        self.active_files += 1;
+        if let Some(&(a, b)) = self.ranges.get(path) {
+            for i in a..b {
+                if self.blocks.get(i) == Some(&0) {
+                    self.blocks[i] = 2;
+                }
+            }
+        }
+    }
+
+    fn finish_ok(&mut self, path: &str, bytes: u64) {
+        self.active_files = self.active_files.saturating_sub(1);
+        self.done_files += 1;
+        self.done_bytes = self.done_bytes.saturating_add(bytes);
+        if let Some(&(a, b)) = self.ranges.get(path) {
+            for i in a..b {
+                if let Some(v) = self.blocks.get_mut(i) {
+                    if *v != 4 {
+                        *v = 3;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_err(&mut self, path: &str) {
+        self.active_files = self.active_files.saturating_sub(1);
+        self.errors += 1;
+        if let Some(&(a, b)) = self.ranges.get(path) {
+            for i in a..b {
+                if let Some(v) = self.blocks.get_mut(i) {
+                    *v = 4;
+                }
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        let transfer_percent = if self.planned_transfer_files == 0 {
+            100.0
+        } else if self.planned_transfer_bytes > 0 {
+            (self.done_bytes as f64 * 100.0 / self.planned_transfer_bytes as f64).min(100.0)
+        } else {
+            (self.done_files as f64 * 100.0 / self.planned_transfer_files as f64).min(100.0)
+        };
+        let overall_percent = if self.total_bytes == 0 {
+            100.0
+        } else {
+            (((self.synced_bytes.saturating_add(self.done_bytes)).min(self.total_bytes)) as f64 * 100.0 / self.total_bytes as f64).min(100.0)
+        };
+        let block_bytes = if self.blocks.is_empty() { 0 } else { self.total_bytes / self.blocks.len() as u64 };
+        json!({
+            "run_id": self.run_id, "service": "stardust-lansync", "phase": self.phase, "mode": self.mode,
+            "started_ms": self.started_ms, "updated_ms": now_ms(),
+            "elapsed_ms": self.started_instant.elapsed().as_millis() as u64,
+            "finished": self.finished, "error": self.error,
+            "local_files": self.local_files, "local_bytes": self.local_bytes,
+            "remote_files": self.remote_files, "remote_bytes": self.remote_bytes,
+            "unchanged_files": self.unchanged_files, "conflicts": self.conflicts,
+            "planned_transfer_files": self.planned_transfer_files, "planned_transfer_bytes": self.planned_transfer_bytes,
+            "done_files": self.done_files, "done_bytes": self.done_bytes,
+            "active_files": self.active_files, "errors": self.errors,
+            "deleted_remote": self.deleted_remote, "deleted_local": self.deleted_local,
+            "total_bytes": self.total_bytes, "synced_bytes": self.synced_bytes,
+            "overall_percent": overall_percent, "transfer_percent": transfer_percent,
+            "block_count": self.blocks.len(), "block_bytes": block_bytes,
+            "blocks": self.blocks,
+        })
+    }
+}
+
+struct BlockLayout {
+    total_bytes: u64,
+    synced_bytes: u64,
+    blocks: Vec<u8>,
+    ranges: HashMap<String, (usize, usize)>,
+}
+
+/// 把本次同步涉及的文件按字节顺序映射到固定数量的块（默认 2048 块）：
+/// 0=待传输 1=已一致 2=传输中 3=已完成 4=失败。
+fn build_block_layout(local: &BTreeMap<String, Entry>, upload_paths: &HashSet<String>, download_paths: &HashSet<String>, extra_downloads: &[Entry]) -> BlockLayout {
+    let total_bytes: u64 = local.values().map(|e| e.size).sum::<u64>() + extra_downloads.iter().map(|e| e.size).sum::<u64>();
+    let mut layout = BlockLayout { total_bytes, synced_bytes: 0, blocks: Vec::new(), ranges: HashMap::new() };
+    if total_bytes == 0 {
+        return layout;
+    }
+    let n = PROGRESS_BLOCKS as u64;
+    layout.blocks = vec![0u8; PROGRESS_BLOCKS];
+    let mut off: u64 = 0;
+    let mut mark = |layout: &mut BlockLayout, path: &str, size: u64, off: &mut u64| {
+        let start = *off;
+        let end = start.saturating_add(size);
+        *off = end;
+        let b0 = (((start as u128 * n as u128) / total_bytes as u128) as usize).min(PROGRESS_BLOCKS - 1);
+        let b1 = if size == 0 {
+            b0 + 1
+        } else {
+            (((((end - 1) as u128) * n as u128) / total_bytes as u128) as usize + 1).min(PROGRESS_BLOCKS)
+        };
+        let b1 = b1.max(b0 + 1).min(PROGRESS_BLOCKS);
+        layout.ranges.insert(path.to_string(), (b0, b1));
+        if upload_paths.contains(path) || download_paths.contains(path) {
+            for i in b0..b1 {
+                layout.blocks[i] = 0;
+            }
+        } else {
+            for i in b0..b1 {
+                layout.blocks[i] = 1;
+            }
+            layout.synced_bytes = layout.synced_bytes.saturating_add(size);
+        }
+    };
+    for (path, e) in local.iter() {
+        mark(&mut layout, path, e.size, &mut off);
+    }
+    for e in extra_downloads {
+        mark(&mut layout, &e.path, e.size, &mut off);
+    }
+    layout
+}
+
+async fn report_progress(peer: &Peer, token: &str, snap: &Value) -> Result<(), String> {
+    let body = serde_json::to_vec(snap).map_err(|e| e.to_string())?;
+    let (status, rh, mut rd) = send_request(peer, token, "POST", "/v1/report", &[], ReqBody::Bytes(body)).await?;
+    let v = read_resp_json(&mut rd, &rh).await.unwrap_or_else(|_| json!({}));
+    if status != 200 || v.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("HTTP {status}"));
+    }
+    Ok(())
+}
+
+fn spawn_reporter(tracker: Arc<Mutex<ProgressInner>>, peer: Peer, token: String) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(700));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let (snap, finished) = {
+                let g = tracker.lock().unwrap();
+                (g.snapshot(), g.finished)
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(2500), report_progress(&peer, &token, &snap)).await;
+            if finished {
+                break;
+            }
+        }
+    })
+}
+
+/// 执行一次同网络直连同步，返回报告（期间会尽力向对方上报实时进度，失败不影响同步）。
 pub async fn sync_once(opts: &SyncOptions) -> Result<SyncReport, String> {
-    let started = std::time::Instant::now();
     let peer = parse_peer(&opts.peer)?;
+    let tracker = Arc::new(Mutex::new(ProgressInner::new(opts.mode)));
+    let reporter = spawn_reporter(tracker.clone(), peer.clone(), opts.token.clone());
+    let res = sync_once_inner(opts, &peer, &tracker).await;
+    {
+        let mut t = tracker.lock().unwrap();
+        match &res {
+            Ok(_) => t.phase = "done".into(),
+            Err(e) => {
+                t.phase = "failed".into();
+                t.error = Some(e.clone());
+            }
+        }
+        t.finished = true;
+    }
+    let snap = tracker.lock().unwrap().snapshot();
+    let _ = tokio::time::timeout(Duration::from_millis(2500), report_progress(&peer, &opts.token, &snap)).await;
+    reporter.abort();
+    res
+}
+
+async fn sync_once_inner(opts: &SyncOptions, peer: &Peer, tracker: &Arc<Mutex<ProgressInner>>) -> Result<SyncReport, String> {
+    let started = std::time::Instant::now();
     std::fs::create_dir_all(&opts.root).map_err(|e| format!("创建本地目录失败: {e}"))?;
     std::fs::create_dir_all(meta_dir(&opts.root)).map_err(|e| format!("创建元数据目录失败: {e}"))?;
     let state_file = meta_dir(&opts.root).join("state.json");
@@ -1205,13 +1516,21 @@ pub async fn sync_once(opts: &SyncOptions) -> Result<SyncReport, String> {
     }
     let state_before: BTreeMap<String, StateFile> = state.files.clone();
 
+    if let Ok(mut t) = tracker.lock() {
+        t.set_phase("fetching_manifest");
+    }
     // 远端清单
-    let remote_entries = fetch_manifest(&peer, &opts.token).await?;
+    let remote_entries = fetch_manifest(peer, &opts.token).await?;
     let mut remote: BTreeMap<String, Entry> = BTreeMap::new();
     for e in remote_entries {
         if valid_rel(&e.path).is_ok() {
             remote.insert(e.path.clone(), e);
         }
+    }
+    if let Ok(mut t) = tracker.lock() {
+        t.remote_files = remote.len();
+        t.remote_bytes = remote.values().map(|e| e.size).sum();
+        t.set_phase("scanning_local");
     }
     // 本地清单（复用哈希缓存）
     let root = opts.root.clone();
@@ -1220,36 +1539,23 @@ pub async fn sync_once(opts: &SyncOptions) -> Result<SyncReport, String> {
         .await
         .map_err(|e| format!("扫描本地目录失败: {e}"))?;
     let local: BTreeMap<String, Entry> = local_entries.into_iter().map(|e| (e.path.clone(), e)).collect();
+    if let Ok(mut t) = tracker.lock() {
+        t.local_files = local.len();
+        t.local_bytes = local.values().map(|e| e.size).sum();
+        t.set_phase("planning");
+    }
 
     let (actions, conflicts, unchanged) = plan_actions(&local, &remote, &state_before, opts.mode, opts.delete);
     let mut report = SyncReport {
         peer: peer.base.clone(),
-        mode: match opts.mode {
-            SyncMode::Both => "both".into(),
-            SyncMode::Push => "push".into(),
-            SyncMode::Pull => "pull".into(),
-        },
+        mode: mode_name(opts.mode).into(),
         dry_run: opts.dry_run,
         conflicts,
         unchanged,
         errors: scan_errs,
         ..Default::default()
     };
-    if opts.dry_run {
-        for a in &actions {
-            match a {
-                Action::Upload(_) => report.uploaded += 1,
-                Action::Download(_) => report.downloaded += 1,
-                Action::DeleteRemote(_) => report.deleted_remote += 1,
-                Action::DeleteLocal(_) => report.deleted_local += 1,
-            }
-        }
-        report.elapsed_ms = started.elapsed().as_millis() as u64;
-        return Ok(report);
-    }
 
-    let conc = opts.concurrency.clamp(1, 32);
-    let mut state_next = state_before.clone();
     let mut uploads: Vec<Entry> = Vec::new();
     let mut downloads: Vec<Entry> = Vec::new();
     let mut del_remote: Vec<String> = Vec::new();
@@ -1262,8 +1568,38 @@ pub async fn sync_once(opts: &SyncOptions) -> Result<SyncReport, String> {
             Action::DeleteLocal(r) => del_local.push(r),
         }
     }
+    let upload_paths: HashSet<String> = uploads.iter().map(|e| e.path.clone()).collect();
+    let download_paths: HashSet<String> = downloads.iter().map(|e| e.path.clone()).collect();
+    let mut extra_dl: Vec<Entry> = downloads.iter().filter(|e| !local.contains_key(&e.path)).cloned().collect();
+    extra_dl.sort_by(|a, b| a.path.cmp(&b.path));
+    let layout = build_block_layout(&local, &upload_paths, &download_paths, &extra_dl);
+    let planned_bytes: u64 = uploads.iter().map(|e| e.size).sum::<u64>() + downloads.iter().map(|e| e.size).sum::<u64>();
+    if let Ok(mut t) = tracker.lock() {
+        t.conflicts = conflicts;
+        t.unchanged_files = unchanged;
+        t.planned_transfer_files = uploads.len() + downloads.len();
+        t.planned_transfer_bytes = planned_bytes;
+        t.set_layout(layout);
+    }
 
-    // 上传（并发受限）
+    if opts.dry_run {
+        report.uploaded = uploads.len();
+        report.downloaded = downloads.len();
+        report.deleted_remote = del_remote.len();
+        report.deleted_local = del_local.len();
+        report.elapsed_ms = started.elapsed().as_millis() as u64;
+        return Ok(report);
+    }
+
+    let conc = opts.concurrency.clamp(1, 32);
+    let mut state_next = state_before.clone();
+
+    // 上传（并发受限；实时更新块状态）
+    if !uploads.is_empty() {
+        if let Ok(mut t) = tracker.lock() {
+            t.set_phase("uploading");
+        }
+    }
     let up_results: Vec<Result<(String, u64), String>> = {
         use futures::StreamExt;
         let root = opts.root.clone();
@@ -1273,8 +1609,25 @@ pub async fn sync_once(opts: &SyncOptions) -> Result<SyncReport, String> {
             let root = root.clone();
             let token = token.clone();
             let peer2 = peer2.clone();
+            let tracker = tracker.clone();
             async move {
-                match upload_one(&peer2, &token, &root, &e).await {
+                if let Ok(mut t) = tracker.lock() {
+                    t.begin(&e.path);
+                }
+                let res = upload_one(&peer2, &token, &root, &e).await;
+                match &res {
+                    Ok(n) => {
+                        if let Ok(mut t) = tracker.lock() {
+                            t.finish_ok(&e.path, *n);
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(mut t) = tracker.lock() {
+                            t.finish_err(&e.path);
+                        }
+                    }
+                }
+                match res {
                     Ok(n) => Ok((e.path.clone(), n)),
                     Err(err) => Err(err),
                 }
@@ -1298,6 +1651,11 @@ pub async fn sync_once(opts: &SyncOptions) -> Result<SyncReport, String> {
     }
 
     // 下载（并发受限）
+    if !downloads.is_empty() {
+        if let Ok(mut t) = tracker.lock() {
+            t.set_phase("downloading");
+        }
+    }
     let down_results: Vec<Result<(String, u64, Entry), String>> = {
         use futures::StreamExt;
         let root = opts.root.clone();
@@ -1307,8 +1665,25 @@ pub async fn sync_once(opts: &SyncOptions) -> Result<SyncReport, String> {
             let root = root.clone();
             let token = token.clone();
             let peer2 = peer2.clone();
+            let tracker = tracker.clone();
             async move {
-                match download_one(&peer2, &token, &root, &e).await {
+                if let Ok(mut t) = tracker.lock() {
+                    t.begin(&e.path);
+                }
+                let res = download_one(&peer2, &token, &root, &e).await;
+                match &res {
+                    Ok(n) => {
+                        if let Ok(mut t) = tracker.lock() {
+                            t.finish_ok(&e.path, *n);
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(mut t) = tracker.lock() {
+                            t.finish_err(&e.path);
+                        }
+                    }
+                }
+                match res {
                     Ok(n) => Ok((e.path.clone(), n, e.clone())),
                     Err(err) => Err(err),
                 }
@@ -1329,12 +1704,21 @@ pub async fn sync_once(opts: &SyncOptions) -> Result<SyncReport, String> {
         }
     }
 
+    if !del_remote.is_empty() || !del_local.is_empty() {
+        if let Ok(mut t) = tracker.lock() {
+            t.set_phase("deleting");
+        }
+    }
+
     // 远端删除
     for rel in del_remote {
-        match delete_remote_one(&peer, &opts.token, &rel).await {
+        match delete_remote_one(peer, &opts.token, &rel).await {
             Ok(()) => {
                 report.deleted_remote += 1;
                 state_next.remove(&rel);
+                if let Ok(mut t) = tracker.lock() {
+                    t.deleted_remote = report.deleted_remote;
+                }
             }
             Err(e) => report.errors.push(e),
         }
@@ -1345,11 +1729,17 @@ pub async fn sync_once(opts: &SyncOptions) -> Result<SyncReport, String> {
             Ok(()) => {
                 report.deleted_local += 1;
                 state_next.remove(&rel);
+                if let Ok(mut t) = tracker.lock() {
+                    t.deleted_local = report.deleted_local;
+                }
             }
             Err(e) => report.errors.push(format!("{rel}: {e}")),
         }
     }
 
+    if let Ok(mut t) = tracker.lock() {
+        t.set_phase("saving_state");
+    }
     // 合并未变化文件的缓存（保留未参与本次动作的条目，缓存新扫描结果）
     let mut merged: BTreeMap<String, StateFile> = BTreeMap::new();
     for (k, v) in &state_next {
@@ -1458,6 +1848,56 @@ pub async fn info_cli(peer: String, token: String, json_out: bool) -> anyhow::Re
     } else if status == 200 && v.get("ok").and_then(Value::as_bool) == Some(true) {
         println!("对方服务: {} ({})", v["name"].as_str().unwrap_or("-"), v["service"].as_str().unwrap_or("-"));
         println!("  文件数: {}   总大小: {} 字节   只读: {}", v["files"], v["bytes"], v["read_only"]);
+    } else {
+        eprintln!("查询失败（HTTP {status}）: {}", v.get("error").and_then(Value::as_str).unwrap_or("未知错误"));
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+/// 查询对方同步状态与最近一次进度，并给出状态面板地址。
+pub async fn status_cli(peer: String, token: String, json_out: bool) -> anyhow::Result<i32> {
+    let token = if token.trim().is_empty() { std::env::var("STARDUST_LANSYNC_TOKEN").unwrap_or_default() } else { token };
+    let p = match parse_peer(&peer) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(1);
+        }
+    };
+    let (status, headers, mut rd) = match send_request(&p, &token, "GET", "/v1/status", &[], ReqBody::None).await {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(1);
+        }
+    };
+    let v = read_resp_json(&mut rd, &headers).await.unwrap_or_else(|e| json!({"ok": false, "error": e}));
+    if json_out {
+        println!("{}", v);
+    } else if status == 200 && v.get("ok").and_then(Value::as_bool) == Some(true) {
+        println!("对方服务: {} ({})", v["name"].as_str().unwrap_or("-"), v["service"].as_str().unwrap_or("-"));
+        if let Some(m) = v.get("manifest").filter(|x| x.is_object()) {
+            println!("目录扫描: {} 个文件 / {} 字节", m["files"], m["bytes"]);
+        } else {
+            println!("目录扫描: 尚未扫描（首次同步或访问 /v1/info 后生成）");
+        }
+        if let Some(pr) = v.get("progress").filter(|x| x.is_object()) {
+            println!(
+                "最近同步: 阶段={} 总体={:.1}% 本次={:.1}% ({} / {} 文件, {} / {} 字节) 失败={} 耗时={}ms",
+                pr["phase"].as_str().unwrap_or("-"),
+                pr["overall_percent"].as_f64().unwrap_or(0.0),
+                pr["transfer_percent"].as_f64().unwrap_or(0.0),
+                pr["done_files"], pr["planned_transfer_files"], pr["done_bytes"], pr["planned_transfer_bytes"],
+                pr["errors"], pr["elapsed_ms"]
+            );
+        } else {
+            println!("最近同步: 暂无上报");
+        }
+        println!("状态面板: {}/?token={token}", p.base);
+    } else if status == 401 {
+        eprintln!("查询失败（HTTP 401）: 同步口令错误或缺失");
+        return Ok(1);
     } else {
         eprintln!("查询失败（HTTP {status}）: {}", v.get("error").and_then(Value::as_str).unwrap_or("未知错误"));
         return Ok(1);
@@ -1666,4 +2106,71 @@ mod tests {
         let _ = tx.send(());
         let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
     }
+    #[tokio::test]
+    async fn status_dashboard_progress_and_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("local");
+        let nas = tmp.path().join("nas");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&nas).unwrap();
+        std::fs::write(local.join("a.txt"), b"hello progress").unwrap();
+        let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(local.join("b.bin"), &payload).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = Arc::new(ServeConfig::new(nas.clone(), "test-token-123".into(), Some("nas".into()), false));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(serve_until(listener, cfg, rx));
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let peer = parse_peer(&base).unwrap();
+        let opts = SyncOptions { root: local.clone(), peer: base.clone(), token: "test-token-123".into(), mode: SyncMode::Push, delete: false, dry_run: false, concurrency: 2 };
+        let r = sync_once(&opts).await.unwrap();
+        assert_eq!(r.uploaded, 2, "errors={:?}", r.errors);
+
+        // 1) 状态面板 HTML 无需口令即可打开（数据接口仍需口令）
+        let (st, hd, mut rd) = send_request(&peer, "wrong-token", "GET", "/", &[], ReqBody::None).await.unwrap();
+        assert_eq!(st, 200);
+        let len: usize = hd["content-length"].parse().unwrap();
+        let html = String::from_utf8(read_body(&mut rd, len as u64, MAX_JSON_BYTES as u64).await.unwrap()).unwrap();
+        assert!(html.contains("块状态图"));
+        assert!(html.contains("/v1/status"));
+
+        // 2) /v1/status 必须鉴权
+        let (st, _, _) = send_request(&peer, "wrong-token", "GET", "/v1/status", &[], ReqBody::None).await.unwrap();
+        assert_eq!(st, 401);
+
+        // 3) 同步过程中已上报进度：完成后 phase=done，块全部完成，目录扫描统计可用
+        let (st, hd, mut rd) = send_request(&peer, "test-token-123", "GET", "/v1/status", &[], ReqBody::None).await.unwrap();
+        assert_eq!(st, 200);
+        let v = read_resp_json(&mut rd, &hd).await.unwrap();
+        assert_eq!(v["ok"], true);
+        assert!(v["manifest"].is_object(), "manifest stats should exist: {v}");
+        let p = &v["progress"];
+        assert_eq!(p["phase"], "done");
+        assert_eq!(p["finished"], true);
+        assert_eq!(p["planned_transfer_files"], 2);
+        assert_eq!(p["done_files"], 2);
+        assert_eq!(p["done_bytes"], "hello progress".len() as u64 + 200_000);
+        let blocks = p["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), PROGRESS_BLOCKS);
+        assert!(blocks.iter().all(|b| b.as_u64() == Some(3) || b.as_u64() == Some(1)), "blocks={:?}", &blocks[..10]);
+        assert!(blocks.iter().any(|b| b.as_u64() == Some(3)));
+
+        // 4) 再同步一次（无变化），目录扫描统计应反映 2 个文件在对方
+        let r2 = sync_once(&opts).await.unwrap();
+        assert_eq!(r2.uploaded, 0);
+        let (_, hd, mut rd) = send_request(&peer, "test-token-123", "GET", "/v1/status", &[], ReqBody::None).await.unwrap();
+        let v2 = read_resp_json(&mut rd, &hd).await.unwrap();
+        assert_eq!(v2["manifest"]["files"], 2);
+        assert_eq!(v2["progress"]["phase"], "done");
+
+        // 5) 上报接口校验：非对象 JSON 返回 400
+        let (st, _, _) = send_request(&peer, "test-token-123", "POST", "/v1/report", &[], ReqBody::Bytes(b"[]".to_vec())).await.unwrap();
+        assert_eq!(st, 400);
+
+        let _ = tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+
 }

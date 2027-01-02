@@ -220,6 +220,16 @@ enum LanSyncCmd {
         #[arg(long)]
         json: bool,
     },
+    /// 查看对方同步状态面板地址与最近一次同步进度
+    Status {
+        #[arg(long)]
+        peer: String,
+        /// 访问口令（也可用环境变量 STARDUST_LANSYNC_TOKEN）
+        #[arg(long, default_value = "")]
+        token: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -753,6 +763,7 @@ async fn run(cli: Cli, paths: Paths) -> anyhow::Result<i32> {
                 stardust_core::lansync::sync_cli(dir, peer, token, mode, delete, dry_run, watch, json, concurrency).await
             }
             LanSyncCmd::Info { peer, token, json } => stardust_core::lansync::info_cli(peer, token, json).await,
+            LanSyncCmd::Status { peer, token, json } => stardust_core::lansync::status_cli(peer, token, json).await,
         },
         Cmd::Ext(args) => {
             let Some(plugin) = args.first().cloned() else {
