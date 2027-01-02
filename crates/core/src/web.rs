@@ -386,7 +386,7 @@ async fn handle_conn(stream: TcpStream, paths: Paths, token: String) -> std::io:
     }
 
     match (method.as_str(), path.as_str()) {
-        ("GET", "/") | ("GET", "/index.html") | ("GET", "/standalone") | ("GET", "/standalone.html") => {
+        ("GET", "/") | ("GET", "/index.html") | ("GET", "/console") | ("GET", "/console/") | ("GET", "/standalone") | ("GET", "/standalone.html") => {
             // /standalone?standalone=<plugin>&token=... 复用同一外壳，前端只挂载单个子模块（独立窗口）
             respond(&mut wr, 200, "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await
         }
