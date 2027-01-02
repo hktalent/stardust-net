@@ -205,7 +205,7 @@ footer.app-footer .foot-extras a{color:#b7a8ff}
       </div>
       <div class="card">
         <h3>📱 <span data-i18n="m7t">Remote Assist</span></h3>
-        <p data-i18n="m7d">On-demand remote desktop: start from a chat contact or a pairing code. Control a home computer from a phone at https://sdn.51pwn.com/m, or use the native CLI viewer for full keyboard-shortcut fidelity. Self-hostable; no domain required for the public pairing demo.</p>
+        <p data-i18n="m7d">On-demand remote desktop: start from a chat contact or a pairing code. Control a home computer from a phone at https://sdn.51pwn.com/m — the desktop owner must approve each public pairing request, and a View-only mode blocks input, clipboard and file transfer. Native CLI viewer keeps full keyboard-shortcut fidelity. Self-hostable; no domain required for the public pairing demo.</p>
         <span class="tag">assist</span>
       </div>
     </div>
@@ -254,7 +254,7 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
       modTitle:'Seven submodules, one core — none loaded by default',
       modLead:'The core owns networking, encryption, storage, policy and the plugin host. Submodules are cdylib libraries that cannot run on their own and are NOT loaded at startup: when you click “Load”, the core fetches the latest build in parallel from the GitHub Release, sdn and P2P peers, verifies it against the GitHub Release checksums.json (BLAKE3 + SHA-256) and only then loads it. Each submodule ships its own UI.',
       m6t:'mplay Media Library', m6d:'Wrap mplay as an on-demand submodule: a self-hosted audio/video media library and player (lyrics & subtitles, DLNA / OpenSubsonic, multi-user, P2P library sharing) embedded inside the Stardust Net console, with a configurable mplay endpoint (default http://127.0.0.1:8737).',
-      m7t:'Remote Assist', m7d:'On-demand remote desktop: start from a chat contact or a pairing code. Control a home computer from a phone at https://sdn.51pwn.com/m, or use the native CLI viewer for full keyboard-shortcut fidelity. Self-hostable; no domain required for the public pairing demo.',
+      m7t:'Remote Assist', m7d:'On-demand remote desktop: start from a chat contact or a pairing code. Control a home computer from a phone at https://sdn.51pwn.com/m — the desktop owner must approve each public pairing request, and a View-only mode blocks input, clipboard and file transfer. Native CLI viewer keeps full keyboard-shortcut fidelity. Self-hostable; no domain required for the public pairing demo.',
       m5t:'Remote Connect Manager', m5d:'Wrap remote-connect-manager as an on-demand submodule: SSH / VNC / RDP / Telnet connection cards, screenshot slideshow and Web Netcat embedded inside the Stardust Net console, with a configurable RCM endpoint.',
       instTitle:'Install Stardust Net in one command',
       instLead:'One-line remote installers for the host program. Every download is verified against the GitHub Release checksums.json (SHA-256 / BLAKE3) before installation; no root required. Submodules are not loaded by default — click “Load” in the console and each one is fetched on demand and verified.',
@@ -282,14 +282,14 @@ docker run -d --name stardust -p 127.0.0.1:9787:9787 stardust-net:local</pre>
     },
     zh: {
       brandSub:'星尘之网', kicker:'在线演示 · 去中心化 · 无服务器', heroA:'星尘之网', heroB:'Stardust Net',
-      mobileCta:'📱 手机远程控制家里电脑（无需域名）',
+      mobileCta:'📱 手机远程控制家里电脑（需主人批准，无需域名）',
       heroSub:'用 Rust + iroh（QUIC）打造的去中心化、高匿名、端到端加密 P2P 工作台。无需注册、没有中心服务器——高匿名聊天与文件传输、本地服务映射转发、带版本历史与回滚的工作目录同步、重复文件清理，以及浏览器/命令行远程桌面，全部以可插拔子程序提供。',
       openConsole:'打开在线控制台 Demo', viewDist:'子程序分发索引', viewSource:'源代码', download:'⬇ 下载发布版',
       tokenNote:'令牌已包含在上方链接中（仅演示节点，隔离运行于 Docker）。地址：',
       modTitle:'一个主程序，七个子程序 —— 默认全部不加载',
       modLead:'主程序负责网络、加密、存储、策略与插件宿主；子程序是 cdylib 动态库，不能独立运行，启动时也<b>不会</b>默认加载——点击“加载”时才并发从 GitHub Release、sdn、P2P 节点获取最新版本，并以 GitHub Release 的 checksums.json（BLAKE3 + SHA-256）校验通过后才加载，且各自携带界面。',
       m6t:'mplay 媒体库', m6d:'把 mplay 封装为按需加载的子模块：自托管音视频媒体库与播放器（歌词字幕、DLNA / OpenSubsonic、多用户、P2P 曲库共享）内嵌到星尘之网控制台，mplay 地址可配置（默认 http://127.0.0.1:8737）。',
-      m7t:'远程协助', m7d:'按需远程桌面：从聊天头像或输入对码发起；手机打开 https://sdn.51pwn.com/m 即可控制家中电脑，或使用命令行原生查看器保留完整快捷键体验；支持自托管，公网对码演示无需自己的域名。',
+      m7t:'远程协助', m7d:'按需远程桌面：从聊天头像或输入对码发起；手机打开 https://sdn.51pwn.com/m，输入编号后需家中电脑主人「批准」才可观看/操作，还可开启「仅查看」禁止输入、剪贴板与文件传输；命令行原生查看器保留完整快捷键体验；支持自托管，公网对码演示无需自己的域名。',
       m5t:'远程连接管理（RCM）', m5d:'把 remote-connect-manager 封装为按需加载的子模块：SSH / VNC / RDP / Telnet 连接卡片、历史截图幻灯与 Web Netcat 内嵌到星尘之网控制台，RCM 地址可配置。',
       instTitle:'一键远程安装星尘之网主程序',
       instLead:'主程序的远程一键安装命令：下载后先按 GitHub Release 的 checksums.json（SHA-256 / BLAKE3）校验再安装，无需 root。所有子模块默认不加载——在控制台点击「加载」时才按需获取并验真。',
