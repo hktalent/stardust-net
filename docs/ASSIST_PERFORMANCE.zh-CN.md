@@ -31,6 +31,7 @@
 | 全屏 2880×1800 抓屏 + JPEG(q78) | 首次约 314ms（含预热），稳定约 111–129ms/帧，约 8fps |
 | 缩放到 1280×800 + JPEG(q78) | 约 142–149ms/帧（先全屏抓取再缩放编码） |
 | JPEG 编码器（64×48 合成位图 → 32 宽） | 单元测试通过 |
+| 端到端本机 MJPEG 流（`native_bench 4`） | 2880×1800 全屏约 8.9fps（36 帧/4.07s，约 3.5MB/s，113ms/帧） |
 | 权限/令牌/仅查看拦截 | Rust 单元测试 + Python 集成测试通过 |
 
 结论：**第一阶段只完成了“路径迁到 Rust + 可用基线”，尚未达到 RustDesk 的 60fps/低延迟档位**。当前瓶颈是 `CGDisplayCreateImage` 全屏拷贝与 ImageIO 软件 JPEG 编码，必须继续替换为 ScreenCaptureKit + VideoToolbox 硬件编码。
@@ -41,7 +42,7 @@
 2. **硬件编码**：VideoToolbox H.264（`VTCompressionSession`，优先硬编）替代 ImageIO JPEG；保留 JPEG 仅作低带宽回退。
 3. **原生 WebRTC**：Rust 侧 RTP/H.264 打包与拥塞控制，中继只做无法直连时的降级；输入走低延迟 DataChannel。
 4. **Windows/Linux 原生实现**：DXGI Desktop Duplication + NVENC/QSV/AMF，PipeWire/X11 + VAAPI；当前这两平台仍回退原助手。
-5. **压测**：`bench/bench_assist_native.py`（待接入真实权限环境）覆盖 1080p30/60、网络抖动、丢包，验收目标：1080p60 观测 ≥55fps、局域网 P95 ≤80ms、跨城直连 P95 ≤150ms。
+5. **压测**：已提供原生端到端基准 `cargo run --release -p stardust-plugin-assist --example native_bench -- 5`；下一阶段接入 1080p30/60 分辨率档位、网络抖动与丢包，验收目标：1080p60 观测 ≥55fps、局域网 P95 ≤80ms、跨城直连 P95 ≤150ms。
 
 ## 验证命令
 
@@ -51,6 +52,7 @@ python3 bench/test_assist_native_engine.py
 python3 bench/test_assist_mobile.py
 python3 bench/test_assist_permissions.py
 python3 bench/test_demo_remote_relay.py
+cargo run --release -p stardust-plugin-assist --example native_bench -- 5
 ```
 
 真实屏幕抓屏单测 `native::platform::tests::captures_real_screen_when_permitted` 在已授予“屏幕录制”权限的 macOS 上运行并打印每帧耗时；无权限环境会自动跳过。
