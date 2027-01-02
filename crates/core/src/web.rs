@@ -453,6 +453,33 @@ Service-Worker-Allowed: /",
             let v = lansync_status_json(&paths).await;
             respond(&mut wr, 200, "application/json; charset=utf-8", &serde_json::to_vec(&v).unwrap()).await
         }
+        ("POST", "/api/lansync/config") => {
+            if !authorized {
+                return respond(&mut wr, 401, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "未授权：缺少或错误的访问令牌"})).unwrap()).await;
+            }
+            if !principal.as_ref().map(|p| p.admin).unwrap_or(false) || demo_readonly() {
+                return respond(&mut wr, 403, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "权限不足：仅管理员可在非演示模式下修改同网络同步配置"})).unwrap()).await;
+            }
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let resp = match save_lansync_config(&paths, &req) {
+                Ok(cfg) => json!({"ok": true, "config": cfg}),
+                Err(e) => json!({"ok": false, "error": e}),
+            };
+            respond(&mut wr, 200, "application/json; charset=utf-8", &serde_json::to_vec(&resp).unwrap()).await
+        }
+        ("POST", "/api/lansync/sync") => {
+            if !authorized {
+                return respond(&mut wr, 401, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "未授权：缺少或错误的访问令牌"})).unwrap()).await;
+            }
+            if !principal.as_ref().map(|p| p.admin).unwrap_or(false) || demo_readonly() {
+                return respond(&mut wr, 403, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "权限不足：仅管理员可在非演示模式下触发同网络同步"})).unwrap()).await;
+            }
+            let resp = match spawn_lansync_sync(&paths) {
+                Ok(()) => json!({"ok": true, "started": true}),
+                Err(e) => json!({"ok": false, "error": e}),
+            };
+            respond(&mut wr, 200, "application/json; charset=utf-8", &serde_json::to_vec(&resp).unwrap()).await
+        }
         ("GET", "/api/blob") => {
             if !authorized {
                 return respond(&mut wr, 401, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "未授权：缺少或错误的访问令牌"})).unwrap()).await;
@@ -469,6 +496,128 @@ Service-Worker-Allowed: /",
             sse_stream(&mut wr, &paths, topics).await
         }
         _ => respond(&mut wr, 404, "application/json; charset=utf-8", &serde_json::to_vec(&json!({"ok": false, "error": "not found"})).unwrap()).await,
+    }
+}
+
+static LANSYNC_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 读取并校验 `<data-dir>/lansync.json`，返回 (dir, peer, token, mode, delete, concurrency, watch)。
+fn read_lansync_cfg(paths: &Paths) -> Result<(String, String, String, String, bool, u64, u64), String> {
+    let cfg_path = paths.root.join("lansync.json");
+    let cfg: Value = std::fs::read(&cfg_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "尚未配置同网络同步（缺少 lansync.json）".to_string())?;
+    let dir = cfg.get("dir").and_then(Value::as_str).unwrap_or("").to_string();
+    let peer = cfg.get("peer").and_then(Value::as_str).unwrap_or("").to_string();
+    let token = cfg
+        .get("token")
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("STARDUST_LANSYNC_TOKEN").ok())
+        .unwrap_or_default();
+    if dir.trim().is_empty() || peer.trim().is_empty() {
+        return Err("配置不完整：dir / peer 均不能为空".into());
+    }
+    crate::lansync::parse_peer(&peer)?;
+    let mode = cfg.get("mode").and_then(Value::as_str).unwrap_or("both").to_string();
+    if !matches!(mode.as_str(), "push" | "pull" | "both") {
+        return Err("mode 只能是 push / pull / both".into());
+    }
+    let delete = cfg.get("delete").and_then(Value::as_bool).unwrap_or(false);
+    let concurrency = cfg.get("concurrency").and_then(Value::as_u64).unwrap_or(8).clamp(1, 128);
+    let watch = cfg.get("watch").and_then(Value::as_u64).unwrap_or(0).min(86_400);
+    Ok((dir, peer, token, mode, delete, concurrency, watch))
+}
+
+/// 保存界面提交的同网络同步配置（token 留空表示沿用旧口令）。
+fn save_lansync_config(paths: &Paths, req: &Value) -> Result<Value, String> {
+    if !req.is_object() {
+        return Err("请求体必须是 JSON 对象".into());
+    }
+    let dir = req.get("dir").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if dir.is_empty() || !std::path::Path::new(&dir).is_absolute() {
+        return Err("本机目录必须是非空的绝对路径".into());
+    }
+    if !std::path::Path::new(&dir).is_dir() {
+        return Err(format!("本机目录不存在或不是目录：{dir}"));
+    }
+    let peer = req.get("peer").and_then(Value::as_str).unwrap_or("").trim().trim_end_matches('/').to_string();
+    crate::lansync::parse_peer(&peer)?;
+    let mode = req.get("mode").and_then(Value::as_str).unwrap_or("both").to_string();
+    if !matches!(mode.as_str(), "push" | "pull" | "both") {
+        return Err("mode 只能是 push / pull / both".into());
+    }
+    let delete = req.get("delete").and_then(Value::as_bool).unwrap_or(false);
+    let concurrency = req.get("concurrency").and_then(Value::as_u64).unwrap_or(8);
+    if !(1..=128).contains(&concurrency) {
+        return Err("并发数需在 1~128 之间".into());
+    }
+    let watch = req.get("watch").and_then(Value::as_u64).unwrap_or(60);
+    if watch > 86_400 {
+        return Err("后台定时间隔不能超过 86400 秒".into());
+    }
+    let new_token = req.get("token").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let old_token = read_lansync_cfg(paths).map(|x| x.2).unwrap_or_default();
+    let token = if new_token.is_empty() { old_token } else { new_token };
+    let cfg_path = paths.root.join("lansync.json");
+    let out = json!({
+        "dir": dir, "peer": peer, "token": token, "mode": mode,
+        "delete": delete, "concurrency": concurrency, "watch": watch,
+    });
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&out).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("保存 lansync.json 失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(json!({
+        "dir": dir, "dir_exists": true, "peer": peer, "mode": mode,
+        "delete": delete, "concurrency": concurrency, "watch": watch, "token_set": !token.is_empty(),
+    }))
+}
+
+/// 立即在后台触发一次同网络同步（同一时刻只允许一个任务），进度会经 /v1/report 上报到对方并在界面轮询显示。
+fn spawn_lansync_sync(paths: &Paths) -> Result<(), String> {
+    let (dir, peer, token, mode, delete, concurrency, _watch) = read_lansync_cfg(paths)?;
+    if dir.trim().is_empty() {
+        return Err("配置缺少本机目录".into());
+    }
+    if token.trim().is_empty() {
+        return Err("配置缺少访问口令".into());
+    }
+    if LANSYNC_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err("已有同网络同步任务正在运行，请等待本轮结束".into());
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            LANSYNC_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(format!("无法定位主程序: {e}"));
+        }
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("lansync").arg("sync").arg("--dir").arg(&dir).arg("--peer").arg(&peer).arg("--mode").arg(&mode).arg("--concurrency").arg(concurrency.to_string()).arg("--json");
+    if delete {
+        cmd.arg("--delete");
+    }
+    cmd.env("STARDUST_LANSYNC_TOKEN", &token);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                LANSYNC_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+            Ok(())
+        }
+        Err(e) => {
+            LANSYNC_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            Err(format!("启动同步进程失败: {e}"))
+        }
     }
 }
 

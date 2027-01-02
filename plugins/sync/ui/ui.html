@@ -20,6 +20,26 @@
           <h3><span data-i="sync.folders">同步目录</span> <span class="sub" id="sync-summary"></span><span class="spacer"></span><button class="sm ghost" onclick="refreshSync()" data-i="btn.refresh">刷新</button></h3>
           <div id="sync-list"></div>
         </div>
+        <div class="card" id="sy-lan-card" style="margin-top:16px">
+          <h3><span data-i="sync.lanTitle">同网络同步（LAN Sync）</span> <span class="sub" data-i="sync.lanSub">Work Sync 的子功能：不经 P2P，经局域网 HTTP 直连 NAS/另一台电脑；配置保存在 lansync.json</span><span class="spacer"></span><span id="sy-lan-badge"></span><button class="sm ghost" onclick="refreshLanSync()" data-i="btn.refresh">刷新</button></h3>
+          <div class="grid g2" style="gap:12px;margin-bottom:12px">
+            <label class="f"><span data-i="sync.lanDir">本机目录</span><input type="text" id="sy-lan-dir" placeholder="/Users/you/work/project"></label>
+            <label class="f"><span data-i="sync.lanPeer">对方地址（如 http://192.168.0.200:9791）</span><input type="text" id="sy-lan-peer" placeholder="http://192.168.0.200:9791"></label>
+          </div>
+          <div class="grid g2" style="gap:12px;margin-bottom:12px">
+            <label class="f"><span data-i="sync.lanToken">访问口令（留空保持不变）</span><input type="password" id="sy-lan-token" autocomplete="new-password" placeholder="••••••••"></label>
+            <label class="f"><span data-i="sync.lanMode">同步模式</span><select id="sy-lan-mode"><option value="both" data-i="sync.lanModeBoth">双向同步（both）</option><option value="push" data-i="sync.lanModePush">单向推送到对方（push）</option><option value="pull" data-i="sync.lanModePull">从对方拉取（pull）</option></select></label>
+          </div>
+          <div class="row" style="gap:12px;flex-wrap:wrap;margin-bottom:10px">
+            <label class="f" style="flex:0 0 160px"><span data-i="sync.lanConc">并发数</span><input type="number" id="sy-lan-conc" min="1" max="128" value="16"></label>
+            <label class="f" style="flex:0 0 200px"><span data-i="sync.lanWatch">后台间隔（秒）</span><input type="number" id="sy-lan-watch" min="0" max="86400" value="60"></label>
+            <label class="row" style="gap:6px;align-items:center;margin-top:16px"><input type="checkbox" id="sy-lan-delete"> <span data-i="sync.lanDelete">镜像删除（--delete，被删文件归档）</span></label>
+            <span class="spacer" style="flex:1"></span>
+            <button class="primary" style="margin-top:14px" onclick="saveLanSync()" data-i="sync.lanSave">保存配置</button>
+            <button class="sm" style="margin-top:14px" onclick="triggerLanSync()" data-i="sync.lanSyncNow">立即同步</button>
+          </div>
+          <div id="sy-lan-status"><div class="empty" data-i="sync.lanLoading">加载中…</div></div>
+        </div>
 
 <!-- 浮动图层：同步目录高级设置（选择性同步 / 版本保留 / 限速 / 全球发现与会合中继） -->
 <div class="sy-modal" id="sy-set-dlg" hidden onclick="if(event.target===this)closeSyncSettings()">
